@@ -10,7 +10,7 @@ thinpack-js.workspace = true
 deno_core.workspace = true
 deno_error.workspace = true
 tokio = { workspace = true, features = ["net"] }
-socket2 = "0.5"
+socket2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
