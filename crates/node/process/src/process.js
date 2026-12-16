@@ -6,7 +6,8 @@
 
   const [platform, arch, pidText] = fields(ops.op_process_info());
   const pid = Number(pidText);
-  const [uid, gid, euid, egid] = fields(ops.op_process_ids()).map(Number);
+  let processIds;
+  const readProcessIds = () => processIds ??= ops.op_process_ids();
   const argv = fields(ops.op_process_argv());
   const executable = argv[0];
   const invocation = ops.op_thinpack_invocation?.();
@@ -17,14 +18,7 @@
   const loadEnv = () => {
     const snapshot = ops.op_worker_env?.();
     if (snapshot) return JSON.parse(snapshot);
-    const env = {};
-    for (const entry of fields(ops.op_process_env())) {
-      const separator = entry.indexOf("=");
-      if (separator > 0) {
-        env[entry.slice(0, separator)] = entry.slice(separator + 1);
-      }
-    }
-    return env;
+    return ops.op_process_env();
   };
 
   const invalidArgument = (name, expected) => {
@@ -146,12 +140,6 @@
   };
 
   const stream = (isError, fd) => {
-    const listeners = new Map();
-    const on = (event, listener) => {
-      if (!listeners.has(event)) listeners.set(event, []);
-      listeners.get(event).push(listener);
-      return result;
-    };
     const isTTY = ops.op_thinpack_io_isatty(fd);
     const sink = write(isError);
     const result = {
@@ -183,24 +171,8 @@
       destroy() {
         return result;
       },
-      on,
-      addListener: on,
-      once(event, listener) {
-        const wrapper = (...args) => {
-          result.off(event, wrapper);
-          listener(...args);
-        };
-        return on(event, wrapper);
-      },
-      off(event, listener) {
-        const entries = listeners.get(event);
-        if (entries) listeners.set(event, entries.filter((entry) => entry !== listener));
-        return result;
-      },
-      removeListener(event, listener) {
-        return result.off(event, listener);
-      },
     };
+    installEmitter(result);
     if (isTTY) {
       const [columns, rows] = fields(ops.op_process_tty_size(fd)).map(Number);
       result.columns = columns;
@@ -231,14 +203,8 @@
     process.nextTick(() => process.emit("warning", details));
   };
 
-  const monotonicNanoseconds = () => {
-    const perf = globalThis.performance;
-    if (perf && typeof perf.now === "function") {
-      return BigInt(Math.round(perf.now() * 1e6));
-    }
-    return BigInt(Date.now()) * 1_000_000n;
-  };
-  let startNanoseconds = null;
+  const monotonicNanoseconds = () => ops.op_thinpack_monotonic_now_ns();
+  const startNanoseconds = monotonicNanoseconds();
 
   const hrtime = (previous) => {
     const current = monotonicNanoseconds();
@@ -255,20 +221,38 @@
   };
   hrtime.bigint = monotonicNanoseconds;
 
+  const memoryUsage = () => {
+    const { heapTotal, heapUsed, external } = core.memoryUsage();
+    return {
+      rss: ops.op_process_rss(),
+      heapTotal,
+      heapUsed,
+      external,
+      arrayBuffers: external,
+    };
+  };
+  memoryUsage.rss = () => ops.op_process_rss();
+
   let exitCode;
   let exiting = false;
-  // The shared host table, so process.kill accepts every name os.constants.signals
-  // exposes and the numbers match the platform.
-  const SIGNALS = {};
-  for (const line of ops.op_binding_signals().split("\n")) {
-    const separator = line.indexOf("=");
-    if (separator <= 0) continue;
-    SIGNALS[line.slice(0, separator)] = Number(line.slice(separator + 1));
-  }
+  // The shared host table, loaded lazily on first named signal lookup so startup
+  // avoids parsing signal constants when `process.kill` is unused.
+  let signals;
+  const loadSignals = () => {
+    if (signals !== undefined) return signals;
+    signals = Object.create(null);
+    for (const line of ops.op_binding_signals().split("\n")) {
+      const separator = line.indexOf("=");
+      if (separator <= 0) continue;
+      signals[line.slice(0, separator)] = Number(line.slice(separator + 1));
+    }
+    return signals;
+  };
   const signalNumber = (signal) => {
-    if (signal === undefined) return SIGNALS.SIGTERM;
     if (typeof signal === "number") return signal;
-    const number = SIGNALS[String(signal)];
+    const table = loadSignals();
+    if (signal === undefined) return table.SIGTERM;
+    const number = table[String(signal)];
     if (number !== undefined) return number;
     const error = new Error(`Unknown signal: ${signal}`);
     error.code = "ERR_UNKNOWN_SIGNAL";
@@ -305,6 +289,96 @@
     return globalThis.__thinpack_require__("node:events").defaultMaxListeners;
   };
 
+  const installEmitter = (target, onAdd) => {
+    const listeners = new Map();
+    let maxListeners;
+    const add = (event, listener, prepend) => {
+      if (typeof listener !== "function") {
+        throw invalidArgument("listener", "function");
+      }
+      const entries = listeners.get(event);
+      if (entries === undefined) listeners.set(event, [listener]);
+      else if (prepend) entries.unshift(listener);
+      else entries.push(listener);
+      onAdd?.(event);
+      return target;
+    };
+    const remove = (event, listener) => {
+      const entries = listeners.get(event);
+      if (entries === undefined) return target;
+      const kept = entries.filter(
+        (entry) => entry !== listener && entry.listener !== listener,
+      );
+      if (kept.length === 0) listeners.delete(event);
+      else listeners.set(event, kept);
+      return target;
+    };
+    const once = (event, listener, prepend) => {
+      if (typeof listener !== "function") {
+        throw invalidArgument("listener", "function");
+      }
+      const wrapper = (...args) => {
+        remove(event, wrapper);
+        return listener.apply(target, args);
+      };
+      wrapper.listener = listener;
+      return add(event, wrapper, prepend);
+    };
+    const emit = (event, ...args) => {
+      const entries = listeners.get(event);
+      if (entries === undefined || entries.length === 0) return false;
+      for (const listener of entries.slice()) listener.apply(target, args);
+      return true;
+    };
+    Object.assign(target, {
+      on(event, listener) { return add(event, listener, false); },
+      addListener(event, listener) { return add(event, listener, false); },
+      prependListener(event, listener) { return add(event, listener, true); },
+      once(event, listener) { return once(event, listener, false); },
+      prependOnceListener(event, listener) { return once(event, listener, true); },
+      off(event, listener) { return remove(event, listener); },
+      removeListener(event, listener) { return remove(event, listener); },
+      removeAllListeners(event) {
+        if (arguments.length === 0) listeners.clear();
+        else listeners.delete(event);
+        return target;
+      },
+      emit,
+      listeners(event) {
+        return (listeners.get(event) ?? []).map((entry) => entry.listener ?? entry);
+      },
+      rawListeners(event) {
+        return (listeners.get(event) ?? []).slice();
+      },
+      listenerCount(event, listener) {
+        const entries = listeners.get(event) ?? [];
+        if (listener === undefined) return entries.length;
+        return entries.filter(
+          (entry) => entry === listener || entry.listener === listener,
+        ).length;
+      },
+      eventNames() {
+        const names = [];
+        for (const [event, entries] of listeners) {
+          if (entries.length > 0) names.push(event);
+        }
+        return names;
+      },
+      getMaxListeners() {
+        return maxListeners ?? defaultMaxListeners();
+      },
+      setMaxListeners(n) {
+        internalValidators().validateNumber(n, "setMaxListeners", 0);
+        maxListeners = n;
+        return target;
+      },
+    });
+    return {
+      emit,
+      isListening: (event) => (listeners.get(event)?.length ?? 0) > 0,
+    };
+  };
+
   const process = {
     argv,
     argv0: executable,
@@ -313,7 +387,7 @@
     version: "v26.13.1",
     versions: {
       node: "26.13.1",
-      thinpack: "0.6.1",
+      thinpack: "0.7.0",
       undici: "8.12.4",
       v8: "14.9.0",
     },
@@ -322,7 +396,7 @@
     title: "node",
     mainModule: undefined,
     resourceUsage: () => {
-      const values = ops.op_process_resource_usage().split("\0").map(Number);
+      const values = ops.op_process_resource_usage();
       return {
         userCPUTime: values[0],
         systemCPUTime: values[1],
@@ -396,11 +470,7 @@
         specifier.startsWith("node:") ? specifier : "node:" + specifier,
       );
     },
-    memoryUsage: () => {
-      const [rss, heapTotal, heapUsed, external, arrayBuffers] =
-        fields(ops.op_process_memory()).map(Number);
-      return { rss, heapTotal, heapUsed, external, arrayBuffers };
-    },
+    memoryUsage,
     cpuUsage: (previous) => {
       const [user, system] = fields(ops.op_process_cpu_usage()).map(Number);
       if (previous === undefined) return { user, system };
@@ -409,10 +479,10 @@
     ...(platform === "win32"
       ? {}
       : {
-        getuid: () => uid,
-        getgid: () => gid,
-        geteuid: () => euid,
-        getegid: () => egid,
+        getuid: () => readProcessIds()[0],
+        getgid: () => readProcessIds()[1],
+        geteuid: () => readProcessIds()[2],
+        getegid: () => readProcessIds()[3],
       }),
     umask: (mask) => {
       if (mask === undefined) return ops.op_process_umask(-1);
@@ -423,19 +493,19 @@
       return ops.op_process_umask(value);
     },
     hrtime,
-    uptime: () => {
-      if (startNanoseconds === null) startNanoseconds = monotonicNanoseconds();
-      return Number(monotonicNanoseconds() - startNanoseconds) / 1e9;
-    },
+    uptime: () => Number(monotonicNanoseconds() - startNanoseconds) / 1e9,
     platform,
     arch,
     pid,
     stdin: (() => {
-      const listeners = new Map();
+      let emitter;
+      const emit = (event, ...args) => emitter.emit(event, ...args);
+      const listening = (event) => emitter.isListening(event);
       // Node 26 reports this for a pipe-backed socket. Pull readers stop at
       // this many buffered units and resume the read op from `read()`.
       let highWaterMark = 64 * 1024;
       const queue = [];
+      let queueHead = 0;
       let queuedLength = 0;
       let decoder = null;
       // A readable listener pulls chunks, a data listener consumes all of them.
@@ -447,31 +517,41 @@
       let endEmitted = false;
       let readableScheduled = false;
       let pending = null;
-      const emit = (event, ...args) => {
-        for (const listener of listeners.get(event) ?? []) listener(...args);
+      const popQueue = () => {
+        const chunk = queue[queueHead];
+        queue[queueHead++] = undefined;
+        if (queueHead === queue.length) {
+          queue.length = 0;
+          queueHead = 0;
+        } else if (queueHead > 64 && queueHead * 2 >= queue.length) {
+          queue.splice(0, queueHead);
+          queueHead = 0;
+        }
+        return chunk;
       };
-      const listening = (event) => (listeners.get(event)?.length ?? 0) > 0;
+      const sliceChunk = (chunk, start, end) =>
+        typeof chunk === "string" ? chunk.slice(start, end) : chunk.subarray(start, end);
       const take = (size) => {
-        const chunk = queue[0];
+        const chunk = queue[queueHead];
         if (size >= chunk.length) {
-          queue.shift();
+          popQueue();
           queuedLength -= chunk.length;
           return chunk;
         }
-        queue[0] = chunk.slice(size);
+        queue[queueHead] = sliceChunk(chunk, size);
         queuedLength -= size;
-        return chunk.slice(0, size);
+        return sliceChunk(chunk, 0, size);
       };
       // A multi-piece read allocates its result once instead of recopying the
       // prefix for every chunk it joins.
       const collect = (amount) => {
         if (amount === 0) return null;
-        if (amount <= queue[0].length) return take(amount);
-        const text = typeof queue[0] === "string";
+        if (amount <= queue[queueHead].length) return take(amount);
+        const text = typeof queue[queueHead] === "string";
         let chunk = text ? "" : Buffer.allocUnsafe(amount);
         let offset = 0;
         while (amount > 0) {
-          const piece = take(Math.min(amount, queue[0].length));
+          const piece = take(Math.min(amount, queue[queueHead].length));
           if (text) chunk += piece;
           else {
             chunk.set(piece, offset);
@@ -487,8 +567,8 @@
         nextTick(() => emit("end"));
       };
       const drain = () => {
-        while (flowing && queue.length > 0) {
-          const chunk = queue.shift();
+        while (flowing && queueHead < queue.length) {
+          const chunk = popQueue();
           queuedLength -= chunk.length;
           emit("data", chunk);
         }
@@ -567,43 +647,10 @@
           },
         );
       };
-      return {
+      const result = {
         fd: 0,
         isTTY: ops.op_thinpack_io_isatty(0),
         readable: true,
-        on(event, listener) {
-          if (!listeners.has(event)) listeners.set(event, []);
-          listeners.get(event).push(listener);
-          if (event === "data") {
-            flowing = true;
-            paused = false;
-            if (pending !== null) core.refOpPromise(pending);
-            drain();
-            more();
-          } else if (event === "readable") {
-            demand = true;
-            paused = false;
-            if (pending !== null) core.refOpPromise(pending);
-            if (queuedLength > 0) emit("readable");
-            else more();
-          }
-          return this;
-        },
-        once(event, listener) {
-          const wrapper = (...args) => {
-            this.removeListener(event, wrapper);
-            listener(...args);
-          };
-          return this.on(event, wrapper);
-        },
-        removeListener(event, listener) {
-          const list = listeners.get(event);
-          if (list !== undefined) listeners.set(event, list.filter((entry) => entry !== listener));
-          return this;
-        },
-        off(event, listener) {
-          return this.removeListener(event, listener);
-        },
         setEncoding(encoding) {
           // Node's StringDecoder keeps a leading BOM, unlike a default
           // TextDecoder.
@@ -683,6 +730,52 @@
           more();
           return this;
         },
+        pipe(destination, options) {
+          const source = this;
+          let didOnEnd = false;
+          const ondata = (chunk) => {
+            if (destination.write(chunk) === false) source.pause();
+          };
+          const ondrain = () => { source.resume(); };
+          const cleanup = () => {
+            source.removeListener("data", ondata);
+            source.removeListener("end", onend);
+            source.removeListener("close", onclose);
+            source.removeListener("error", onerror);
+            destination.removeListener?.("drain", ondrain);
+            destination.removeListener?.("error", onerror);
+            destination.removeListener?.("close", onclose);
+          };
+          function onend() {
+            if (didOnEnd) return;
+            didOnEnd = true;
+            if (typeof destination.end === "function") destination.end();
+            cleanup();
+          }
+          function onclose() {
+            if (didOnEnd) return;
+            didOnEnd = true;
+            if (typeof destination.destroy === "function") destination.destroy();
+            cleanup();
+          }
+          function onerror(error) {
+            cleanup();
+            if ((this.listenerCount?.("error") ?? 0) === 0) this.emit("error", error);
+          }
+          source.on("data", ondata);
+          if (!options || options.end !== false) source.on("end", onend);
+          source.once("close", onclose);
+          source.prependListener("error", onerror);
+          destination.on?.("drain", ondrain);
+          destination.once?.("close", onclose);
+          if (typeof destination.prependListener === "function") {
+            destination.prependListener("error", onerror);
+          } else {
+            destination.on?.("error", onerror);
+          }
+          destination.emit?.("pipe", source);
+          return destination;
+        },
         get isRaw() {
           return stdinRawMode;
         },
@@ -691,6 +784,22 @@
           return this;
         },
       };
+      emitter = installEmitter(result, (event) => {
+        if (event === "data") {
+          flowing = true;
+          paused = false;
+          if (pending !== null) core.refOpPromise(pending);
+          drain();
+          more();
+        } else if (event === "readable") {
+          demand = true;
+          paused = false;
+          if (pending !== null) core.refOpPromise(pending);
+          if (queuedLength > 0) emit("readable");
+          else more();
+        }
+      });
+      return result;
     })(),
     stdout: stream(false, 1),
     stderr: stream(true, 2),

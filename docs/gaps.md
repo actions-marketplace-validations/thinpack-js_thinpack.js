@@ -38,7 +38,8 @@ implementations that account for them.
 - Type-only imports are erased before dependency analysis, so a module named only by `import type`
   does not have to resolve. Node resolves static specifiers before stripping and can fail there.
 - The runtime does not strip TypeScript outside the payload: a packed app that requires a host
-  `.ts` file gets `ERR_UNKNOWN_FILE_EXTENSION` instead of a parse error from the engine.
+  `.ts` file gets `ERR_UNKNOWN_FILE_EXTENSION` instead of a parse error from the engine, unless a
+  `require.extensions` handler for that extension is registered (as `ts-node` does).
 
 ## Globals
 
@@ -252,6 +253,13 @@ implementations that account for them.
 - `inspector` exposes `Session`, but `connect`/`post` throw
   `ERR_NOT_IMPLEMENTED`; there is no inspector protocol implementation
   (`crates/node/builtins/src/inspector/inspector.js`).
+
+## REPL
+
+- `repl` is a capability stub so packages that eagerly require it (for example
+  `ts-node`) load; `repl.start()` throws `ERR_NOT_IMPLEMENTED` because an
+  interactive REPL server is not implemented yet
+  (`crates/node/builtins/src/repl/repl.js`).
 
 ## Test runner
 

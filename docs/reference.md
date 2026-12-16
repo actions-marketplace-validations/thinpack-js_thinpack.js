@@ -107,10 +107,16 @@ manifest or another non-JavaScript file. A JavaScript target can be passed to a 
 (Jest's runner and test environment do this), so its module graph is packed too.
 
 When a computed `require`/`import` inside an installed dependency package under `node_modules`
-cannot be analyzed, Thinpack automatically packs that package's shipped runtime files, including
-files loaded by their imports. Tests, docs, TypeScript declarations, and source maps are excluded
-from this fallback. `--include` remains available for app-owned files and assets and for adding
-files the analyzer cannot see.
+cannot be analyzed but names a package-local target (a relative path or one rooted at the module
+location), Thinpack automatically packs that package's shipped runtime files, including files
+loaded by their imports. Tests, docs, TypeScript declarations, and source maps are excluded from
+this fallback. Dependencies reached only through fallback files are optional, so a dead file in a
+third-party package warns instead of failing the pack. A computed load that may name another
+package keeps its warning. `--include` remains available for app-owned files and assets and for
+adding files the analyzer cannot see. Every loaded dependency package also carries its root
+`package.json`, so packages that locate their own manifest at run time work without `--include`.
+An optional module that cannot be parsed stays in the payload as raw data with a warning; if a
+required edge later reaches it, the parse error still fails the pack.
 
 Use the narrowest include paths that cover the files the app loads. An included file appears
 under `/app` at its path relative to the project root. A directory include also packs its other
@@ -292,7 +298,8 @@ erasable syntax is accepted: `enum`, `namespace`, parameter properties, `import 
 `--experimental-transform-types`. TypeScript under `node_modules` is not stripped either: Node
 refuses it with `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`, so packing rejects it instead of
 building an artifact that behaves differently. TypeScript outside the payload is not stripped at
-run time. A declaration file that a packed module names and that sits beside it joins the payload
+run time unless a `require.extensions` handler compiles it (for example `ts-node`). A declaration
+file that a packed module names and that sits beside it joins the payload
 as data, so the TypeScript compiler finds its standard library without `--include`.
 
 If your project uses syntax that needs transformation, such as enums, parameter
@@ -333,9 +340,9 @@ Ambient (every linked runtime): `console`, `process`, `timers`, `buffer`, `url`,
 
 On demand: `assert`, `async_hooks`, `child_process`, `constants`, `crypto`, `dgram`,
 `diagnostics_channel`, `dns`, `events`, `fetch`, `ffi`, `fs`, `http`, `http2`, `https`,
-`inspector`, `module`, `net`, `os`, `path`, `perf_hooks`, `querystring`, `readline`, `sea`,
-`sqlite`, `stream`, `string_decoder`, `test`, `tls`, `tty`, `util`, `v8`, `vm`, `worker_threads`,
-`zlib`.
+`inspector`, `module`, `net`, `os`, `path`, `perf_hooks`, `querystring`, `readline`, `repl`,
+`sea`, `sqlite`, `stream`, `string_decoder`, `test`, `tls`, `tty`, `util`, `v8`, `vm`,
+`worker_threads`, `zlib`.
 Subpaths (`fs/promises`, `stream/web`, `path/posix`, `util/types`, …) ship with their module.
 
 `http2` and `sqlite` are optional: a package probing for them does not fail the pack. A module

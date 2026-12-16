@@ -99,16 +99,18 @@ mod unix {
         let root = directory.path();
         let (entry, expected_assets) = write_parallel_host_asset_project(root, ASSET_COUNT);
 
-        let test_target = std::env::current_exe()
-            .expect("test executable path")
-            .parent()
-            .and_then(Path::parent)
-            .expect("test executable lives under target/debug/deps")
-            .join("thinpack-rt");
+        let current_exe = std::env::current_exe().expect("test executable path");
+        let test_target = current_exe
+            .ancestors()
+            .find(|dir| dir.file_name().is_some_and(|name| name == "debug"))
+            .map(|dir| dir.join("thinpack-rt"));
+        let env_target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(|dir| PathBuf::from(dir).join("debug/thinpack-rt"));
         let workspace_target =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/thinpack-rt");
-        let quickjs = [test_target, workspace_target]
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/thinpack-rt"));
+        let quickjs = [test_target, env_target, workspace_target]
             .into_iter()
+            .flatten()
             .find(|path| path.is_file())
             .expect("QuickJS runtime built by `cargo xtask lint`");
         let cli = copy_cli(&directory);
@@ -1855,6 +1857,192 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
     }
 
     #[test]
+    fn a_package_fallback_file_with_a_missing_dependency_warns_instead_of_failing() {
+        let directory = TempDir::new("package-runtime-fallback-missing-dep");
+        let project = directory.path().join("project");
+        let package = project.join("node_modules/widget");
+        fs::create_dir_all(&package).expect("create package directory");
+        fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write the project manifest");
+        let entry = project.join("main.cjs");
+        fs::write(&entry, "require('widget');\n").expect("write the entry");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "widget", "main": "index.cjs" }"#,
+        )
+        .expect("write the package manifest");
+        fs::write(
+            package.join("index.cjs"),
+            "const name = process.argv[2];\nmodule.exports = () => require('./rules/' + name + '.cjs');\n",
+        )
+        .expect("write the package entry");
+        fs::write(
+            package.join("unused.cjs"),
+            "module.exports = require('missing-dep');\n",
+        )
+        .expect("write an unused package file with a missing dependency");
+
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &project,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "pack failed:\n{stderr}");
+        assert!(
+            stderr.contains("optional dependency `missing-dep` is missing"),
+            "{stderr}"
+        );
+
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert!(
+            pack.manifest
+                .files
+                .iter()
+                .any(|file| file.path == "/app/node_modules/widget/unused.cjs")
+        );
+    }
+
+    #[test]
+    fn a_type_script_umd_factory_wrapper_packs_its_factory_requires() {
+        let directory = TempDir::new("typescript-umd-factory");
+        let project = directory.path().join("project");
+        let package = project.join("node_modules/jsonc-parser");
+        fs::create_dir_all(package.join("lib/umd/impl")).expect("create package directory");
+        fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write the project manifest");
+        let entry = project.join("main.cjs");
+        fs::write(
+            &entry,
+            "console.log(require('jsonc-parser').format('{}'));\n",
+        )
+        .expect("write the entry");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "jsonc-parser", "main": "lib/umd/main.js" }"#,
+        )
+        .expect("write the package manifest");
+        fs::write(
+            package.join("lib/umd/main.js"),
+            "(function (factory) {\n\
+               if (typeof module === 'object' && typeof module.exports === 'object') {\n\
+                 var v = factory(require, exports);\n\
+                 if (v !== undefined) module.exports = v;\n\
+               } else if (typeof define === 'function' && define.amd) {\n\
+                 define(['require', 'exports', './impl/format', './impl/edit'], factory);\n\
+               }\n\
+             })(function (require, exports) {\n\
+               'use strict';\n\
+               const formatter = require('./impl/format');\n\
+               const edit = require('./impl/edit');\n\
+               exports.format = formatter.format;\n\
+               exports.edit = edit;\n\
+             });\n",
+        )
+        .expect("write the UMD package entry");
+        fs::write(
+            package.join("lib/umd/impl/format.js"),
+            "exports.format = (value) => value;\n",
+        )
+        .expect("write the formatter");
+        fs::write(
+            package.join("lib/umd/impl/edit.js"),
+            "exports.edit = () => {};\n",
+        )
+        .expect("write the editor");
+
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &project,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "pack failed:\n{stderr}");
+        assert!(!stderr.contains("non-literal"), "{stderr}");
+
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let paths: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        for path in [
+            "/app/node_modules/jsonc-parser/lib/umd/impl/format.js",
+            "/app/node_modules/jsonc-parser/lib/umd/impl/edit.js",
+        ] {
+            assert!(paths.contains(&path), "{path} was not packed: {paths:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_repl_require_selects_the_repl_builtin() {
+        let directory = TempDir::new("bare-repl-builtin");
+        let project = directory.path().join("project");
+        fs::create_dir_all(&project).expect("create project directory");
+        fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write project manifest");
+        let entry = project.join("main.cjs");
+        fs::write(&entry, "module.exports = require('repl');\n").expect("write entry");
+
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &project,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "pack failed:\n{stderr}");
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert!(
+            pack.manifest.capabilities.iter().any(|name| name == "repl"),
+            "{:?}",
+            pack.manifest.capabilities
+        );
+    }
+
+    #[test]
+    fn a_bare_unsupported_node_builtin_does_not_suggest_allow_missing() {
+        let directory = TempDir::new("bare-unsupported-builtin");
+        let project = directory.path().join("project");
+        fs::create_dir_all(&project).expect("create project directory");
+        fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write project manifest");
+        let entry = project.join("main.cjs");
+        fs::write(&entry, "require('wasi');\n").expect("write entry");
+
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &project,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("unsupported Node.js builtin `wasi`"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("--allow-missing"), "{stderr}");
+    }
+
+    #[test]
     fn a_computed_module_load_packs_only_its_literal_extension() {
         let directory = TempDir::new("computed-module-directory");
         let project = directory.path().join("project");
@@ -2563,10 +2751,10 @@ module.exports = function loadSystemModule(networkEnabled) {
             &entry,
             &["--compression", "invalid", "--output", invalid_output_arg],
         );
-        assert!(!invalid.status.success());
+        assert_eq!(invalid.status.code(), Some(2));
         let error = String::from_utf8_lossy(&invalid.stderr);
         assert!(
-            error.contains("unknown compression level `invalid`"),
+            error.contains("invalid value 'invalid' for '--compression"),
             "{error}"
         );
         assert!(!invalid_output.exists());
@@ -2913,10 +3101,10 @@ module.exports = function loadSystemModule(networkEnabled) {
             ("--link-kit", "link-kit"),
         ] {
             let result = run_pack(&cli, directory.path(), &entry, &[option, value]);
-            assert!(!result.status.success(), "accepted {option}");
+            assert_eq!(result.status.code(), Some(2), "accepted {option}");
             assert!(
                 String::from_utf8_lossy(&result.stderr)
-                    .contains(&format!("unknown option `{option}`")),
+                    .contains(&format!("unexpected argument '{option}'")),
                 "unexpected {option} error: {}",
                 String::from_utf8_lossy(&result.stderr)
             );

@@ -2056,6 +2056,77 @@ if (process.argv[2] === 'child') {
         error: None,
     },
     PackedTest {
+        name: "packed::child-process-env",
+        directory: "child-process-env",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { spawn, spawnSync } = require('node:child_process');
+if (process.argv[2] === 'child') {
+  console.log(process.env.THINPACK_CHILD_ENV ?? 'missing');
+} else {
+  process.env.THINPACK_CHILD_ENV = 'mutated';
+  const explicit = spawnSync(process.execPath, ['child'], {
+    encoding: 'utf8',
+    env: { ...process.env, THINPACK_CHILD_ENV: 'explicit' },
+  });
+  assert.equal(explicit.status, 0);
+  assert.equal(explicit.stdout.trim(), 'explicit');
+  const child = spawn(process.execPath, ['child'], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let output = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.on('close', (code) => {
+    assert.equal(code, 0);
+    assert.equal(output.trim(), 'mutated');
+    console.log('child process env ok');
+  });
+}
+",
+        )],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::stdin-pipe",
+        directory: "stdin-pipe",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+if (process.argv[2] === 'child') {
+  const { Writable } = require('node:stream');
+  const chunks = [];
+  const destination = new Writable({
+    write(chunk, _encoding, callback) {
+      chunks.push(chunk.toString());
+      callback();
+    },
+  });
+  process.stdin.pipe(destination);
+  process.stdin.on('end', () => { console.log(`piped:${chunks.join('')}`); });
+} else {
+  const child = spawn(process.execPath, ['child'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let output = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.on('close', (code) => {
+    assert.equal(code, 0);
+    assert.equal(output.trim(), 'piped:hello stdin');
+    console.log('stdin pipe ok');
+  });
+  child.stdin.end('hello stdin');
+}
+",
+        )],
+        capabilities: &["assert", "child_process", "stream"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::module-parent",
         directory: "module-parent",
         entry: "/app/main.js",
@@ -2074,6 +2145,104 @@ console.log('module.parent ok');
             ("/app/child.cjs", "exports.parent = module.parent;\n"),
         ],
         capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::module-require",
+        directory: "module-require",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+assert.equal(typeof module.require, 'function');
+assert.equal(Object.keys(module).includes('require'), false);
+assert.equal(module.require('node:path').basename('/a/b.txt'), 'b.txt');
+assert.equal(module.require('./child.cjs'), 42);
+const childModule = require.cache[require.resolve('./child.cjs')];
+assert.equal(typeof childModule.require, 'function');
+assert.equal(childModule.require('./grandchild.cjs'), 7);
+let missing;
+try { module.require('./missing.cjs'); } catch (error) { missing = error; }
+assert.equal(missing.code, 'MODULE_NOT_FOUND');
+assert.ok(missing.message.includes('Require stack:'));
+assert.ok(missing.message.includes('/app/main.cjs'));
+console.log('module.require ok');
+",
+            ),
+            ("/app/child.cjs", "module.exports = 42;\n"),
+            ("/app/grandchild.cjs", "module.exports = 7;\n"),
+        ],
+        capabilities: &["assert", "path"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::module-preload",
+        directory: "module-preload",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+assert.equal(typeof Module._preloadModules, 'function');
+Module._preloadModules(undefined);
+Module._preloadModules(null);
+Module._preloadModules('ignored');
+Module._preloadModules([]);
+Module._preloadModules(['/app/preload.cjs']);
+assert.equal(globalThis.__preloaded, 42);
+assert.throws(
+  () => Module._preloadModules([7]),
+  (error) => error.code === 'ERR_INVALID_ARG_TYPE',
+);
+console.log('module preload ok');
+",
+            ),
+            (
+                "/app/preload.cjs",
+                "globalThis.__preloaded = (globalThis.__preloaded ?? 0) + 42;\n",
+            ),
+        ],
+        capabilities: &["assert", "module"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::module-run-main",
+        directory: "module-run-main",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+
+assert.equal(typeof Module.runMain, 'function');
+const savedArgv = process.argv;
+process.argv = [savedArgv[0]];
+assert.throws(
+  () => Module.runMain(),
+  (error) => error.code === 'ERR_MISSING_ARGS',
+);
+process.argv = savedArgv;
+
+const file = path.join(process.cwd(), 'host-script.ts');
+fs.writeFileSync(file, 'const value: number = 41;\nglobalThis.__ranMain = value + 1;\n');
+Module._extensions['.ts'] = function (module, filename) {
+  const source = fs.readFileSync(filename, 'utf8').replace(/: number/g, '');
+  module._compile(source, filename);
+};
+process.argv = [savedArgv[0], file];
+Module.runMain();
+assert.equal(globalThis.__ranMain, 42);
+console.log('module.runMain ok');
+",
+        )],
+        capabilities: &["assert", "fs", "module", "path"],
         error: None,
     },
     PackedTest {
@@ -2301,6 +2470,106 @@ setImmediate(() => {
 ",
         )],
         capabilities: &["assert", "stream"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::stdio-event-emitter",
+        directory: "stdio-event-emitter",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const { Readable } = require('node:stream');
+
+for (const name of ['stdin', 'stdout', 'stderr']) {
+  const stream = process[name];
+  for (const method of [
+    'on', 'once', 'addListener', 'prependListener', 'prependOnceListener',
+    'off', 'removeListener', 'removeAllListeners', 'emit', 'listeners',
+    'rawListeners', 'listenerCount', 'eventNames', 'getMaxListeners', 'setMaxListeners',
+  ]) {
+    assert.equal(typeof stream[method], 'function', `${name}.${method}`);
+  }
+  assert.equal(stream.listenerCount('custom'), 0);
+  const calls = [];
+  const first = (...args) => calls.push(['first', ...args]);
+  const second = (...args) => calls.push(['second', ...args]);
+  stream.on('custom', second);
+  stream.prependListener('custom', first);
+  assert.equal(stream.emit('custom', 1), true);
+  assert.deepEqual(calls, [['first', 1], ['second', 1]]);
+  assert.equal(stream.listenerCount('custom'), 2);
+  assert.deepEqual(stream.listeners('custom'), [first, second]);
+  assert.equal(stream.rawListeners('custom').length, 2);
+  assert.ok(stream.eventNames().includes('custom'));
+  let onceCalls = 0;
+  stream.once('once-custom', () => { onceCalls += 1; });
+  stream.emit('once-custom');
+  stream.emit('once-custom');
+  assert.equal(onceCalls, 1);
+  let prependOnceCalls = 0;
+  const prependOnce = () => { prependOnceCalls += 1; };
+  stream.prependOnceListener('prepend-once', prependOnce);
+  assert.deepEqual(stream.listeners('prepend-once'), [prependOnce]);
+  stream.emit('prepend-once');
+  stream.emit('prepend-once');
+  assert.equal(prependOnceCalls, 1);
+  stream.removeAllListeners('custom');
+  assert.equal(stream.listenerCount('custom'), 0);
+  assert.equal(stream.emit('custom'), false);
+  assert.equal(stream.setMaxListeners(20), stream);
+  assert.equal(stream.getMaxListeners(), 20);
+}
+process.stdin.on('end', () => {});
+process.stdin.emit('end');
+const piped = [];
+process.stdout.on('pipe', (source) => piped.push(source));
+let prepended = false;
+process.stdout.prependOnceListener('pipe', () => { prepended = true; });
+const source = Readable.from(['stdio emitter pipe ok\n']);
+source.pipe(process.stdout);
+assert.equal(prepended, true);
+assert.equal(piped.length, 1);
+assert.equal(process.stdout.emit('unpipe', source), true);
+setTimeout(() => console.log('stdio event emitter ok'), 20);
+",
+        )],
+        capabilities: &["assert", "stream"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::repl-module",
+        directory: "repl-module",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const repl = require('repl');
+const nodeRepl = require('node:repl');
+assert.equal(repl, nodeRepl);
+assert.equal(typeof repl.start, 'function');
+assert.equal(typeof repl.REPLServer, 'function');
+assert.equal(typeof repl.Recoverable, 'function');
+assert.equal(typeof repl.writer, 'function');
+assert.equal(typeof repl.isValidSyntax, 'function');
+const cause = new SyntaxError('incomplete');
+const recoverable = new repl.Recoverable(cause);
+assert.ok(recoverable instanceof SyntaxError);
+assert.equal(recoverable.err, cause);
+assert.equal(typeof repl.writer({ value: 1 }), 'string');
+assert.equal(typeof repl.isValidSyntax('1 + 1'), 'boolean');
+const server = new repl.REPLServer();
+assert.equal(typeof server.defineCommand, 'function');
+server.defineCommand('hello', { help: 'say hello', action() {} });
+assert.equal(typeof server.commands.hello.action, 'function');
+assert.equal(server.close(), server);
+assert.throws(() => repl.start({}), (error) => error.code === 'ERR_NOT_IMPLEMENTED');
+console.log('repl stub ok');
+",
+        )],
+        capabilities: &["assert", "repl"],
         error: None,
     },
     PackedTest {
@@ -3553,12 +3822,26 @@ fn run_process_argv_test(binary: &Path, directory: &Path) -> super::Outcome {
     super::Outcome::Passed
 }
 
+fn cache_stamps(directory: &Path) -> io::Result<Vec<(PathBuf, std::time::SystemTime)>> {
+    let mut stamps = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        if metadata.is_file() && metadata.len() > 0 {
+            stamps.push((entry.path(), metadata.modified()?));
+        }
+    }
+    stamps.sort();
+    Ok(stamps)
+}
+
 fn run_bytecode_cache_test(binary: &Path, directory: &Path) -> super::Outcome {
     let cache_directory = directory.join("bytecode-cache");
     if let Err(error) = fs::create_dir(&cache_directory) {
         return super::Outcome::Failed(format!("cannot create bytecode cache directory: {error}"));
     }
 
+    let mut first_run = Vec::new();
     for run in 1..=2 {
         let mut command = Command::new(binary);
         command
@@ -3570,27 +3853,35 @@ fn run_bytecode_cache_test(binary: &Path, directory: &Path) -> super::Outcome {
         {
             return super::Outcome::Failed(format!("packed run {run} failed:\n{report}"));
         }
+        if run == 1 {
+            // A cache hit must leave the files from the first run untouched;
+            // rewriting them on every run defeats the cache.
+            thread::sleep(Duration::from_millis(20));
+            first_run = match cache_stamps(&cache_directory) {
+                Ok(stamps) if !stamps.is_empty() => stamps,
+                Ok(_) => {
+                    return super::Outcome::Failed(
+                        "THINPACK_BC_CACHE_DIR had no non-empty cache files after the first packed run"
+                            .to_owned(),
+                    );
+                }
+                Err(error) => {
+                    return super::Outcome::Failed(format!(
+                        "cannot read bytecode cache directory: {error}"
+                    ));
+                }
+            };
+        }
     }
 
-    let entries = match fs::read_dir(&cache_directory) {
-        Ok(entries) => entries,
+    match cache_stamps(&cache_directory) {
+        Ok(second_run) if second_run == first_run => super::Outcome::Passed,
+        Ok(_) => super::Outcome::Failed(
+            "bytecode cache files were rewritten on the second run instead of read".to_owned(),
+        ),
         Err(error) => {
-            return super::Outcome::Failed(format!(
-                "cannot read bytecode cache directory: {error}"
-            ));
+            super::Outcome::Failed(format!("cannot read bytecode cache directory: {error}"))
         }
-    };
-    let populated = entries.filter_map(Result::ok).any(|entry| {
-        entry
-            .metadata()
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
-    });
-    if populated {
-        super::Outcome::Passed
-    } else {
-        super::Outcome::Failed(
-            "THINPACK_BC_CACHE_DIR had no non-empty cache files after two packed runs".to_owned(),
-        )
     }
 }
 
