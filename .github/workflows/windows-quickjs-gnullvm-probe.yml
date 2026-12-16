@@ -25,12 +25,12 @@ jobs:
       CARGO_INCREMENTAL: '0'
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ env.PRODUCT_REVISION }}
           persist-credentials: false
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           path: probe
