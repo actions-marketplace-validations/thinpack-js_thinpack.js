@@ -7,7 +7,7 @@ use thinpack_analyze::{
 };
 use thinpack_caps::Module;
 
-use thinpack_resolve::normalize;
+use thinpack_resolve::{HostFs, Resolver, normalize};
 
 use crate::bundle::project_root;
 use crate::options::Options;
@@ -31,7 +31,9 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed, B
     let mut conditions = options.conditions.clone();
     conditions.sort_unstable();
     conditions.dedup();
-    let included = expand_includes(&root, &options.include)?;
+    let mut include_roots = options.include.clone();
+    include_roots.extend(discover_babel_config_packages(&root));
+    let included = expand_includes(&root, &include_roots)?;
     let directories = ProjectDirectories { root: &root };
     let mut analysis = analyze_roots_with_directories(
         &entry,
@@ -77,6 +79,91 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed, B
     })
 }
 
+/// Babel resolves preset and plugin package names written in its JSON config
+/// relative to the config directory. A standalone pack has to carry those
+/// packages even though no JavaScript module imports them statically.
+fn discover_babel_config_packages(root: &Path) -> Vec<PathBuf> {
+    let config_path = [".babelrc", ".babelrc.json", "babel.config.json"]
+        .into_iter()
+        .map(|name| root.join(name))
+        .find(|path| path.is_file());
+    let Some(config_path) = config_path else {
+        return Vec::new();
+    };
+    let Ok(bytes) = std::fs::read(&config_path) else {
+        return Vec::new();
+    };
+    let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Vec::new();
+    };
+    let resolver = Resolver::new(&HostFs);
+    let mut packages = Vec::new();
+    for (field, kind) in [("presets", "preset"), ("plugins", "plugin")] {
+        let Some(entries) = config.get(field).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for entry in entries {
+            let name = match entry {
+                serde_json::Value::String(name) => name.as_str(),
+                serde_json::Value::Array(items) => {
+                    let Some(name) = items.first().and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    name
+                }
+                _ => continue,
+            };
+            if name.starts_with('.') || name.starts_with('/') {
+                continue;
+            }
+            let specifier = standardize_babel_package(kind, name);
+            let Ok(entry_path) = resolver.resolve_path(&specifier, &config_path) else {
+                continue;
+            };
+            let package_name = thinpack_resolve::package_name(&specifier);
+            let package_path = Path::new(package_name);
+            let Some(directory) = entry_path.parent().and_then(|parent| {
+                parent.ancestors().find(|ancestor| {
+                    ancestor.ends_with(package_path) && ancestor.join("package.json").is_file()
+                })
+            }) else {
+                continue;
+            };
+            let directory = directory.to_path_buf();
+            if !packages.contains(&directory) {
+                packages.push(directory);
+            }
+        }
+    }
+    packages
+}
+
+fn standardize_babel_package(kind: &str, name: &str) -> String {
+    let name = name.strip_prefix("module:").unwrap_or(name);
+    if let Some(rest) = name.strip_prefix("@babel/") {
+        if rest.starts_with(&format!("{kind}-")) {
+            return name.to_owned();
+        }
+        return format!("@babel/{kind}-{rest}");
+    }
+    if name.starts_with('@') {
+        let Some((scope, package)) = name.split_once('/') else {
+            return format!("{name}/babel-{kind}");
+        };
+        let marker = format!("babel-{kind}");
+        if package.starts_with(&format!("{kind}-")) || package.contains(&marker) {
+            return name.to_owned();
+        }
+        return format!("{scope}/babel-{kind}-{package}");
+    }
+    let prefix = format!("babel-{kind}-");
+    if name.starts_with(&prefix) {
+        name.to_owned()
+    } else {
+        format!("{prefix}{name}")
+    }
+}
+
 /// The project's policy for directories the graph discovers. The payload is
 /// rooted at the project, so a directory outside it or above a bounded scan
 /// boundary stays with the host. An implicit scan never follows a link.
@@ -105,10 +192,25 @@ impl StaticDirPolicy for ProjectDirectories<'_> {
         }
         let mut expansion = DirectoryExpansion::default();
         if data {
-            collect_files(&directory, false, None, &mut expansion.data)?;
+            let data_filter = filter.is_runtime_package().then_some(filter);
+            collect_files(
+                &directory,
+                &directory,
+                false,
+                data_filter,
+                false,
+                &mut expansion.data,
+            )?;
         }
         if modules {
-            collect_files(&directory, false, Some(filter), &mut expansion.modules)?;
+            collect_files(
+                &directory,
+                &directory,
+                false,
+                Some(filter),
+                true,
+                &mut expansion.modules,
+            )?;
         }
         Ok(expansion)
     }
@@ -126,13 +228,21 @@ fn expandable_scan(root: &Path, directory: &Path) -> bool {
         return false;
     }
     let mut path = root.to_path_buf();
+    let mut inside_node_modules = false;
     for part in relative {
+        if part == "node_modules" {
+            inside_node_modules = true;
+        }
         path.push(part);
         if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
             return false;
         }
     }
-    !directory.join("package.json").is_file()
+    // A dependency package root inside node_modules is a bounded directory a
+    // program can resolve and scan for runtime assets (Node-RED's nodes package).
+    // Project package roots and arbitrary directories with manifests still need
+    // an explicit --include.
+    inside_node_modules || !directory.join("package.json").is_file()
 }
 
 fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>, Box<dyn Error>> {
@@ -165,7 +275,7 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>, Bo
             )
         })?;
         if metadata.is_dir() {
-            collect_files(&path, true, None, &mut files)?;
+            collect_files(&path, &path, true, None, false, &mut files)?;
         } else {
             files.push(path);
         }
@@ -177,12 +287,15 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>, Bo
 
 /// Collect every regular file under `directory`. An `--include` follows links; an
 /// implicitly scanned directory does not, so a link cannot carry host files into
-/// the payload. No filter means data, which keeps every file; a filter keeps only
-/// the computed module-load candidates.
+/// the payload. `modules` selects only the filter's module candidates; otherwise
+/// every accepted file is data. Package fallback scans also skip tests, docs,
+/// declarations, and source maps.
 fn collect_files(
+    root: &Path,
     directory: &Path,
     follow_links: bool,
     filter: Option<&StaticDir>,
+    modules: bool,
     files: &mut Vec<PathBuf>,
 ) -> std::io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
@@ -193,12 +306,19 @@ fn collect_files(
         } else {
             entry.file_type()?
         };
+        if let Some(filter) = filter
+            && !filter.accepts_runtime_entry(root, &path, file_type.is_dir())
+        {
+            continue;
+        }
         if file_type.is_dir() {
             if entry.file_name() != ".git" && (follow_links || entry.file_name() != "node_modules")
             {
-                collect_files(&path, follow_links, filter, files)?;
+                collect_files(root, &path, follow_links, filter, modules, files)?;
             }
-        } else if file_type.is_file() && filter.is_none_or(|filter| filter.accepts(&path)) {
+        } else if file_type.is_file()
+            && (!modules || filter.is_none_or(|filter| filter.accepts(&path)))
+        {
             files.push(path);
         }
     }

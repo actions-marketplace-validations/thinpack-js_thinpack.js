@@ -1,17 +1,17 @@
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 #[must_use]
 pub fn init() -> Extension {
     const STARTUP: &[ExtensionFileSource] = &[
         ExtensionFileSource::new_compressed(
             "thinpack:node/buffer",
-            thinpack_js::js!("buffer/buffer.js"),
+            thinpack_js::js_script!("buffer/buffer.js"),
         ),
         ExtensionFileSource::new_compressed(
             "thinpack:node/buffer-globals",
-            thinpack_js::js!("buffer/buffer_globals.js"),
+            thinpack_js::js_script!("buffer/buffer_globals.js"),
         ),
     ];
     const BUILTINS: &[ExtensionFileSource] = &[

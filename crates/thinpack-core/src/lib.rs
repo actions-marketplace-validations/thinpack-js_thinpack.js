@@ -1,3 +1,6 @@
+//! Engine lifecycle, embedded builtins, worker IPC and shared runtime types for
+//! Thinpack on the native `rquickjs` engine seam.
+
 mod assets;
 
 mod backend;
@@ -15,6 +18,8 @@ mod isolate;
 mod js;
 
 mod runtime;
+
+pub mod uv;
 
 mod virtual_files;
 

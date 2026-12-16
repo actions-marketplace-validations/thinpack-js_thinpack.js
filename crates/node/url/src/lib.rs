@@ -2,17 +2,21 @@ mod ops;
 
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 use crate::ops::OPS;
 
 #[must_use]
 pub fn init() -> Extension {
     const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
-        "thinpack:node/url",
-        thinpack_js::js!("whatwg_url.js"),
+        "thinpack:node/url-globals",
+        thinpack_js::js_script!("url_globals.js"),
     )];
     const BUILTINS: &[ExtensionFileSource] = &[
+        ExtensionFileSource::new_compressed(
+            "node:thinpack/internal/url_impl",
+            thinpack_js::js!("whatwg_url.js"),
+        ),
         ExtensionFileSource::new_compressed("node:url", thinpack_js::js!("node-url.js")),
         ExtensionFileSource::new_compressed(
             "node:thinpack/internal/url_binding",

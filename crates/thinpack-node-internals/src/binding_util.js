@@ -1,7 +1,7 @@
 (() => {
+  const core = globalThis.__thinpack.core;
   const types = require("node:thinpack/internal/binding/types");
   const { codes } = require("node:thinpack/internal/errors");
-  const { op_binding_get_own_non_index_properties } = Deno.core.ops;
   const ALL_PROPERTIES = 0;
   const ONLY_ENUMERABLE = 2;
   const SKIP_SYMBOLS = 8;
@@ -10,7 +10,7 @@
   const kRejected = 2;
 
   const getOwnNonIndexProperties = (object, filter) =>
-    op_binding_get_own_non_index_properties(object, filter);
+    core.getOwnNonIndexProperties(object, filter);
   const getConstructorName = (object) => {
     let current = object;
     while (current !== null) {
@@ -26,10 +26,10 @@
     }
     return "";
   };
-  // `Deno.core.getPromiseDetails` returns the engine's real promise state
-  // (0 pending, 1 fulfilled, 2 rejected) and settlement value.
+  // `core.getPromiseDetails` returns the engine's real
+  // promise state (0 pending, 1 fulfilled, 2 rejected) and settlement value.
   const getPromiseDetails = (value) =>
-    types.isPromise(value) ? Deno.core.getPromiseDetails(value) : undefined;
+    types.isPromise(value) ? core.getPromiseDetails(value) : undefined;
   const getProxyDetails = () => undefined;
   const getExternalValue = () => undefined;
   const previewEntries = (value, withIsKeyValue) => {

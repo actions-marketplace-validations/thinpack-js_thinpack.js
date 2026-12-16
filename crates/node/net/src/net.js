@@ -1,5 +1,28 @@
 (() => {
+  const core = globalThis.__thinpack.core;
+  const {
+    op_net_accept,
+    op_net_cancel_connect,
+    op_net_cancel_read,
+    op_net_close,
+    op_net_close_listener,
+    op_net_connect,
+    op_net_connect_unix,
+    op_net_from_fd,
+    op_net_info,
+    op_net_listen,
+    op_net_listen_fd,
+    op_net_listen_info,
+    op_net_listen_unix,
+    op_net_read,
+    op_net_set_keep_alive,
+    op_net_set_no_delay,
+    op_net_shutdown,
+    op_net_write,
+  } = core.ops;
+  const { refOpPromise, unrefOpPromise } = core;
   const { Duplex } = require("node:stream");
+  const { EventEmitter } = require("node:events");
   const { codes, opErrorParts } = require("node:thinpack/internal/errors");
   const { UVException } = require("node:thinpack/internal/errors");
   const { parseAddress } = require("node:thinpack/internal/net/address");
@@ -44,6 +67,29 @@
     return undefined;
   };
 
+  // Streams encode string writes through the generic Buffer.from path, which is
+  // comparatively expensive for the short ASCII headers and payloads network code
+  // sends (callers only use this path for short strings; longer strings encode
+  // through the stream's native write op). Non-ASCII and other encodings keep the
+  // stream's normal conversion.
+  const FastBuffer = Buffer[Symbol.species];
+  const asciiBuffer = (chunk, encoding) => {
+    if (typeof encoding === "function") encoding = undefined;
+    if (encoding !== undefined && encoding !== null && encoding !== "" &&
+        encoding !== "utf8" && encoding !== "utf-8" &&
+        encoding !== "latin1" && encoding !== "binary" && encoding !== "ascii") {
+      return null;
+    }
+    const length = chunk.length;
+    const bytes = new FastBuffer(length);
+    for (let index = 0; index < length; index += 1) {
+      const code = chunk.charCodeAt(index);
+      if (code > 127) return null;
+      bytes[index] = code;
+    }
+    return bytes;
+  };
+
   class Socket extends Duplex {
     #id = 0;
     #connecting = false;
@@ -60,6 +106,32 @@
     #attempt = 0;
     #localFamily = undefined;
     #pending = null;
+    #writeCallback = null;
+
+    #readSuccess = (chunk) => {
+      try {
+        this.#onReadChunk(chunk);
+      } catch (error) {
+        this.#readError(error);
+      }
+    };
+
+    #readFailure = (error) => {
+      this.#readError(error);
+    };
+
+    #writeSuccess = (written) => {
+      const callback = this.#writeCallback;
+      this.#writeCallback = null;
+      this.bytesWritten += written;
+      callback();
+    };
+
+    #writeFailure = (error) => {
+      const callback = this.#writeCallback;
+      this.#writeCallback = null;
+      callback(socketError(error, "write", this.remoteAddress));
+    };
 
     constructor(options = {}) {
       super({ ...options, allowHalfOpen: options.allowHalfOpen ?? false });
@@ -79,6 +151,30 @@
       }
     }
 
+    write(chunk, encoding, callback) {
+      if (typeof chunk === "string" && chunk.length <= 48 &&
+          this._writableState?.decodeStrings !== false) {
+        const bytes = asciiBuffer(chunk, encoding);
+        if (bytes !== null) {
+          chunk = bytes;
+          if (typeof encoding !== "function") encoding = undefined;
+        }
+      }
+      return Duplex.prototype.write.call(this, chunk, encoding, callback);
+    }
+
+    end(chunk, encoding, callback) {
+      if (typeof chunk === "string" && chunk.length <= 48 &&
+          this._writableState?.decodeStrings !== false) {
+        const bytes = asciiBuffer(chunk, encoding);
+        if (bytes !== null) {
+          chunk = bytes;
+          if (typeof encoding !== "function") encoding = undefined;
+        }
+      }
+      return Duplex.prototype.end.call(this, chunk, encoding, callback);
+    }
+
     get pending() {
       return this.#connecting;
     }
@@ -88,7 +184,7 @@
       }
       let id;
       try {
-        id = Deno.core.ops.op_net_from_fd(fd);
+        id = op_net_from_fd(fd);
       } catch (error) {
         throw socketError(error, "open");
       }
@@ -100,7 +196,7 @@
       activeSockets.add(this);
       this.once("close", () => activeSockets.delete(this));
       this._thinpackConnectionId = id;
-      const [kind, localRaw, remoteRaw] = Deno.core.ops.op_net_info(id).split("\0");
+      const [kind, localRaw, remoteRaw] = op_net_info(id).split("\0");
       this.connecting = false;
       this.#connecting = false;
       if (kind !== "tcp") {
@@ -137,15 +233,15 @@
       }
 
       const connecting = path === undefined
-        ? Deno.core.ops.op_net_connect(String(host), port, this.#attempt)
-        : Deno.core.ops.op_net_connect_unix(path, this.#attempt);
+        ? op_net_connect(String(host), port, this.#attempt)
+        : op_net_connect_unix(path, this.#attempt);
       this.#connectPending = connecting;
-      if (this.#unrefed) Deno.core.unrefOpPromise(connecting);
+      if (this.#unrefed) unrefOpPromise(connecting);
       connecting
         .then((id) => {
           this.#connectPending = null;
           if (this.destroyed) {
-            Deno.core.ops.op_net_close(id);
+            op_net_close(id);
             return;
           }
           this.#adopt(id);
@@ -182,63 +278,66 @@
       pending.run();
     }
 
+    #pump() {
+      const pending = op_net_read(this.#id);
+      this.#readPending = pending;
+      if (this.#unrefed) unrefOpPromise(pending);
+      pending.then(this.#readSuccess, this.#readFailure);
+    }
+
+    #readError(error) {
+      this.#readPending = null;
+      this.#reading = false;
+      if (this.#released) {
+        this.#settleRelease();
+        return;
+      }
+      if (!this.destroyed) this.destroy(socketError(error, "read", this.remoteAddress));
+    }
+
+    #onReadChunk(chunk) {
+      this.#readPending = null;
+      if (this.#released) {
+        this.#reading = false;
+        this.#settleRelease();
+        return;
+      }
+      if (this.destroyed) {
+        this.#reading = false;
+        return;
+      }
+      if (chunk.length === 0) {
+        this.#reading = false;
+        this.push(null);
+        // `net.Socket` closes its writable half on EOF unless allowHalfOpen is set,
+        // even while the readable side is paused. The stream's own end hook only runs
+        // once the readable side is consumed, which is too late for a paused socket.
+        if (this.allowHalfOpen === false && !this.writableEnded) this.end();
+        if (this.allowHalfOpen === false && this.readableFlowing === null) {
+          // A paused readable never emits 'end', so release the handle explicitly once
+          // the writable half has finished.
+          if (this.writableFinished) this.destroy();
+          else this.once("finish", () => this.destroy());
+        }
+        return;
+      }
+      this.bytesRead += chunk.length;
+      const wantsMore = this.push(chunk);
+      if (this.#timeoutDuration > 0) this.#refreshTimeout();
+      if (this.#released) {
+        this.#reading = false;
+        this.#settleRelease();
+      } else if (wantsMore && !this.destroyed) {
+        this.#pump();
+      } else {
+        this.#reading = false;
+      }
+    }
+
     _read() {
       if (!this.readable || this.#released || this.#reading || this.#id === 0) return;
       this.#reading = true;
-      const pump = () => {
-        const pending = Deno.core.ops.op_net_read(this.#id);
-        this.#readPending = pending;
-        if (this.#unrefed) Deno.core.unrefOpPromise(pending);
-        pending
-          .then((chunk) => {
-            this.#readPending = null;
-            if (this.#released) {
-              this.#reading = false;
-              this.#settleRelease();
-              return;
-            }
-            if (this.destroyed) {
-              this.#reading = false;
-              return;
-            }
-            if (chunk.length === 0) {
-              this.#reading = false;
-              this.push(null);
-              // `net.Socket` closes its writable half on EOF unless allowHalfOpen is set,
-              // even while the readable side is paused. The stream's own end hook only runs
-              // once the readable side is consumed, which is too late for a paused socket.
-              if (this.allowHalfOpen === false && !this.writableEnded) this.end();
-              if (this.allowHalfOpen === false && this.readableFlowing === null) {
-                // A paused readable never emits 'end', so release the handle explicitly once
-                // the writable half has finished.
-                if (this.writableFinished) this.destroy();
-                else this.once("finish", () => this.destroy());
-              }
-              return;
-            }
-            this.bytesRead += chunk.length;
-            const wantsMore = this.push(chunk);
-            this.#refreshTimeout();
-            if (this.#released) {
-              this.#reading = false;
-              this.#settleRelease();
-            } else if (wantsMore && !this.destroyed) {
-              pump();
-            } else {
-              this.#reading = false;
-            }
-          })
-          .catch((error) => {
-            this.#readPending = null;
-            this.#reading = false;
-            if (this.#released) {
-              this.#settleRelease();
-              return;
-            }
-            if (!this.destroyed) this.destroy(socketError(error, "read", this.remoteAddress));
-          });
-      };
-      pump();
+      this.#pump();
     }
 
     _write(chunk, encoding, callback) {
@@ -250,14 +349,9 @@
     }
 
     #writeNow(chunk, callback) {
-      this.#refreshTimeout();
-      Deno.core.ops
-        .op_net_write(this.#id, chunk)
-        .then((written) => {
-          this.bytesWritten += written;
-          callback();
-        })
-        .catch((error) => callback(socketError(error, "write", this.remoteAddress)));
+      if (this.#timeoutDuration > 0) this.#refreshTimeout();
+      this.#writeCallback = callback;
+      op_net_write(this.#id, chunk).then(this.#writeSuccess, this.#writeFailure);
     }
 
     _final(callback) {
@@ -272,7 +366,7 @@
     }
 
     #shutdownNow(callback) {
-      Deno.core.ops.op_net_shutdown(this.#id).then(
+      op_net_shutdown(this.#id).then(
         () => callback(),
         (error) => callback(socketError(error, "shutdown", this.remoteAddress)),
       );
@@ -294,13 +388,13 @@
         // `op_net_close` only shuts the fd down (a no-op on a pipe-backed fd),
         // so a blocked read would keep the transport alive and the event loop
         // could never drain.
-        if (this.#readPending !== null) Deno.core.ops.op_net_cancel_read(this.#id);
-        Deno.core.ops.op_net_close(this.#id);
+        if (this.#readPending !== null) op_net_cancel_read(this.#id);
+        op_net_close(this.#id);
         this.#id = 0;
       } else {
         this.#pending = null;
         if (this.#attempt !== 0) {
-          Deno.core.ops.op_net_cancel_connect(this.#attempt);
+          op_net_cancel_connect(this.#attempt);
         }
       }
       this.connecting = false;
@@ -318,7 +412,7 @@
     }
     _thinpackReleaseSocket() {
       this.#released = true;
-      if (this.#readPending !== null) Deno.core.ops.op_net_cancel_read(this.#id);
+      if (this.#readPending !== null) op_net_cancel_read(this.#id);
       if (!this.#reading) return Promise.resolve();
       return new Promise((resolve) => this.#releaseWaiters.push(resolve));
     }
@@ -360,13 +454,13 @@
     }
     setNoDelay(noDelay = true) {
       if (this.#isStream || this.#id === 0) return this;
-      Deno.core.ops.op_net_set_no_delay(this.#id, Boolean(noDelay));
+      op_net_set_no_delay(this.#id, Boolean(noDelay));
       return this;
     }
 
     setKeepAlive(enable = false, initialDelay = 0) {
       if (this.#isStream || this.#id === 0) return this;
-      Deno.core.ops.op_net_set_keep_alive(this.#id, Boolean(enable), ~~(Number(initialDelay) / 1000));
+      op_net_set_keep_alive(this.#id, Boolean(enable), ~~(Number(initialDelay) / 1000));
       return this;
     }
 
@@ -378,15 +472,15 @@
 
     ref() {
       this.#unrefed = false;
-      if (this.#readPending !== null) Deno.core.refOpPromise(this.#readPending);
-      if (this.#connectPending !== null) Deno.core.refOpPromise(this.#connectPending);
+      if (this.#readPending !== null) refOpPromise(this.#readPending);
+      if (this.#connectPending !== null) refOpPromise(this.#connectPending);
       return this;
     }
 
     unref() {
       this.#unrefed = true;
-      if (this.#readPending !== null) Deno.core.unrefOpPromise(this.#readPending);
-      if (this.#connectPending !== null) Deno.core.unrefOpPromise(this.#connectPending);
+      if (this.#readPending !== null) unrefOpPromise(this.#readPending);
+      if (this.#connectPending !== null) unrefOpPromise(this.#connectPending);
       return this;
     }
   }
@@ -434,7 +528,7 @@
     return isIPv6(value) ? 6 : 0;
   };
 
-  class Server extends require("node:events").EventEmitter {
+  class Server extends EventEmitter {
     #listenerId = 0;
     #accepting = null;
     #unrefed = false;
@@ -500,8 +594,7 @@
     }
 
     #bindTcp(host, port, reusePort, callback) {
-      Deno.core.ops
-        .op_net_listen(String(host), port, reusePort === true)
+      op_net_listen(String(host), port, reusePort === true)
         .then((id) => this.#listening(id, callback))
         .catch((error) => this.emit("error", socketError(error, "listen", `${host}:${port}`)));
     }
@@ -511,7 +604,7 @@
       }
       let id;
       try {
-        id = Deno.core.ops.op_net_listen_fd(fd);
+        id = op_net_listen_fd(fd);
       } catch (error) {
         const failure = socketError(error, "listen");
         process.nextTick(() => this.emit("error", failure));
@@ -521,8 +614,7 @@
     }
 
     #listenUnix(path, callback) {
-      Deno.core.ops
-        .op_net_listen_unix(path)
+      op_net_listen_unix(path)
         .then((id) => {
           this.#path = path;
           this.#listening(id, callback);
@@ -532,7 +624,7 @@
 
     #listening(id, callback) {
       this.#listenerId = id;
-      const [kind, local] = Deno.core.ops.op_net_listen_info(id).split("\0");
+      const [kind, local] = op_net_listen_info(id).split("\0");
       this.#local = local;
       this.#tcp = kind === "tcp";
       this.listening = true;
@@ -545,14 +637,14 @@
     #accept() {
       const listenerId = this.#listenerId;
       if (listenerId === 0 || this.#accepting !== null) return;
-      const pending = Deno.core.ops.op_net_accept(listenerId);
+      const pending = op_net_accept(listenerId);
       this.#accepting = pending;
-      if (this.#unrefed) Deno.core.unrefOpPromise(pending);
+      if (this.#unrefed) unrefOpPromise(pending);
       pending
         .then((id) => {
           this.#accepting = null;
           if (this.#listenerId === 0) {
-            if (id) Deno.core.ops.op_net_close(id);
+            if (id) op_net_close(id);
             return;
           }
           const max = this.maxConnections;
@@ -616,7 +708,7 @@
       const id = this.#listenerId;
       this.#listenerId = 0;
       this.listening = false;
-      if (id) Deno.core.ops.op_net_close_listener(id);
+      if (id) op_net_close_listener(id);
       if (this.#abort !== undefined) {
         this.#options.signal.removeEventListener("abort", this.#abort);
         this.#abort = undefined;
@@ -646,13 +738,13 @@
 
     ref() {
       this.#unrefed = false;
-      if (this.#accepting !== null) Deno.core.refOpPromise(this.#accepting);
+      if (this.#accepting !== null) refOpPromise(this.#accepting);
       return this;
     }
 
     unref() {
       this.#unrefed = true;
-      if (this.#accepting !== null) Deno.core.unrefOpPromise(this.#accepting);
+      if (this.#accepting !== null) unrefOpPromise(this.#accepting);
       return this;
     }
   }

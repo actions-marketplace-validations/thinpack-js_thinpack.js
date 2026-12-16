@@ -2,13 +2,13 @@ mod ops;
 
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 #[must_use]
 pub fn init() -> Extension {
     const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "thinpack:node-worker-globals",
-        thinpack_js::js!("worker_globals.js"),
+        thinpack_js::js_script!("worker_globals.js"),
     )];
     const BUILTINS: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "node:worker_threads",

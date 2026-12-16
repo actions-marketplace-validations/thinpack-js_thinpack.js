@@ -20,7 +20,7 @@ mod table;
 
 use std::{borrow::Cow, sync::Arc};
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 pub use error::ChildError;
 pub use spawn::{Completed, Exited, InheritedFd, Spawn, Spawned, Stdio, run_to_completion, spawn};
@@ -30,7 +30,7 @@ pub use table::{kill, pid};
 pub fn init() -> Extension {
     const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "thinpack:node/child-ipc-bootstrap",
-        thinpack_js::js!("ipc_bootstrap.js"),
+        thinpack_js::js_script!("ipc_bootstrap.js"),
     )];
     const BUILTINS: &[ExtensionFileSource] = &[
         ExtensionFileSource::new_compressed(
@@ -56,6 +56,5 @@ pub fn init() -> Extension {
             state.put(Arc::new(channel::Channels::default()));
         })),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
-        ..Default::default()
     }
 }

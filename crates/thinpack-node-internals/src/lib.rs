@@ -2,16 +2,20 @@ mod ops;
 
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 use crate::ops::OPS;
 
 const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
-    "thinpack:node-internals",
-    thinpack_js::js!("primordials.js"),
+    "thinpack:node-internals-primordials",
+    thinpack_js::js_script!("primordials_globals.js"),
 )];
 
 const BUILTINS: &[ExtensionFileSource] = &[
+    ExtensionFileSource::new_compressed(
+        "node:thinpack/internal/primordials",
+        thinpack_js::js!("primordials.js"),
+    ),
     ExtensionFileSource::new_compressed(
         "node:thinpack/internal/assert",
         thinpack_js::js!("assert.js"),

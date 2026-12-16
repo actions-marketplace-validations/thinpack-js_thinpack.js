@@ -1,0 +1,598 @@
+
+(() => {
+  const stubs = new Map();
+  const timerCallbacks = new Map();
+  const promiseIdSymbol = Symbol("thinpack.promiseId");
+  const timerIdSymbol = Symbol("thinpack.timerId");
+  const timerKindSymbol = Symbol("thinpack.timerKind");
+  const TIMEOUT = 0, INTERVAL = 1, IMMEDIATE = 2;
+  const BigIntCtor = BigInt, NumberCtor = Number, StringCtor = String;
+  const TypeErrorCtor = TypeError, Uint8ArrayCtor = Uint8Array;
+  const PromiseCtor = Promise;
+  const objectDefineProperty = Object.defineProperty;
+  const objectToString = Object.prototype.toString;
+  const arrayBufferIsView = ArrayBuffer.isView;
+  const numberIsFinite = Number.isFinite, mathFloor = Math.floor;
+  const errorAdditionalPropertyKeysSymbol =
+    Symbol.for("errorAdditionalPropertyKeys");
+  const errorClasses = new Map([
+    ["Error", Error], ["EvalError", EvalError], ["RangeError", RangeError],
+    ["ReferenceError", ReferenceError], ["SyntaxError", SyntaxError],
+    ["TypeError", TypeError], ["URIError", URIError],
+  ]);
+  const hiddenDescriptor = {
+    value: undefined, writable: false, configurable: false, enumerable: false,
+  };
+  const hidden = (target, name, value) => {
+    hiddenDescriptor.value = value;
+    const result = objectDefineProperty(target, name, hiddenDescriptor);
+    hiddenDescriptor.value = undefined;
+    return result;
+  };
+  const errorStackHeader = (error) => {
+    const rawName = error.name;
+    const name = rawName === undefined
+      ? "Error"
+      : typeof rawName === "string" ? rawName : StringCtor(rawName);
+    const rawMessage = error.message;
+    const message = rawMessage === undefined
+      ? ""
+      : typeof rawMessage === "string" ? rawMessage : StringCtor(rawMessage);
+    if (message === "") return name;
+    if (name === "") return message;
+    return name + ": " + message;
+  };
+  const normalizeErrorStack = (error, stack) => {
+    if (typeof stack !== "string") return stack;
+    if (stack !== "" && !stack.startsWith("    at ")) return stack;
+    const frames = stack.endsWith("\n") ? stack.slice(0, -1) : stack;
+    const header = errorStackHeader(error);
+    return frames === "" ? header : header + "\n" + frames;
+  };
+  const nativeStackDescriptor = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
+  if (nativeStackDescriptor !== undefined &&
+      typeof nativeStackDescriptor.get === "function") {
+    Object.defineProperty(Error.prototype, "stack", {
+      configurable: true,
+      enumerable: false,
+      get() {
+        return normalizeErrorStack(this, nativeStackDescriptor.get.call(this));
+      },
+      set: nativeStackDescriptor.set,
+    });
+  }
+  const nativeCaptureStackTrace = Error.captureStackTrace;
+  if (typeof nativeCaptureStackTrace === "function") {
+    Object.defineProperty(Error, "captureStackTrace", {
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value: function captureStackTrace(target, constructorOpt) {
+        const result = nativeCaptureStackTrace.call(this, target, constructorOpt);
+        if (target !== null &&
+            (typeof target === "object" || typeof target === "function")) {
+          const descriptor = Object.getOwnPropertyDescriptor(target, "stack");
+          if (descriptor !== undefined && "value" in descriptor) {
+            const normalized = normalizeErrorStack(target, descriptor.value);
+            if (normalized !== descriptor.value) {
+              Object.defineProperty(target, "stack", { ...descriptor, value: normalized });
+            }
+          }
+        }
+        return result;
+      },
+    });
+  }
+  const applyErrorProperties = (error, properties) => {
+    let keys;
+    for (let index = 0; index + 1 < properties.length; index += 2) {
+      const key = properties[index];
+      const value = properties[index + 1];
+      if (key !== "stack" && key in error) continue;
+      objectDefineProperty(error, key, {
+        value, writable: true, enumerable: true, configurable: true,
+      });
+      if (keys === undefined) keys = [];
+      keys.push(key);
+    }
+    if (keys !== undefined) {
+      objectDefineProperty(error, errorAdditionalPropertyKeysSymbol, {
+        value: keys, writable: false, enumerable: false, configurable: false,
+      });
+    }
+  };
+  const makeError = (name, message, properties) => {
+    const Ctor = errorClasses.get(name);
+    let error;
+    if (Ctor !== undefined) {
+      error = new Ctor(message);
+    } else {
+      error = new Error(message);
+      error.name = name;
+    }
+    if (properties !== undefined && properties !== null) {
+      applyErrorProperties(error, properties);
+    }
+    return error;
+  };
+  const core = {
+    createPromise(id) {
+      let resolve;
+      let reject;
+      const promise = new PromiseCtor((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      hidden(promise, promiseIdSymbol, id);
+      stubs.set(id, { resolve, reject });
+      return promise;
+    },
+    resolvePromise(id, value) {
+      const stub = stubs.get(id);
+      if (stub === undefined) return false;
+      stubs.delete(id);
+      stub.resolve(value);
+      return true;
+    },
+    rejectPromise(id, name, message, properties) {
+      const stub = stubs.get(id);
+      if (stub === undefined) return false;
+      stubs.delete(id);
+      stub.reject(makeError(name, message, properties));
+      return true;
+    },
+    moduleEvaluated() {},
+    moduleRejected() {},
+    trackModule(specifier, promise) {
+      promise.then(() => core.moduleEvaluated(specifier),
+                   (reason) => core.moduleRejected(specifier, reason));
+    },
+    invokeTimer(id, repeating) {
+      const entry = timerCallbacks.get(id);
+      if (entry === undefined) return false;
+      if (!repeating) timerCallbacks.delete(id);
+      const callback = entry.callback;
+      const args = entry.args;
+      const handle = entry.handle;
+      try {
+        if (args.length === 0) callback.call(handle);
+        else callback.apply(handle, args);
+      } catch (error) {
+        const reporter = core.reportExceptionCallback;
+        if (typeof reporter === "function") {
+          try {
+            reporter(error);
+          } catch (fatal) {
+            timerCallbacks.delete(id);
+            throw fatal;
+          }
+          return true;
+        }
+        timerCallbacks.delete(id);
+        throw error;
+      } finally {
+        if (!repeating && handle !== null && typeof handle === "object") {
+          handle._destroyed = true;
+        }
+      }
+      return true;
+    },
+    makeError,
+    bigIntToString: (value) => StringCtor(value),
+    bigIntFromString: (text) => BigIntCtor(text),
+    arrayBufferViewBytes: (value) =>
+      arrayBufferIsView(value)
+        ? new Uint8ArrayCtor(value.buffer, value.byteOffset, value.byteLength)
+        : null,
+    writeArrayBufferViewBytes: (target, source) => {
+      if (!arrayBufferIsView(target)) {
+        return "mutable buffer argument is not an ArrayBuffer view";
+      }
+      let view;
+      try {
+        view = new Uint8ArrayCtor(target.buffer, target.byteOffset, target.byteLength);
+      } catch (error) {
+        const detail = error instanceof Error ? `: ${error.message}` : "";
+        return `mutable buffer argument is detached${detail}`;
+      }
+      if (view.length !== source.length) {
+        return `mutable buffer length changed from ${source.length} to ${view.length}`;
+      }
+      view.set(source);
+      return "";
+    },
+  };
+  hidden(globalThis, "__engineCore", core);
+
+  const promiseIdOf = (promise) => {
+    if (promise === null ||
+        (typeof promise !== "object" && typeof promise !== "function")) return null;
+    const id = promise[promiseIdSymbol];
+    return typeof id === "number" ? id : null;
+  };
+  hidden(core, "promiseIdOf", promiseIdOf);
+  hidden(core, "timerIdSymbol", timerIdSymbol);
+  hidden(core, "timerKindSymbol", timerKindSymbol);
+  hidden(core, "registerTimerCallback", (id, callback, args, handle) => {
+    timerCallbacks.set(id, { callback, args, handle });
+  });
+  hidden(core, "unregisterTimerCallback", (id) => {
+    timerCallbacks.delete(id);
+  });
+  hidden(core, "registerErrorClass", (name, errorClass) => {
+    if (typeof name !== "string") {
+      throw new TypeErrorCtor("Error class name must be a string");
+    }
+    if (typeof errorClass !== "function") {
+      throw new TypeErrorCtor("Error class must be a constructor");
+    }
+    if (errorClasses.has(name)) {
+      throw new TypeErrorCtor(`Error class for "${name}" already registered`);
+    }
+    errorClasses.set(name, errorClass);
+  });
+  const thinpack = {};
+  hidden(thinpack, "ops", {});
+  for (const name of ["cancelPromise", "refPromise", "unrefPromise"]) {
+    hidden(thinpack, name, (promise) => {
+      const id = promiseIdOf(promise);
+      return id === null ? false : core[name](id);
+    });
+  }
+
+  const normalizeTimerDelay = (value) => {
+    const number = typeof value === "number" ? value : NumberCtor(value);
+    if (!numberIsFinite(number) || number < 1) return 1;
+    return number > 2147483647 ? 2147483647 : mathFloor(number);
+  };
+  const timerHandlePrototype = {
+    ref() { core.setTimerRef(this[timerIdSymbol], true); return this; },
+    unref() { core.setTimerRef(this[timerIdSymbol], false); return this; },
+    hasRef() { return core.timerHasRef(this[timerIdSymbol]); },
+    refresh() { core.refreshTimer(this[timerIdSymbol]); return this; },
+  };
+  const immediateHandlePrototype = { ...timerHandlePrototype };
+  delete immediateHandlePrototype.refresh;
+  const timerKindDescriptors = [
+    { value: TIMEOUT, writable: false, configurable: false, enumerable: false },
+    { value: INTERVAL, writable: false, configurable: false, enumerable: false },
+    { value: IMMEDIATE, writable: false, configurable: false, enumerable: false },
+  ];
+  const makeTimerHandle = (id, kind) => {
+    const handle = Object.create(
+      kind === IMMEDIATE ? immediateHandlePrototype : timerHandlePrototype,
+    );
+    hidden(handle, timerIdSymbol, id);
+    objectDefineProperty(handle, timerKindSymbol, timerKindDescriptors[kind]);
+    return handle;
+  };
+  const scheduleTimer = (kind, callback, delay, args) => {
+    if (typeof callback !== "function") throw new TypeErrorCtor("Callback must be a function");
+    const id = core.scheduleTimer(kind, delay, true);
+    const handle = makeTimerHandle(id, kind);
+    timerCallbacks.set(id, { callback, args, handle });
+    return handle;
+  };
+  const clearTimerHandle = (handle, expectedImmediate) => {
+    if (handle === null ||
+        (typeof handle !== "object" && typeof handle !== "function")) return;
+    const id = handle[timerIdSymbol];
+    if (typeof id !== "number") return;
+    if ((handle[timerKindSymbol] === IMMEDIATE) !== expectedImmediate) return;
+    timerCallbacks.delete(id);
+    core.clearTimer(id);
+  };
+  globalThis.setTimeout = (callback, delay = 0, ...args) =>
+    scheduleTimer(TIMEOUT, callback, normalizeTimerDelay(delay), args);
+  globalThis.setInterval = (callback, delay = 0, ...args) =>
+    scheduleTimer(INTERVAL, callback, normalizeTimerDelay(delay), args);
+  globalThis.setImmediate = (callback, ...args) =>
+    scheduleTimer(IMMEDIATE, callback, 0, args);
+  globalThis.clearTimeout = globalThis.clearInterval =
+    (handle) => clearTimerHandle(handle, false);
+  globalThis.clearImmediate = (handle) => clearTimerHandle(handle, true);
+
+  // QuickJS implements the blocking Atomics.wait but not the asynchronous
+  // Atomics.waitAsync. Node (V8's Atomics builtins) returns an immediate
+  // not-equal/timed-out result or { async: true, value: Promise }, and that
+  // promise does not ref the event loop. Poll shared memory so a value change
+  // from another QuickJS worker thread resolves it, and unref both timers.
+  if (typeof Atomics.waitAsync !== "function") {
+    const atomicsLoad = Atomics.load;
+    const waitAsync = function waitAsync(typedArray, index, value, timeout = Infinity) {
+      if (typedArray === null || typedArray === undefined ||
+          !(typedArray.buffer instanceof SharedArrayBuffer)) {
+        throw new TypeError(`${objectToString.call(typedArray)} is not a shared typed array`);
+      }
+      const tag = objectToString.call(typedArray);
+      const current = atomicsLoad(typedArray, index);
+      let expected;
+      if (tag === "[object BigInt64Array]") {
+        expected = BigInt.asIntN(64, value);
+      } else if (tag === "[object BigUint64Array]") {
+        expected = BigInt.asUintN(64, value);
+      } else if (tag === "[object Int8Array]") {
+        expected = (value << 24) >> 24;
+      } else if (tag === "[object Uint8Array]" || tag === "[object Uint8ClampedArray]") {
+        expected = value & 255;
+      } else if (tag === "[object Int16Array]") {
+        expected = (value << 16) >> 16;
+      } else if (tag === "[object Uint16Array]") {
+        expected = value & 65535;
+      } else if (tag === "[object Int32Array]") {
+        expected = value | 0;
+      } else {
+        expected = value >>> 0;
+      }
+      if (current !== expected) return { async: false, value: "not-equal" };
+      let delay = timeout === undefined ? Infinity : Number(timeout);
+      if (Number.isNaN(delay)) delay = Infinity;
+      if (delay <= 0) return { async: false, value: "timed-out" };
+      return {
+        async: true,
+        value: new PromiseCtor((resolve) => {
+          let settled = false;
+          let timer = null;
+          let poll = null;
+          const finish = (result) => {
+            if (settled) return;
+            settled = true;
+            if (timer !== null) clearTimeout(timer);
+            if (poll !== null) clearInterval(poll);
+            resolve(result);
+          };
+          poll = setInterval(() => {
+            if (atomicsLoad(typedArray, index) !== expected) finish("ok");
+          }, 1);
+          poll.unref();
+          if (Number.isFinite(delay)) {
+            timer = setTimeout(() => finish("timed-out"), delay);
+            timer.unref();
+          }
+        }),
+      };
+    };
+    Object.defineProperty(Atomics, "waitAsync", {
+      value: waitAsync,
+      writable: true,
+      configurable: true,
+    });
+  }
+
+  hidden(globalThis, "__thinpack", thinpack);
+
+
+  // QuickJS CallSite objects only expose the base V8 fields. Node packages such as
+  // depd and Express read the remaining accessors (`isEval`, `getEvalOrigin`,
+  // `getThis`, ...), so extend the prototype with the values derivable from the
+  // native frame data and conservative placeholders for details QuickJS does not
+  // retain.
+  const previousPrepareStackTrace = Error.prepareStackTrace;
+  let callSitePrototype = null;
+  try {
+    Error.prepareStackTrace = (_, frames) => frames;
+    const probe = new Error();
+    const frames = probe.stack;
+    if (Array.isArray(frames) && frames.length > 0 &&
+        (typeof frames[0] === "object" || typeof frames[0] === "function")) {
+      callSitePrototype = Object.getPrototypeOf(frames[0]);
+    }
+  } finally {
+    Error.prepareStackTrace = previousPrepareStackTrace;
+  }
+  if (callSitePrototype !== null) {
+    const defineCallSite = (name, value) => {
+      if (typeof callSitePrototype[name] !== "function") {
+        Object.defineProperty(callSitePrototype, name, {
+          value, writable: true, enumerable: false, configurable: true,
+        });
+      }
+    };
+    defineCallSite("getScriptNameOrSourceURL", function() { return this.getFileName(); });
+    defineCallSite("getEvalOrigin", function() {
+      const file = this.getFileName();
+      return file === null || file === undefined ? undefined : `eval at unknown (${file})`;
+    });
+    defineCallSite("getPromiseIndex", function() { return null; });
+    defineCallSite("getPosition", function() { return this.getLineNumber() ?? 0; });
+    defineCallSite("getThis", function() { return undefined; });
+    defineCallSite("getTypeName", function() { return undefined; });
+    defineCallSite("getMethodName", function() { return null; });
+    defineCallSite("isToplevel", function() { return false; });
+    defineCallSite("isEval", function() {
+      const file = this.getFileName();
+      return file === "<input>" || file === "<eval>";
+    });
+    defineCallSite("isAsync", function() { return false; });
+    defineCallSite("isPromiseAll", function() { return false; });
+  }
+
+  // QuickJS compiles `new Function` bodies under the synthetic filename
+  // `<input>`, so a dynamic `import()` inside them cannot be resolved relative
+  // to the calling file. Compile import-bearing bodies with the caller's file
+  // URL through the engine's eval-context hook, matching V8/Node capture of the
+  // creating script while leaving ordinary `Function` calls on the native path.
+  const NativeFunction = Function;
+  const importCall = /\bimport\s*\(/;
+  const callerFile = () => {
+    const stack = new Error().stack;
+    if (typeof stack !== "string") return null;
+    for (const line of stack.split("\n")) {
+      let match = /\((.*):\d+:\d+\)\s*$/.exec(line);
+      if (match === null) match = /^\s*at\s+(.*):\d+:\d+\s*$/.exec(line);
+      if (match === null) continue;
+      if (match[1].startsWith("file:")) return match[1];
+    }
+    return null;
+  };
+  const compileDynamicFunction = (args, newTarget) => {
+    if (args.length === 0) return null;
+    const body = args[args.length - 1];
+    if (typeof body !== "string" || !importCall.test(body)) return null;
+    const filename = callerFile();
+    if (filename === null) return null;
+    const params = [];
+    for (let index = 0; index < args.length - 1; index++) {
+      const arg = args[index];
+      if (typeof arg === "symbol") return null;
+      params.push(String(arg));
+    }
+    const source = "(function anonymous(" + params.join(",") + "\n) {\n" + body + "\n})";
+    const [fn, error] = core.coreEvalContext(source, filename);
+    if (error !== null && error !== undefined) throw error.thrown;
+    if (newTarget !== null) {
+      const proto = newTarget.prototype;
+      if (proto !== null && (typeof proto === "object" || typeof proto === "function")) {
+        Object.setPrototypeOf(fn, proto);
+      }
+    }
+    return fn;
+  };
+  const ThinpackFunction = new Proxy(NativeFunction, {
+    apply(target, thisArg, args) {
+      return compileDynamicFunction(args, null) ?? Reflect.apply(target, thisArg, args);
+    },
+    construct(target, args, newTarget) {
+      return compileDynamicFunction(args, newTarget) ?? Reflect.construct(target, args, newTarget);
+    },
+  });
+  Object.defineProperty(NativeFunction.prototype, "constructor", {
+    value: ThinpackFunction, writable: true, enumerable: false, configurable: true,
+  });
+  Object.defineProperty(globalThis, "Function", {
+    value: ThinpackFunction, writable: true, enumerable: false, configurable: true,
+  });
+
+  // QuickJS-NG 0.18 applies its `/v` character-class checks outside classes,
+  // rejecting literal `-`, `/`, and doubled punctuators. Rewrite those
+  // characters to equivalent escapes before the engine compiles the pattern.
+  const NativeRegExp = RegExp;
+  const rewriteUnicodeSetsPattern = (pattern) => {
+    const length = pattern.length;
+    let output = "";
+    let index = 0;
+    let classDepth = 0;
+    let changed = false;
+    const isDoubledLiteral = (code) =>
+      code === 33 || code === 35 || code === 37 || code === 38 || code === 44 ||
+      code === 58 || code === 59 || code === 60 || code === 61 || code === 62 ||
+      code === 64 || code === 96 || code === 126;
+    while (index < length) {
+      const code = pattern.charCodeAt(index);
+      if (code === 92) {
+        let end = index + 1;
+        if (end < length) {
+          const next = pattern.charCodeAt(end);
+          end += 1;
+          if ((next === 112 || next === 80 || next === 113 || next === 117) &&
+              end < length && pattern.charCodeAt(end) === 123) {
+            let depth = 0;
+            while (end < length) {
+              const current = pattern.charCodeAt(end);
+              end += 1;
+              if (current === 92) {
+                if (end < length) end += 1;
+                continue;
+              }
+              if (current === 123) depth += 1;
+              else if (current === 125) {
+                depth -= 1;
+                if (depth === 0) break;
+              }
+            }
+          } else if (next === 107 && end < length && pattern.charCodeAt(end) === 60) {
+            while (end < length) {
+              const current = pattern.charCodeAt(end);
+              end += 1;
+              if (current === 62) break;
+            }
+          }
+        }
+        output += pattern.slice(index, end);
+        index = end;
+        continue;
+      }
+      if (code === 91) {
+        classDepth += 1;
+        output += "[";
+        index += 1;
+        continue;
+      }
+      if (code === 93 && classDepth > 0) {
+        classDepth -= 1;
+        output += "]";
+        index += 1;
+        continue;
+      }
+      if (classDepth > 0) {
+        output += pattern[index];
+        index += 1;
+        continue;
+      }
+      if (code === 45) {
+        output += "\\x2d";
+        index += 1;
+        changed = true;
+        continue;
+      }
+      if (code === 47) {
+        output += "\\/";
+        index += 1;
+        changed = true;
+        continue;
+      }
+      if (isDoubledLiteral(code) && index + 1 < length &&
+          pattern.charCodeAt(index + 1) === code) {
+        output += "\\x" + code.toString(16).padStart(2, "0");
+        index += 1;
+        changed = true;
+        continue;
+      }
+      output += pattern[index];
+      index += 1;
+    }
+    return changed ? output : null;
+  };
+  const rewriteRegExpArgs = (args) => {
+    if (args.length === 0) return null;
+    const pattern = args[0];
+    const flags = args[1];
+    let source;
+    let rewrittenFlags = flags;
+    if (pattern instanceof NativeRegExp) {
+      const effectiveFlags = flags === undefined ? pattern.flags : flags;
+      if (typeof effectiveFlags !== "string" || !effectiveFlags.includes("v")) return null;
+      source = rewriteUnicodeSetsPattern(pattern.source);
+      if (source === null) return null;
+      if (flags === undefined) rewrittenFlags = pattern.flags;
+    } else if (typeof pattern === "string" && typeof flags === "string" &&
+               flags.includes("v")) {
+      source = rewriteUnicodeSetsPattern(pattern);
+      if (source === null) return null;
+    } else {
+      return null;
+    }
+    const result = Array.prototype.slice.call(args);
+    result[0] = source;
+    if (rewrittenFlags !== undefined) result[1] = rewrittenFlags;
+    return result;
+  };
+  const ThinpackRegExp = new Proxy(NativeRegExp, {
+    apply(target, thisArg, args) {
+      if (args.length === 0 || (args[0] instanceof NativeRegExp && args[1] === undefined)) {
+        return Reflect.apply(target, thisArg, args);
+      }
+      return Reflect.apply(target, thisArg, rewriteRegExpArgs(args) ?? args);
+    },
+    construct(target, args, newTarget) {
+      const rewritten = rewriteRegExpArgs(args) ?? args;
+      return Reflect.construct(target, rewritten, newTarget === ThinpackRegExp ? target : newTarget);
+    },
+  });
+  Object.defineProperty(NativeRegExp.prototype, "constructor", {
+    value: ThinpackRegExp, writable: true, enumerable: false, configurable: true,
+  });
+  Object.defineProperty(globalThis, "RegExp", {
+    value: ThinpackRegExp, writable: true, enumerable: false, configurable: true,
+  });
+})();

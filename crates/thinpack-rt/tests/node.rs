@@ -26,6 +26,7 @@
 )]
 
 mod packed;
+mod wait;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -256,25 +257,7 @@ impl Suite {
                     None
                 }
             });
-            #[cfg(all(not(windows), feature = "backend-jsc"))]
-            let ignore = test.ignore.or_else(|| {
-                if relative.ends_with("test-buffer-swap-fast.js") {
-                    Some("V8 natives syntax is not available on JSC".to_owned())
-                } else if relative.ends_with("test-buffer-sharedarraybuffer.js") {
-                    Some(
-                        "the macOS JavaScriptCore framework does not expose SharedArrayBuffer"
-                            .to_owned(),
-                    )
-                } else if relative.ends_with("test-thinpack-async-local-storage.js") {
-                    Some(
-                        "JSC exposes no promise hooks and does not preserve the async context across promises, so AsyncLocalStorage does not follow them"
-                            .to_owned(),
-                    )
-                } else {
-                    None
-                }
-            });
-            #[cfg(all(not(windows), not(feature = "backend-jsc")))]
+            #[cfg(not(windows))]
             let ignore = test.ignore;
 
             tests.push(Test {
@@ -564,6 +547,7 @@ fn run_test(root: &Path, test: &Test, serial: usize) -> Outcome {
         ));
     };
     let mut timed_out = false;
+    let mut poll = wait::PollDelay::new();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -585,7 +569,7 @@ fn run_test(root: &Path, test: &Test, serial: usize) -> Outcome {
                 }
             }
         }
-        thread::sleep(Duration::from_millis(25));
+        poll.sleep();
     };
 
     // A successful primary can leave workers behind. They inherit the pipes,

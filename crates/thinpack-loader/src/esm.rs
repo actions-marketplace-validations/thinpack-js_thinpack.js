@@ -3,27 +3,38 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use deno_core::{
-    ModuleLoadOptions, ModuleLoadReferrer, ModuleLoadResponse, ModuleLoader, ModuleSource,
-    ModuleSourceCode, ModuleSpecifier, ModuleType, ResolutionKind,
-};
-
-use deno_error::JsErrorBox;
-use thinpack_core::js_string_literal;
-use thinpack_core::{BuiltinSources, file_url, path_from_url};
+use thinpack_core::{BuiltinSources, file_url, js_string_literal, path_from_url};
+use thinpack_engine::{ModuleError, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule};
 use thinpack_resolve::{FileSystem, Format};
+use url::Url;
 
 use crate::ModuleFs;
-use crate::error::{HookError, LoaderError};
+#[cfg(feature = "esm-hooks")]
+use crate::error::HookError;
+use crate::error::LoaderError;
 #[cfg(feature = "esm-hooks")]
 use crate::hook::{HookHost, HookRuntimeFactory};
-use crate::ops::is_node_builtin;
+use crate::ops::node_builtin_name;
 
 #[cfg(feature = "esm-hooks")]
 #[derive(Debug)]
 struct HookLoad {
     format: String,
     source: String,
+}
+
+struct ResolvedFile {
+    format: Format,
+    path: PathBuf,
+}
+
+#[derive(Clone, Copy)]
+enum SourceOrigin<'a> {
+    /// Source from a load hook; `CommonJS` facades embed it.
+    #[cfg(feature = "esm-hooks")]
+    HookLoad,
+    /// Source from the default loader, with the resolved path when its URL was cached.
+    Default(Option<&'a Path>),
 }
 
 pub struct EsmLoader {
@@ -35,7 +46,7 @@ pub struct EsmLoader {
     /// adds getter-backed names the module declares, since reading a getter to discover it
     /// could initialize a capability the template omitted.
     builtin_exports: RefCell<HashMap<String, BTreeSet<String>>>,
-    resolved_formats: RefCell<HashMap<String, Format>>,
+    resolved_files: RefCell<HashMap<String, ResolvedFile>>,
     #[cfg(feature = "esm-hooks")]
     hook_loads: RefCell<HashMap<String, HookLoad>>,
     #[cfg(feature = "esm-hooks")]
@@ -73,7 +84,7 @@ impl EsmLoader {
             fs,
             builtins,
             builtin_exports: RefCell::new(HashMap::new()),
-            resolved_formats: RefCell::new(HashMap::new()),
+            resolved_files: RefCell::new(HashMap::new()),
             #[cfg(feature = "esm-hooks")]
             hook_loads: RefCell::new(HashMap::new()),
             #[cfg(feature = "esm-hooks")]
@@ -124,18 +135,21 @@ impl EsmLoader {
         &self,
         specifier: &str,
         referrer: &str,
-    ) -> Result<ModuleSpecifier, JsErrorBox> {
-        let (url, format) = resolve(&self.fs, &self.builtins, specifier, referrer)?;
-        if let Some(format) = format {
-            self.resolved_formats
+    ) -> Result<Url, ModuleError> {
+        let (url, resolved) = resolve(&self.fs, &self.builtins, specifier, referrer)?;
+        if let Some((format, path)) = resolved {
+            self.resolved_files
                 .borrow_mut()
-                .insert(url.as_str().to_owned(), format);
+                .insert(url.as_str().to_owned(), ResolvedFile { format, path });
         }
         Ok(url)
     }
 
-    pub(crate) fn resolved_format(&self, url: &ModuleSpecifier) -> Option<Format> {
-        self.resolved_formats.borrow().get(url.as_str()).copied()
+    pub(crate) fn resolved_format(&self, url: &Url) -> Option<Format> {
+        self.resolved_files
+            .borrow()
+            .get(url.as_str())
+            .map(|file| file.format)
     }
 
     #[cfg(feature = "esm-hooks")]
@@ -196,34 +210,38 @@ impl EsmLoader {
     #[cfg(feature = "esm-hooks")]
     fn resolve_with_hooks(
         &self,
-        scope: &mut deno_core::v8::PinScope<'_, '_>,
         specifier: &str,
         referrer: &str,
-        import_attributes: &HashMap<String, String>,
-    ) -> Result<ModuleSpecifier, JsErrorBox> {
+        attributes: &[(String, String)],
+        host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
         let async_active = self.async_active();
         if !self.sync_hooks.get() && !async_active {
-            return self.resolve_default(specifier, referrer);
+            return self
+                .resolve_default(specifier, referrer)
+                .map(|url| ResolvedModule::new(String::from(url)));
         }
         if self.in_hook.get() {
-            return Err(JsErrorBox::generic(
+            return Err(ModuleError::new(
+                "Error",
                 "ERR_ESM_HOOK_REENTRANCY: an ESM loader hook tried to load a module",
             ));
         }
 
-        let attributes = encode_attributes(import_attributes);
+        let encoded = encode_attributes(attributes);
         self.in_hook.set(true);
-        let reply = call_esm_bridge(scope, specifier, referrer, &attributes);
+        let reply = call_esm_bridge(host, specifier, referrer, &encoded);
         self.in_hook.set(false);
         let reply = reply?;
         if reply.is_empty() {
-            return self.resolve_default(specifier, referrer);
+            return self
+                .resolve_default(specifier, referrer)
+                .map(|url| ResolvedModule::new(String::from(url)));
         }
 
         let mut parts = reply.splitn(3, '\0');
         let url = parts.next().unwrap_or_default();
-        let specifier =
-            ModuleSpecifier::parse(url).map_err(|error| JsErrorBox::generic(error.to_string()))?;
+        let specifier = Url::parse(url).map_err(|error| ModuleError::generic(error.to_string()))?;
         if let (Some(format), Some(source)) = (parts.next(), parts.next()) {
             self.hook_loads.borrow_mut().insert(
                 specifier.as_str().to_owned(),
@@ -235,9 +253,107 @@ impl EsmLoader {
         } else if async_active && !attributes.is_empty() {
             self.hook_attributes
                 .borrow_mut()
-                .insert(specifier.as_str().to_owned(), attributes);
+                .insert(specifier.as_str().to_owned(), encoded);
         }
-        Ok(specifier)
+        Ok(ResolvedModule::new(String::from(specifier)))
+    }
+
+    fn resolve_checked(
+        &self,
+        specifier: &str,
+        referrer: &str,
+        attributes: &[(String, String)],
+        host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        #[cfg(feature = "esm-hooks")]
+        let resolved = self.resolve_with_hooks(specifier, referrer, attributes, host)?;
+        #[cfg(not(feature = "esm-hooks"))]
+        let resolved = {
+            let _ = (attributes, host);
+            self.resolve_default(specifier, referrer)
+                .map(|url| ResolvedModule::new(String::from(url)))?
+        };
+
+        // A template that omits a builtin must fail the import with the loader's own
+        // `ERR_UNKNOWN_BUILTIN_MODULE`, so only a builtin this runtime carries is asked for
+        // its exports.
+        if resolved.specifier.starts_with("node:")
+            && !self
+                .builtin_exports
+                .borrow()
+                .contains_key(&resolved.specifier)
+            && self.builtins.contains(&resolved.specifier)
+        {
+            let names = call_builtin_exports(host, &resolved.specifier)?;
+            self.builtin_exports
+                .borrow_mut()
+                .insert(resolved.specifier.clone(), names);
+        }
+        Ok(resolved)
+    }
+
+    fn load_resolved(&self, url: &Url) -> Result<ModuleSource, ModuleError> {
+        let builtin_exports = self.builtin_exports.borrow();
+        let names = builtin_exports.get(url.as_str());
+        #[cfg(feature = "esm-hooks")]
+        let attributes = self
+            .hook_attributes
+            .borrow_mut()
+            .remove(url.as_str())
+            .unwrap_or_default();
+        #[cfg(feature = "esm-hooks")]
+        if let Some(hook_load) = self.hook_loads.borrow_mut().remove(url.as_str()) {
+            return load_from_hook(&self.fs, &self.builtins, url, hook_load, names);
+        }
+
+        #[cfg(feature = "esm-hooks")]
+        if self.async_active() {
+            let conditions = self.hook_conditions();
+            let resolved_format = self.resolved_format(url);
+            let format =
+                default_format(&self.fs, &self.builtins, url, resolved_format).unwrap_or("");
+            return self
+                .async_load(url.as_str(), format, &attributes, &conditions)
+                .map_err(ModuleError::from)
+                .and_then(|(format, source)| {
+                    module_from_format(
+                        &self.fs,
+                        &self.builtins,
+                        url,
+                        &format,
+                        source,
+                        names,
+                        SourceOrigin::HookLoad,
+                    )
+                });
+        }
+
+        if let Some(names) = names {
+            return Ok(ModuleSource::javascript(facade(url.as_str(), names)));
+        }
+        let resolved_files = self.resolved_files.borrow();
+        let resolved = resolved_files.get(url.as_str());
+        let resolved_format = resolved.map(|file| file.format);
+        let resolved_path = resolved.map(|file| file.path.as_path());
+        default_source(
+            &self.fs,
+            &self.builtins,
+            url,
+            None,
+            resolved_format,
+            resolved_path,
+        )
+        .and_then(|(format, source)| {
+            module_from_format(
+                &self.fs,
+                &self.builtins,
+                url,
+                format,
+                source,
+                None,
+                SourceOrigin::Default(resolved_path),
+            )
+        })
     }
 }
 
@@ -246,132 +362,41 @@ impl ModuleLoader for EsmLoader {
         &self,
         specifier: &str,
         referrer: &str,
-        _kind: ResolutionKind,
-    ) -> Result<ModuleSpecifier, JsErrorBox> {
-        self.resolve_default(specifier, referrer)
+        host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        self.resolve_checked(specifier, referrer, &[], host)
     }
 
-    #[cfg_attr(
-        not(feature = "esm-hooks"),
-        expect(
-            unused_variables,
-            reason = "the import attributes are only read by the hook bridge"
-        )
-    )]
-    fn resolve_with_scope(
+    fn resolve_with_attributes(
         &self,
-        scope: &mut deno_core::v8::PinScope<'_, '_>,
         specifier: &str,
         referrer: &str,
-        _kind: ResolutionKind,
-        import_attributes: &HashMap<String, String>,
-    ) -> Result<ModuleSpecifier, JsErrorBox> {
-        #[cfg(feature = "esm-hooks")]
-        let specifier = self.resolve_with_hooks(scope, specifier, referrer, import_attributes)?;
-        #[cfg(not(feature = "esm-hooks"))]
-        let specifier = self.resolve_default(specifier, referrer)?;
-
-        // A template that omits a builtin must fail the import with the loader's own
-        // `ERR_UNKNOWN_BUILTIN_MODULE`, so only a builtin this runtime carries is asked for
-        // its exports.
-        let builtin = specifier.as_str();
-        if specifier.scheme() == "node"
-            && self.builtins.contains(builtin)
-            && !self.builtin_exports.borrow().contains_key(builtin)
-        {
-            let names = call_builtin_exports(scope, builtin)?;
-            self.builtin_exports
-                .borrow_mut()
-                .insert(builtin.to_owned(), names);
-        }
-        Ok(specifier)
+        attributes: &[(String, String)],
+        host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        self.resolve_checked(specifier, referrer, attributes, host)
     }
 
-    fn load(
-        &self,
-        module_specifier: &ModuleSpecifier,
-        maybe_referrer: Option<&ModuleLoadReferrer>,
-        _options: ModuleLoadOptions,
-    ) -> ModuleLoadResponse {
-        let builtin_exports = self.builtin_exports.borrow();
-        let names = builtin_exports.get(module_specifier.as_str());
-        #[cfg(feature = "esm-hooks")]
-        let attributes = self
-            .hook_attributes
-            .borrow_mut()
-            .remove(module_specifier.as_str())
-            .unwrap_or_default();
-        #[cfg(feature = "esm-hooks")]
-        if let Some(hook_load) = self
-            .hook_loads
-            .borrow_mut()
-            .remove(module_specifier.as_str())
-        {
-            return ModuleLoadResponse::Sync(load_from_hook(
-                &self.fs,
-                &self.builtins,
-                module_specifier,
-                hook_load,
-                names,
-            ));
-        }
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+        let url = Url::parse(specifier).map_err(|error| ModuleError::generic(error.to_string()))?;
+        self.load_resolved(&url)
+    }
 
-        let resolved_format = self.resolved_format(module_specifier);
-        #[cfg(feature = "esm-hooks")]
-        if self.async_active() {
-            let conditions = self.hook_conditions();
-            let format =
-                default_format(&self.fs, &self.builtins, module_specifier, resolved_format)
-                    .unwrap_or("");
-            let result = self
-                .async_load(module_specifier.as_str(), format, &attributes, &conditions)
-                .map_err(JsErrorBox::from_err)
-                .and_then(|(format, source)| {
-                    module_from_format(
-                        &self.fs,
-                        &self.builtins,
-                        module_specifier,
-                        &format,
-                        source,
-                        names,
-                        true,
-                    )
-                });
-            return ModuleLoadResponse::Sync(result);
-        }
+    fn begin_sync_require(&self) {
+        // Keep the counter incremented after the RAII guard is dropped; the
+        // matching `end_sync_require` performs the decrement.
+        std::mem::forget(self.enter_require());
+    }
 
-        if let Some(names) = names {
-            return ModuleLoadResponse::Sync(Ok(module_source(
-                module_specifier,
-                ModuleType::JavaScript,
-                facade(module_specifier.as_str(), names),
-            )));
-        }
-        let referrer = maybe_referrer.map(|referrer| &referrer.specifier);
-        let result = default_source(
-            &self.fs,
-            &self.builtins,
-            module_specifier,
-            referrer,
-            resolved_format,
-        )
-        .and_then(|(format, source)| {
-            module_from_format(
-                &self.fs,
-                &self.builtins,
-                module_specifier,
-                format,
-                source,
-                None,
-                false,
-            )
-        });
-        ModuleLoadResponse::Sync(result)
+    fn end_sync_require(&self) {
+        let count = self.in_require.get();
+        debug_assert!(count > 0, "synchronous require guard underflow");
+        self.in_require.set(count.saturating_sub(1));
     }
 }
 
 #[cfg(feature = "esm-hooks")]
-fn encode_attributes(attributes: &HashMap<String, String>) -> String {
+fn encode_attributes(attributes: &[(String, String)]) -> String {
     let mut encoded = String::new();
     for (key, value) in attributes {
         if !encoded.is_empty() {
@@ -386,31 +411,23 @@ fn encode_attributes(attributes: &HashMap<String, String>) -> String {
 
 #[cfg(feature = "esm-hooks")]
 fn call_esm_bridge(
-    scope: &mut deno_core::v8::PinScope<'_, '_>,
+    host: &dyn ModuleHost,
     specifier: &str,
     referrer: &str,
     attributes: &str,
-) -> Result<String, JsErrorBox> {
-    call_global(
-        scope,
+) -> Result<String, ModuleError> {
+    host.call_global(
         "__thinpack_esm_resolve__",
-        "the ESM loader hook bridge is not installed",
-        "the ESM loader hook failed",
         &[specifier, referrer, attributes],
     )
+    .map_err(|error| ModuleError::from(HookError::from_module_error(error)))
 }
 
 fn call_builtin_exports(
-    scope: &mut deno_core::v8::PinScope<'_, '_>,
+    host: &dyn ModuleHost,
     specifier: &str,
-) -> Result<BTreeSet<String>, JsErrorBox> {
-    let names = call_global(
-        scope,
-        "__thinpack_builtin_exports__",
-        "the builtin export bridge is not installed",
-        "the builtin export bridge failed",
-        &[specifier],
-    )?;
+) -> Result<BTreeSet<String>, ModuleError> {
+    let names = host.call_global("__thinpack_builtin_exports__", &[specifier])?;
     Ok(names
         .split('\0')
         .filter(|name| !name.is_empty())
@@ -418,81 +435,19 @@ fn call_builtin_exports(
         .collect())
 }
 
-fn call_global(
-    scope: &mut deno_core::v8::PinScope<'_, '_>,
-    name: &str,
-    missing: &'static str,
-    failed: &'static str,
-    arguments: &[&str],
-) -> Result<String, JsErrorBox> {
-    deno_core::v8::tc_scope!(let scope, scope);
-    let global = scope.get_current_context().global(scope);
-    let name = deno_core::v8::String::new(scope, name).unwrap();
-    let bridge = global
-        .get(scope, name.into())
-        .unwrap_or_else(|| deno_core::v8::undefined(scope).into());
-    let Ok(bridge) = deno_core::v8::Local::<deno_core::v8::Function>::try_from(bridge) else {
-        return Err(JsErrorBox::generic(missing));
-    };
-    let mut argv: [deno_core::v8::Local<'_, deno_core::v8::Value>; 3] =
-        [deno_core::v8::undefined(scope).into(); 3];
-    for (slot, argument) in argv.iter_mut().zip(arguments) {
-        *slot = deno_core::v8::String::new(scope, argument).unwrap().into();
-    }
-    let receiver = deno_core::v8::undefined(scope);
-    let result = bridge.call(scope, receiver.into(), &argv[..arguments.len()]);
-    if scope.has_caught() {
-        let exception = scope.exception().unwrap();
-        return Err(JsErrorBox::from_err(read_hook_error(scope, exception)));
-    }
-    let Some(result) = result else {
-        return Err(JsErrorBox::generic(failed));
-    };
-    Ok(result.to_rust_string_lossy(scope))
-}
-
-/// Rebuilds a JavaScript error raised by an ESM loader hook on this side of the
-/// bridge. The bridge returns a string, so without this the engine would report a
-/// flattened message under a class and code of its own; Node hands a hook's failure
-/// to the app as it was thrown, so keep the class, message, `code` and stack.
-fn read_hook_error(
-    scope: &mut deno_core::v8::PinScope<'_, '_>,
-    exception: deno_core::v8::Local<'_, deno_core::v8::Value>,
-) -> HookError {
-    use deno_core::v8;
-    let message = exception.to_rust_string_lossy(scope);
-    let Some(object) = exception.to_object(scope) else {
-        return HookError::new("Error", message);
-    };
-    let read = |scope: &mut v8::PinScope<'_, '_>, name: &str| {
-        let key = v8::String::new(scope, name).unwrap();
-        object
-            .get(scope, key.into())
-            .filter(|value| value.is_string())
-            .map(|value| value.to_rust_string_lossy(scope))
-    };
-    HookError {
-        class: read(scope, "name").unwrap_or_else(|| "Error".to_owned()),
-        message: read(scope, "message").unwrap_or(message),
-        code: read(scope, "code"),
-        stack: read(scope, "stack"),
-    }
-}
-
 pub(crate) fn resolve(
     fs: &ModuleFs,
     builtins: &BuiltinSources,
     specifier: &str,
     referrer: &str,
-) -> Result<(ModuleSpecifier, Option<Format>), JsErrorBox> {
-    let parse_url = |url: &str| {
-        ModuleSpecifier::parse(url).map_err(|error| JsErrorBox::generic(error.to_string()))
-    };
+) -> Result<(Url, Option<(Format, PathBuf)>), ModuleError> {
+    let parse_url =
+        |url: &str| Url::parse(url).map_err(|error| ModuleError::generic(error.to_string()));
     if specifier.starts_with("node:") || specifier.starts_with("file:") {
         return parse_url(specifier).map(|url| (url, None));
     }
-    if is_node_builtin(builtins, specifier) {
-        return parse_url(&format!("node:{specifier}")).map(|url| (url, None));
+    if let Some(name) = node_builtin_name(builtins, specifier) {
+        return parse_url(&name).map(|url| (url, None));
     }
 
     let parent_url = (!referrer.is_empty())
@@ -502,7 +457,7 @@ pub(crate) fn resolve(
         .as_ref()
         .map(|url| {
             path_from_url(url).ok_or_else(|| {
-                JsErrorBox::generic(format!("cannot resolve `{specifier}` from `{referrer}`"))
+                ModuleError::generic(format!("cannot resolve `{specifier}` from `{referrer}`"))
             })
         })
         .transpose()?;
@@ -520,26 +475,26 @@ pub(crate) fn resolve(
                     let url = is_path.then(|| parent_url.join(specifier).ok()).flatten();
                     return module_not_found(fs, specifier, url.as_ref(), Some(parent_url));
                 }
-                JsErrorBox::generic(format!(
+                ModuleError::generic(format!(
                     "cannot resolve `{specifier}` from `{referrer}`: {}",
                     error.message(|path| fs.js_path(path))
                 ))
             })?;
     let url = file_url(&resolved.path).ok_or_else(|| {
-        JsErrorBox::generic(format!(
+        ModuleError::generic(format!(
             "{} cannot be represented as a URL",
             fs.js_path(&resolved.path)
         ))
     })?;
-    Ok((url, Some(resolved.format)))
+    Ok((url, Some((resolved.format, resolved.path))))
 }
 
 fn module_not_found(
     fs: &ModuleFs,
     specifier: &str,
-    url: Option<&ModuleSpecifier>,
-    referrer: Option<&ModuleSpecifier>,
-) -> JsErrorBox {
+    url: Option<&Url>,
+    referrer: Option<&Url>,
+) -> ModuleError {
     let mut message = url.map_or_else(
         || format!("Cannot find package '{specifier}'"),
         |url| {
@@ -552,11 +507,12 @@ fn module_not_found(
             path_from_url(referrer).map_or_else(|| referrer.to_string(), |path| fs.js_path(&path));
         write!(message, " imported from {importer}").unwrap();
     }
-    JsErrorBox::from_err(LoaderError {
+    LoaderError {
         code: "ERR_MODULE_NOT_FOUND",
         message,
         url: url.map(ToString::to_string),
-    })
+    }
+    .into()
 }
 
 fn collect_reexports(
@@ -614,7 +570,7 @@ fn builtin_export_names(
 pub(crate) fn default_format(
     fs: &ModuleFs,
     builtins: &BuiltinSources,
-    specifier: &ModuleSpecifier,
+    specifier: &Url,
     resolved_format: Option<Format>,
 ) -> Option<&'static str> {
     match specifier.scheme() {
@@ -630,54 +586,66 @@ const fn format_name(format: Format) -> &'static str {
     match format {
         Format::Json => "json",
         Format::Esm => "module",
-        Format::CommonJs => "commonjs",
+        Format::CommonJs | Format::Native => "commonjs",
     }
 }
 
 pub(crate) fn default_source(
     fs: &ModuleFs,
     builtins: &BuiltinSources,
-    specifier: &ModuleSpecifier,
-    referrer: Option<&ModuleSpecifier>,
+    specifier: &Url,
+    referrer: Option<&Url>,
     resolved_format: Option<Format>,
-) -> Result<(&'static str, String), JsErrorBox> {
+    resolved_path: Option<&Path>,
+) -> Result<(&'static str, String), ModuleError> {
     match specifier.scheme() {
         "node" => builtins
             .get(specifier.as_str())
             .map(|source| ("builtin", source.to_owned()))
             .ok_or_else(|| {
-                JsErrorBox::from_err(LoaderError {
+                LoaderError {
                     code: "ERR_UNKNOWN_BUILTIN_MODULE",
                     message: crate::missing_builtin_message(specifier.as_str()),
                     url: None,
-                })
+                }
+                .into()
             }),
         "file" => {
-            let path = path_from_url(specifier)
-                .ok_or_else(|| JsErrorBox::generic(format!("{specifier}: not a file URL")))?;
-            if let Some(message) = crate::unstripped_typescript(fs, &path) {
-                return Err(JsErrorBox::from_err(LoaderError {
+            let owned_path;
+            let path = if let Some(path) = resolved_path {
+                path
+            } else {
+                owned_path = path_from_url(specifier)
+                    .ok_or_else(|| ModuleError::generic(format!("{specifier}: not a file URL")))?;
+                &owned_path
+            };
+            if let Some(message) = crate::unstripped_typescript(fs, path) {
+                return Err(LoaderError {
                     code: "ERR_UNKNOWN_FILE_EXTENSION",
                     message,
                     url: Some(specifier.to_string()),
-                }));
+                }
+                .into());
             }
-            let bytes = fs.read(&path).map_err(|error| {
+            let format = resolved_format
+                .map_or_else(|| thinpack_resolve::format_of(path, fs), Ok)
+                .map_err(|error| ModuleError::generic(error.message(|path| fs.js_path(path))))?;
+            if format == Format::Native {
+                return Ok(("commonjs", String::new()));
+            }
+            let bytes = fs.read(path).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     module_not_found(fs, specifier.as_str(), Some(specifier), referrer)
                 } else {
-                    JsErrorBox::generic(format!("{}: {error}", fs.js_path(&path)))
+                    ModuleError::generic(format!("{}: {error}", fs.js_path(path)))
                 }
             })?;
             let source = String::from_utf8(bytes).map_err(|_| {
-                JsErrorBox::generic(format!("{}: module is not valid UTF-8", fs.js_path(&path)))
+                ModuleError::generic(format!("{}: module is not valid UTF-8", fs.js_path(path)))
             })?;
-            let format = resolved_format
-                .map_or_else(|| thinpack_resolve::format_of(&path, fs), Ok)
-                .map_err(|error| JsErrorBox::generic(error.message(|path| fs.js_path(path))))?;
             Ok((format_name(format), source))
         }
-        scheme => Err(JsErrorBox::generic(format!(
+        scheme => Err(ModuleError::generic(format!(
             "{specifier}: unsupported module scheme `{scheme}`"
         ))),
     }
@@ -687,10 +655,10 @@ pub(crate) fn default_source(
 fn load_from_hook(
     fs: &ModuleFs,
     builtins: &BuiltinSources,
-    specifier: &ModuleSpecifier,
+    specifier: &Url,
     hook_load: HookLoad,
     builtin_names: Option<&BTreeSet<String>>,
-) -> Result<ModuleSource, JsErrorBox> {
+) -> Result<ModuleSource, ModuleError> {
     module_from_format(
         fs,
         builtins,
@@ -698,27 +666,35 @@ fn load_from_hook(
         &hook_load.format,
         hook_load.source,
         builtin_names,
-        true,
+        SourceOrigin::HookLoad,
     )
 }
 
 fn module_from_format(
     fs: &ModuleFs,
     builtins: &BuiltinSources,
-    specifier: &ModuleSpecifier,
+    specifier: &Url,
     format: &str,
     source: String,
     builtin_names: Option<&BTreeSet<String>>,
-    hook_source: bool,
-) -> Result<ModuleSource, JsErrorBox> {
+    origin: SourceOrigin<'_>,
+) -> Result<ModuleSource, ModuleError> {
     match format {
-        "module" => Ok(module_source(specifier, ModuleType::JavaScript, source)),
-        "json" => Ok(module_source(specifier, ModuleType::Json, source)),
+        "module" => Ok(ModuleSource::javascript(
+            crate::source_transform::transform_source(&source).into_owned(),
+        )),
+        "json" => Ok(ModuleSource::json(source)),
         "commonjs" => {
-            let path = path_from_url(specifier);
+            let (hook_source, path) = match origin {
+                #[cfg(feature = "esm-hooks")]
+                SourceOrigin::HookLoad => (true, None),
+                SourceOrigin::Default(path) => (false, path),
+            };
+            let owned_path = path.is_none().then(|| path_from_url(specifier)).flatten();
+            let path = path.or(owned_path.as_deref());
             let analysis = thinpack_cjs_lexer::analyze(&source);
             let mut names = analysis.exports;
-            if let Some(path) = path.as_deref() {
+            if let Some(path) = path {
                 collect_reexports(
                     fs,
                     path,
@@ -727,13 +703,13 @@ fn module_from_format(
                     &mut BTreeSet::new(),
                 );
             }
-            let id = path
-                .as_deref()
-                .map_or_else(|| specifier.as_str().to_owned(), |path| fs.js_path(path));
+            let id = path.map_or_else(|| specifier.as_str().to_owned(), |path| fs.js_path(path));
             let id = js_string_literal(&id);
             let url = js_string_literal(specifier.as_str());
             let mut facade = if hook_source {
-                let source = js_string_literal(&crate::strip_hashbang(&source));
+                let source = crate::strip_hashbang(&source);
+                let source = crate::source_transform::transform_source(&source);
+                let source = js_string_literal(&source);
                 format!(
                     "const __exports__ = globalThis.__thinpack_require_source__({id}, {url}, {source});\n"
                 )
@@ -743,7 +719,7 @@ fn module_from_format(
                 )
             };
             append_named_exports(&mut facade, &names);
-            Ok(module_source(specifier, ModuleType::JavaScript, facade))
+            Ok(ModuleSource::javascript(facade))
         }
         "builtin" => {
             let exports = builtin_names.map_or_else(
@@ -753,28 +729,15 @@ fn module_from_format(
                 },
                 |names| facade(specifier.as_str(), names),
             );
-            Ok(module_source(specifier, ModuleType::JavaScript, exports))
+            Ok(ModuleSource::javascript(exports))
         }
-        other => Err(JsErrorBox::generic(format!(
+        other => Err(ModuleError::generic(format!(
             "{specifier}: unsupported module format `{other}`"
         ))),
     }
 }
 
-fn module_source(
-    specifier: &ModuleSpecifier,
-    module_type: ModuleType,
-    source: String,
-) -> ModuleSource {
-    ModuleSource::new(
-        module_type,
-        ModuleSourceCode::String(source.into()),
-        specifier,
-        None,
-    )
-}
-
-fn facade(target: &str, names: &std::collections::BTreeSet<String>) -> String {
+fn facade(target: &str, names: &BTreeSet<String>) -> String {
     let mut source = format!(
         "const __exports__ = globalThis.__thinpack_require__({});\n",
         js_string_literal(target)
@@ -783,7 +746,7 @@ fn facade(target: &str, names: &std::collections::BTreeSet<String>) -> String {
     source
 }
 
-fn append_named_exports(source: &mut String, names: &std::collections::BTreeSet<String>) {
+fn append_named_exports(source: &mut String, names: &BTreeSet<String>) {
     for name in names {
         if !is_export_name(name) {
             continue;

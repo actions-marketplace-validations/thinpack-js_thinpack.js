@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
     "thinpack:node-stream-globals",
-    thinpack_js::js!("stream/stream_globals.js"),
+    thinpack_js::js_script!("stream/stream_globals.js"),
 )];
 
 const BUILTINS: &[ExtensionFileSource] = &[

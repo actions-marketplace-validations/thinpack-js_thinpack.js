@@ -2,7 +2,6 @@
 // still have to be async.
 #![expect(
     clippy::unused_async,
-    clippy::unused_async_trait_impl,
     reason = "`op2(async(lazy))` rejects a non-async op fn"
 )]
 
@@ -17,8 +16,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use deno_core::{OpDecl, OpState, op2};
-use deno_error::JsErrorBox;
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 #[cfg(unix)]
 use tokio::io::unix::AsyncFd;
 #[cfg(windows)]
@@ -153,12 +151,10 @@ impl Transport {
             Self::Tcp(stream) => (
                 stream
                     .local_addr()
-                    .map(|address| address.to_string())
-                    .unwrap_or_default(),
+                    .map_or_default(|address| address.to_string()),
                 stream
                     .peer_addr()
-                    .map(|address| address.to_string())
-                    .unwrap_or_default(),
+                    .map_or_default(|address| address.to_string()),
             ),
             #[cfg(unix)]
             Self::Stream(stream) => (
@@ -381,7 +377,7 @@ fn insert_connection(state: &NetState, stream: Transport) -> u32 {
     reason = "`io::Error` is a `map_err` sink: taking a reference would only force a closure at every call site"
 )]
 fn io_error(error: io::Error) -> JsErrorBox {
-    let errno = deno_core::uv_compat::io_error_to_uv(&error);
+    let errno = thinpack_core::uv::io_error_to_uv(&error);
     JsErrorBox::new("Error", errno.to_string())
 }
 
@@ -941,8 +937,7 @@ async fn op_net_listen(
     };
     let local = listener
         .local_addr()
-        .map(|address| address.to_string())
-        .unwrap_or_default();
+        .map_or_default(|address| address.to_string());
     let id = LISTENERS.next();
     state
         .listeners()
@@ -1018,8 +1013,7 @@ fn op_net_listen_fd(state: &OpState, fd: i32) -> Result<u32, JsErrorBox> {
         let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
         let local = listener
             .local_addr()
-            .map(|address| address.to_string())
-            .unwrap_or_default();
+            .map_or_default(|address| address.to_string());
         Listener::Tcp {
             listener: tokio::net::TcpListener::from_std(listener).map_err(io_error)?,
             local,

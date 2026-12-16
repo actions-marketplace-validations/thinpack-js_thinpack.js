@@ -618,6 +618,7 @@ ignore = "the buffer binding does not implement bindingStringLengthUtf8"
 
 [tests."parallel/test-buffer-swap-fast.js"]
 module = "buffer"
+ignore = "uses V8 natives syntax to query fast API optimization counters"
 
 [tests."parallel/test-buffer-swap.js"]
 module = "buffer"
@@ -1413,6 +1414,10 @@ module = "sqlite"
 module = "module"
 timeout_ms = 5000
 
+[tests."parallel/test-thinpack-function-import.js"]
+module = "module"
+timeout_ms = 5000
+
 [tests."parallel/test-thinpack-fetch-get-json.js"]
 module = "http"
 timeout_ms = 10000
@@ -1474,6 +1479,12 @@ module = "dgram"
 
 [tests."parallel/test-thinpack-dgram-connect-callback-once.js"]
 module = "dgram"
+
+[tests."parallel/test-thinpack-intl-fallback.js"]
+module = "intl"
+
+[tests."parallel/test-thinpack-atomics-wait-async.js"]
+module = "worker_threads"
 
 [tests."parallel/test-thinpack-dgram-reconnect-payload.js"]
 module = "dgram"

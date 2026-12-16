@@ -5,12 +5,11 @@ use std::net::TcpStream as StdTcpStream;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use deno_core::{OpDecl, OpState, op2};
-use deno_error::JsErrorBox;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -329,6 +328,10 @@ fn build_client_config(
 
 // Async stubs count parameters from the signature unless the JS arity is explicit.
 #[op2(async(lazy), fast, required(9))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the op ABI passes tls.connect's option bag positionally"
+)]
 async fn op_tls_connect(
     state: Rc<RefCell<OpState>>,
     #[string] host: String,
@@ -383,6 +386,10 @@ async fn connect_tls(
 }
 
 #[op2(async(lazy), fast, required(8))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "TLS connect options are passed positionally"
+)]
 async fn op_tls_connect_over(
     state: Rc<RefCell<OpState>>,
     tcp_id: u32,
@@ -449,8 +456,7 @@ async fn start_tls(
         .get_ref()
         .1
         .alpn_protocol()
-        .map(|protocol| String::from_utf8_lossy(protocol).into_owned())
-        .unwrap_or_default();
+        .map_or_default(|protocol| String::from_utf8_lossy(protocol).into_owned());
     Ok(insert_connection(
         state,
         tls,
@@ -835,6 +841,10 @@ fn server_config(
 }
 
 #[op2(async(lazy), fast)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the op ABI passes tls.createServer's option bag positionally"
+)]
 #[string]
 async fn op_tls_listen(
     state: Rc<RefCell<OpState>>,
@@ -887,8 +897,7 @@ async fn op_tls_accept(state: Rc<RefCell<OpState>>, listener_id: u32) -> Result<
         .get_ref()
         .1
         .alpn_protocol()
-        .map(|protocol| String::from_utf8_lossy(protocol).into_owned())
-        .unwrap_or_default();
+        .map_or_default(|protocol| String::from_utf8_lossy(protocol).into_owned());
     let authorized = tls.get_ref().1.peer_certificates().is_some();
     Ok(insert_connection(
         &state, tls, shutdown, negotiated, authorized,

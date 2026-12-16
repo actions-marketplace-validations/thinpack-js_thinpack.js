@@ -16,18 +16,24 @@ members = [
     "crates/thinpack-node-internals",
     "crates/thinpack-child",
     "crates/thinpack-rt",
+    "crates/thinpack-engine",
+    "crates/thinpack-engine-rquickjs",
+    "crates/thinpack-engine-contract",
+    "crates/thinpack-ops",
+    "crates/thinpack-ops-macros",
+    "crates/thinpack-wasm",
     "crates/node/builtins",
     "crates/node/*",
     "xtask",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.1"
 edition = "2024"
 license = "MIT"
 
 # Strictest lint baseline. `cargo clippy --workspace --all-targets` must stay silent;
-# `cargo xtask lint` additionally runs rustfmt and checks the JSC backend on macOS.
+# `cargo xtask lint` runs rustfmt and clippy over the workspace.
 # Every allowance needs a reason: either the lint is wrong or the constraint comes from outside
 # this workspace.
 [workspace.lints.rust]
@@ -56,7 +62,7 @@ undocumented_unsafe_blocks = "deny"
 cargo_common_metadata = "allow"
 # Duplicate versions in the dependency tree are decided upstream.
 multiple_crate_versions = "allow"
-# The runtime is a single-threaded !Send environment (deno_core's JsRuntime is not Send).
+# The runtime is a single-threaded !Send environment (the QuickJS runtime is not Send).
 future_not_send = "allow"
 # The guard's scope is deliberate; tightening it would only create nesting.
 significant_drop_tightening = "allow"
@@ -66,7 +72,8 @@ significant_drop_tightening = "allow"
 redundant_pub_crate = "allow"
 
 [workspace.dependencies]
-deno_error = "0.7.1"
+libffi = "=5.1.0"
+libloading = "0.8.9"
 object = { version = "0.41.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -82,6 +89,11 @@ thinpack-node-builtins = { path = "crates/node/builtins", default-features = fal
 thinpack-node-internals = { path = "crates/thinpack-node-internals" }
 thinpack-child = { path = "crates/thinpack-child" }
 thinpack-pack = { path = "crates/thinpack-pack" }
+thinpack-engine = { path = "crates/thinpack-engine" }
+thinpack-engine-rquickjs = { path = "crates/thinpack-engine-rquickjs" }
+thinpack-engine-contract = { path = "crates/thinpack-engine-contract" }
+thinpack-ops = { path = "crates/thinpack-ops" }
+thinpack-ops-macros = { path = "crates/thinpack-ops-macros" }
 thinpack-analyze = { path = "crates/thinpack-analyze" }
 thinpack-vfs = { path = "crates/thinpack-vfs" }
 thinpack-node-process = { path = "crates/node/process" }
@@ -104,9 +116,8 @@ thinpack-node-sea = { path = "crates/node/sea" }
 thinpack-node-ffi = { path = "crates/node/ffi" }
 thinpack-node-sqlite = { path = "crates/node/sqlite" }
 
-deno_core = { git = "https://github.com/thinpack-js/deno", rev = "894c3bbc9b5a16a43f8fc3c53fbd7698fa8f2eb9", default-features = false, features = ["reactor-tokio"] }
-deno_ffi = { git = "https://github.com/thinpack-js/deno", rev = "894c3bbc9b5a16a43f8fc3c53fbd7698fa8f2eb9" }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time"] }
+rquickjs = { version = "=0.15.0", features = ["loader", "disable-assertions"] }
 
 [profile.release]
 opt-level = "z"
@@ -143,8 +154,3 @@ debug-assertions = false
 [profile.dev.build-override]
 opt-level = 2
 
-[patch.crates-io]
-# The forks carry the patches that used to live in `vendor/`; each branch's THINPACK.md records
-# its delta from upstream and how to rebase it onto a new release.
-v8x = { git = "https://github.com/thinpack-js/v8x", rev = "0b06c5644b73a684b716d6af54da413d8ea6165a" }
-deno_v8 = { git = "https://github.com/thinpack-js/deno", rev = "894c3bbc9b5a16a43f8fc3c53fbd7698fa8f2eb9" }

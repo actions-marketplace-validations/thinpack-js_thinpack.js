@@ -2,7 +2,7 @@
 // may await the event loop like Node's loader thread. `thinpack_loader::hook` loads the
 // hooks module, calls `add`, and turns each request into one of these calls.
 (() => {
-  const { ops } = Deno.core;
+  const { ops } = globalThis.__thinpack.core;
   const layers = [];
   const defaultConditions = Object.freeze(["node", "import"]);
 
@@ -37,6 +37,20 @@
       object !== undefined && object.code !== undefined ? text(object.code) : "",
       object !== undefined && object.stack !== undefined ? text(object.stack) : "",
     ].join("\0");
+  };
+
+  const fromHex = (hex) => {
+    const text = String(hex);
+    if (text.length % 2 !== 0) throw new TypeError("hook data must be hex encoded");
+    const bytes = new Uint8Array(text.length / 2);
+    for (let index = 0; index < bytes.length; index++) {
+      const pair = text.slice(index * 2, index * 2 + 2);
+      if (!/^[0-9a-fA-F]{2}$/.test(pair)) {
+        throw new TypeError("hook data must be hex encoded");
+      }
+      bytes[index] = Number.parseInt(pair, 16);
+    }
+    return bytes;
   };
 
   const parseAttributes = (raw) => {
@@ -132,7 +146,7 @@
 
   const add = async (namespace, bytes) => {
     try {
-      const data = Deno.core.deserialize(bytes);
+      const data = globalThis.__thinpack.core.deserialize(bytes);
       const exported = namespace ?? {};
       const fallback = exported.default ?? {};
       const layer = {
@@ -186,6 +200,6 @@
   };
 
   Object.defineProperty(globalThis, "__thinpack_hook_runtime__", {
-    value: { add, resolve, load },
+    value: { add, resolve, load, describe, fromHex },
   });
 })();

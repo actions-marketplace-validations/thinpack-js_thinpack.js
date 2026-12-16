@@ -5,18 +5,23 @@
 
 #[cfg(unix)]
 mod unix {
+    use std::collections::HashMap;
+    use std::collections::hash_map::DefaultHasher;
     use std::fmt::Write as _;
     use std::fs;
+    use std::hash::{Hash, Hasher};
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output, Stdio};
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{LazyLock, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
     const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+    const POLL_START: Duration = Duration::from_millis(1);
+    const POLL_LIMIT: Duration = Duration::from_millis(25);
 
     // A concurrent fork can keep a fixture executable's writer open until exec,
     // causing ETXTBSY when another test tries to run that executable.
@@ -1137,6 +1142,11 @@ mod unix {
             &["--output", output.to_str().expect("output path is UTF-8")],
         );
         assert!(!blocked.status.success(), "packed an unresolved package");
+        let error = String::from_utf8_lossy(&blocked.stderr);
+        assert!(
+            error.contains("--allow-missing spdy"),
+            "missing allow-missing hint: {error}"
+        );
 
         let allowed = run_pack(
             Path::new(env!("CARGO_BIN_EXE_thinpack")),
@@ -1752,6 +1762,96 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
         assert!(!result.status.success(), "pack succeeded:\n{stderr}");
         assert!(stderr.contains("template-only-package"), "{stderr}");
         assert!(stderr.contains("cannot resolve"), "{stderr}");
+    }
+
+    #[test]
+    fn an_unanalyzed_dependency_dynamic_load_includes_package_runtime_files() {
+        let directory = TempDir::new("package-runtime-fallback");
+        let project = directory.path().join("project");
+        let package = project.join("node_modules/widget");
+        fs::create_dir_all(package.join("rules/one")).expect("create rule directory");
+        fs::create_dir_all(package.join("tests")).expect("create test directory");
+        fs::create_dir_all(package.join("docs")).expect("create docs directory");
+        fs::create_dir_all(package.join("types")).expect("create types directory");
+        fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write the project manifest");
+        let entry = project.join("main.cjs");
+        fs::write(&entry, "require('widget');\n").expect("write the entry");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "widget", "main": "index.cjs" }"#,
+        )
+        .expect("write the package manifest");
+        fs::write(
+            package.join("index.cjs"),
+            "const name = process.argv[2];\nmodule.exports = () => import(`./rules/${name}/index.mjs`);\n",
+        )
+        .expect("write the package entry");
+        fs::write(
+            package.join("rules/one/index.mjs"),
+            "import { helper } from './helper.mjs';\nexport default helper;\n",
+        )
+        .expect("write the dynamically loaded rule");
+        fs::write(
+            package.join("rules/one/helper.mjs"),
+            "export const helper = 1;\n",
+        )
+        .expect("write the rule helper");
+        fs::write(package.join("rules/one/README.md"), "docs\n").expect("write rule docs");
+        fs::write(
+            package.join("tests/rule.test.cjs"),
+            "require('missing-test-package');\n",
+        )
+        .expect("write the package test");
+        fs::write(
+            package.join("docs/example.mjs"),
+            "import 'missing-doc-package';\n",
+        )
+        .expect("write the package docs");
+        fs::write(
+            package.join("types/index.d.ts"),
+            "export type Rule = string;\n",
+        )
+        .expect("write package declarations");
+
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &project,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "pack failed:\n{stderr}");
+        assert!(
+            stderr.contains("including the runtime files of package"),
+            "{stderr}"
+        );
+
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let paths: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        for path in [
+            "/app/node_modules/widget/rules/one/index.mjs",
+            "/app/node_modules/widget/rules/one/helper.mjs",
+        ] {
+            assert!(paths.contains(&path), "{path} was not packed: {paths:?}");
+        }
+        for path in [
+            "/app/node_modules/widget/tests/rule.test.cjs",
+            "/app/node_modules/widget/docs/example.mjs",
+            "/app/node_modules/widget/rules/one/README.md",
+            "/app/node_modules/widget/types/index.d.ts",
+        ] {
+            assert!(!paths.contains(&path), "{path} was packed: {paths:?}");
+        }
     }
 
     #[test]
@@ -2646,6 +2746,26 @@ module.exports = function loadSystemModule(networkEnabled) {
     }
 
     #[test]
+    fn help_documents_module_overrides_and_allow_missing() {
+        let directory = TempDir::new("help");
+        let result = run_cli(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            directory.path(),
+            &["--help"],
+        );
+        assert!(result.status.success(), "{result:?}");
+        let help = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            help.contains("`--with` adds built-in capability modules and `--without` removes them"),
+            "{help}"
+        );
+        assert!(
+            help.contains("`--allow-missing` packs without the named missing packages"),
+            "{help}"
+        );
+    }
+
+    #[test]
     fn pack_output_stays_quiet_with_the_adjacent_link_kit() {
         let directory = TempDir::new("pack-output");
         let entry = directory.path().join("main.js");
@@ -2697,6 +2817,8 @@ module.exports = function loadSystemModule(networkEnabled) {
         assert_eq!(stdout.lines().count(), 1, "{stdout}");
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(stderr.starts_with("thinpack: compressing "), "{stderr}");
+        assert!(stderr.contains("thinpack: compressed "), "{stderr}");
+        assert!(stderr.contains(" bytes in "), "{stderr}");
         if cfg!(target_os = "macos") {
             assert!(
                 stderr.contains("thinpack: linking executable for"),
@@ -2705,6 +2827,52 @@ module.exports = function loadSystemModule(networkEnabled) {
         } else {
             assert!(!stderr.contains("linking"), "{stderr}");
         }
+    }
+
+    #[test]
+    fn pack_explains_a_runtime_cache_miss_and_reports_link_time() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let directory = TempDir::new("runtime-cache-miss");
+        let root = directory.path();
+        let cli = copy_cli(&directory);
+        let entry = root.join("main.js");
+        let output = root.join("packed-app");
+        let roots = thinpack_caps::baseline()
+            .map(|module| module.name.to_owned())
+            .collect::<Vec<_>>();
+        let mut modules =
+            thinpack_caps::closure(&roots).expect("ambient capability dependencies are valid");
+        modules.sort_unstable_by_key(|module| module.registration_order);
+        let capabilities: Vec<&str> = modules.into_iter().map(|module| module.name).collect();
+        fake_link_kit_with(
+            &root.join("link-kit"),
+            env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            &capabilities,
+            true,
+        );
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+
+        let result = run_pack_raw(
+            &cli,
+            root,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(result.status.success(), "{result:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("thinpack: runtime cache miss for "),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("-capability closure; linking runtime for "),
+            "{stderr}"
+        );
+        assert!(stderr.contains("thinpack: linked runtime for "), "{stderr}");
+        assert!(stderr.contains(" in "), "{stderr}");
     }
 
     #[test]
@@ -2879,10 +3047,10 @@ module.exports = function loadSystemModule(networkEnabled) {
         assert!(!result.status.success());
         let error = String::from_utf8_lossy(&result.stderr);
         assert!(
-            error.contains("link kit uses quickjs, but --backend jsc was requested"),
+            error.contains("unknown backend `jsc`; expected quickjs"),
             "{error}"
         );
-        assert!(!output.exists(), "wrote a pack from a mismatched link kit");
+        assert!(!output.exists(), "wrote a pack for an unknown backend");
     }
 
     #[test]
@@ -3107,6 +3275,145 @@ module.exports = function loadSystemModule(networkEnabled) {
                 .unwrap_or_default()
                 .ends_with("bare\n"),
             "adjacent kit was not used after the matching cache entry was removed"
+        );
+    }
+
+    #[test]
+    fn a_dependency_package_root_scan_is_packed_without_an_include() {
+        let directory = TempDir::new("dependency-package-scan");
+        let root = directory.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{ "name": "package-scan-app" }"#,
+        )
+        .expect("write project manifest");
+        let entry = root.join("main.cjs");
+        fs::write(
+            &entry,
+            "const fs = require('node:fs');\n\
+             const path = require('node:path');\n\
+             exports.packageDir = path.dirname(require.resolve('widget'));\n\
+             console.log(fs.readdirSync(path.join(exports.packageDir, 'examples')));\n",
+        )
+        .expect("write entry");
+        let package = root.join("node_modules/widget");
+        fs::create_dir_all(package.join("examples")).expect("create examples directory");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "widget", "main": "index.cjs" }"#,
+        )
+        .expect("write widget manifest");
+        fs::write(package.join("index.cjs"), "module.exports = 1;\n").expect("write widget entry");
+        fs::write(
+            package.join("examples/demo.cjs"),
+            "module.exports = 'demo';\n",
+        )
+        .expect("write example");
+
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = root.join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            root,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let paths: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"/app/node_modules/widget/examples/demo.cjs"),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&"/app/node_modules/widget/package.json"),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn a_babel_config_preset_is_packed_without_an_include() {
+        let directory = TempDir::new("babel-config-preset");
+        let root = directory.path();
+        fs::write(root.join("package.json"), r#"{ "name": "babel-app" }"#)
+            .expect("write project manifest");
+        fs::write(
+            root.join(".babelrc"),
+            r#"{ "presets": ["@babel/preset-typescript"] }"#,
+        )
+        .expect("write babel config");
+        let tool = root.join("node_modules/@babel/cli");
+        let preset = root.join("node_modules/@babel/preset-typescript");
+        let plugin = root.join("node_modules/@babel/plugin-transform-typescript");
+        for directory in [&tool, &preset, &plugin] {
+            fs::create_dir_all(directory).expect("create package directory");
+        }
+        fs::write(
+            tool.join("package.json"),
+            r#"{ "name": "@babel/cli", "bin": "bin/babel.js" }"#,
+        )
+        .expect("write tool manifest");
+        fs::create_dir_all(tool.join("bin")).expect("create bin directory");
+        let entry = tool.join("bin/babel.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write tool entry");
+        fs::write(
+            preset.join("package.json"),
+            r#"{ "name": "@babel/preset-typescript", "main": "lib/index.js" }"#,
+        )
+        .expect("write preset manifest");
+        fs::create_dir_all(preset.join("lib")).expect("create preset lib");
+        fs::write(
+            preset.join("lib/index.js"),
+            "module.exports = require('@babel/plugin-transform-typescript');\n",
+        )
+        .expect("write preset entry");
+        fs::write(
+            plugin.join("package.json"),
+            r#"{ "name": "@babel/plugin-transform-typescript", "main": "index.js" }"#,
+        )
+        .expect("write plugin manifest");
+        fs::write(plugin.join("index.js"), "module.exports = 1;\n").expect("write plugin entry");
+
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = root.join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            root,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let paths: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"/app/node_modules/@babel/preset-typescript/lib/index.js"),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&"/app/node_modules/@babel/plugin-transform-typescript/index.js"),
+            "{paths:?}"
         );
     }
 
@@ -3562,10 +3869,23 @@ fi
             .args(["pack"])
             .arg(entry)
             .args(args);
-        run_with_timeout(&mut command)
+        let output = run_with_timeout(&mut command);
+        if output.status.success() {
+            remember_capabilities(cli, directory, entry, args, &output.stdout);
+        }
+        output
     }
 
     fn preseed_selected_runtime(cli: &Path, directory: &Path, entry: &Path, args: &[&str]) {
+        let Some(invocation) = analysis_invocation(args) else {
+            return;
+        };
+        // `--list-capabilities` exits before runtime selection, so it never
+        // reads the seeded runtime.
+        if invocation.lists_capabilities {
+            return;
+        }
+
         let kit = cli.with_file_name("link-kit");
         let Ok(manifest_bytes) = fs::read(kit.join("kit.json")) else {
             return;
@@ -3589,24 +3909,32 @@ fi
             return;
         };
 
-        let mut listing_args = args.to_vec();
-        listing_args.push("--list-capabilities");
-        let listed = run_pack_raw(cli, directory, entry, &listing_args);
-        if !listed.status.success() {
-            return;
-        }
-        let mut capabilities: Vec<_> = String::from_utf8_lossy(&listed.stdout)
-            .lines()
-            .skip(1)
-            .filter_map(|line| line.split_whitespace().next())
-            .filter_map(|name| thinpack_caps::module(name).map(|module| module.name))
-            .map(str::to_owned)
-            .collect();
-        capabilities.sort_unstable_by_key(|name| {
-            thinpack_caps::module(name)
-                .expect("listed module exists in the capability table")
-                .registration_order
+        let key = preseed_key(cli, directory, entry, &invocation);
+        let cached = key.as_ref().and_then(|key| {
+            PRESEED_CACHE
+                .lock()
+                .expect("preseed cache lock")
+                .get(key)
+                .cloned()
         });
+        let capabilities = if let Some(capabilities) = cached {
+            capabilities
+        } else {
+            let mut listing_args = args.to_vec();
+            listing_args.push("--list-capabilities");
+            let listed = run_pack_raw(cli, directory, entry, &listing_args);
+            if !listed.status.success() {
+                return;
+            }
+            let capabilities = listed_capabilities(&listed.stdout);
+            if let Some(key) = key {
+                PRESEED_CACHE
+                    .lock()
+                    .expect("preseed cache lock")
+                    .insert(key, capabilities.clone());
+            }
+            capabilities
+        };
         let names: Vec<_> = capabilities.iter().map(String::as_str).collect();
         let hash = thinpack_caps::capabilities_hash(&names);
         let runtime = directory
@@ -3623,6 +3951,184 @@ fi
             hash,
             template_api,
         );
+    }
+
+    // `--list-capabilities` analyzes the fixture's source graph, so cache the
+    // result per fixture and capability-affecting invocation. Each test owns a
+    // unique temporary directory; the project content fingerprint also prevents
+    // reuse after a test edits its sources between commands.
+    static PRESEED_CACHE: LazyLock<Mutex<HashMap<PreseedKey, Vec<String>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct PreseedKey {
+        cli: PathBuf,
+        directory: PathBuf,
+        entry: PathBuf,
+        arguments: Vec<String>,
+        project: u64,
+    }
+
+    struct AnalysisInvocation {
+        arguments: Vec<String>,
+        output: Option<PathBuf>,
+        lists_capabilities: bool,
+    }
+
+    fn analysis_invocation(args: &[&str]) -> Option<AnalysisInvocation> {
+        let mut arguments = Vec::new();
+        let mut output = None;
+        let mut lists_capabilities = false;
+        let mut args = args.iter();
+        while let Some(&arg) = args.next() {
+            match arg {
+                "--list-capabilities" => lists_capabilities = true,
+                "-o" | "--output" => output = Some(PathBuf::from(args.next()?)),
+                "--compression" => {
+                    let value = *args.next()?;
+                    if !matches!(value, "fast" | "balanced" | "max") {
+                        return None;
+                    }
+                }
+                "--asset" | "--with" | "--without" | "--allow-missing" | "--conditions"
+                | "--include" | "--backend" => {
+                    arguments.push(arg.to_owned());
+                    arguments.push((*args.next()?).to_owned());
+                }
+                "-h" | "--help" => return None,
+                other => arguments.push(other.to_owned()),
+            }
+        }
+        Some(AnalysisInvocation {
+            arguments,
+            output,
+            lists_capabilities,
+        })
+    }
+
+    fn listed_capabilities(output: &[u8]) -> Vec<String> {
+        let mut capabilities: Vec<_> = String::from_utf8_lossy(output)
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_whitespace().next())
+            .filter_map(|name| thinpack_caps::module(name).map(|module| module.name))
+            .map(str::to_owned)
+            .collect();
+        capabilities.sort_unstable_by_key(|name| {
+            thinpack_caps::module(name)
+                .expect("listed module exists in the capability table")
+                .registration_order
+        });
+        capabilities
+    }
+
+    fn remember_capabilities(
+        cli: &Path,
+        directory: &Path,
+        entry: &Path,
+        args: &[&str],
+        stdout: &[u8],
+    ) {
+        if !args.contains(&"--list-capabilities") {
+            return;
+        }
+        let Some(invocation) = analysis_invocation(args) else {
+            return;
+        };
+        if !invocation.lists_capabilities {
+            return;
+        }
+        let Some(key) = preseed_key(cli, directory, entry, &invocation) else {
+            return;
+        };
+        PRESEED_CACHE
+            .lock()
+            .expect("preseed cache lock")
+            .insert(key, listed_capabilities(stdout));
+    }
+
+    fn preseed_key(
+        cli: &Path,
+        directory: &Path,
+        entry: &Path,
+        invocation: &AnalysisInvocation,
+    ) -> Option<PreseedKey> {
+        let skipped = skipped_fixture_paths(cli, directory, entry, invocation);
+        let project = project_fingerprint(directory, &skipped)?;
+        Some(PreseedKey {
+            cli: cli.to_owned(),
+            directory: directory.to_owned(),
+            entry: entry.to_owned(),
+            arguments: invocation.arguments.clone(),
+            project,
+        })
+    }
+
+    fn skipped_fixture_paths(
+        cli: &Path,
+        directory: &Path,
+        entry: &Path,
+        invocation: &AnalysisInvocation,
+    ) -> Vec<PathBuf> {
+        let mut skipped = vec![
+            cli.to_owned(),
+            directory.join("cache"),
+            directory.join("link-kit"),
+        ];
+        let output = invocation.output.clone().unwrap_or_else(|| {
+            let name = entry.file_stem().map_or_else(
+                || "app".to_owned(),
+                |stem| stem.to_string_lossy().into_owned(),
+            );
+            PathBuf::from(name)
+        });
+        skipped.push(if output.is_absolute() {
+            output
+        } else {
+            directory.join(output)
+        });
+        skipped
+    }
+
+    fn project_fingerprint(directory: &Path, skipped: &[PathBuf]) -> Option<u64> {
+        fn visit(
+            root: &Path,
+            directory: &Path,
+            skipped: &[PathBuf],
+            hasher: &mut DefaultHasher,
+        ) -> Option<()> {
+            let mut entries: Vec<_> = fs::read_dir(directory)
+                .ok()?
+                .filter_map(Result::ok)
+                .collect();
+            entries.sort_by_key(fs::DirEntry::file_name);
+            for entry in entries {
+                let path = entry.path();
+                if skipped
+                    .iter()
+                    .any(|skipped| path == *skipped || path.starts_with(skipped))
+                {
+                    continue;
+                }
+                path.strip_prefix(root).ok()?.hash(hasher);
+                let metadata = fs::symlink_metadata(&path).ok()?;
+                let file_type = metadata.file_type();
+                if file_type.is_symlink() {
+                    fs::read_link(&path).ok()?.hash(hasher);
+                } else if file_type.is_dir() {
+                    visit(root, &path, skipped, hasher)?;
+                } else if file_type.is_file() {
+                    fs::read(&path).ok()?.hash(hasher);
+                } else {
+                    metadata.len().hash(hasher);
+                }
+            }
+            Some(())
+        }
+
+        let mut hasher = DefaultHasher::new();
+        visit(directory, directory, skipped, &mut hasher)?;
+        Some(hasher.finish())
     }
 
     fn run_cli(cli: &Path, directory: &Path, args: &[&str]) -> Output {
@@ -3690,6 +4196,7 @@ fi
         });
 
         let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let mut poll_delay = POLL_START;
         let status = loop {
             if let Some(status) = child.try_wait().expect("wait for thinpack CLI") {
                 break status;
@@ -3706,7 +4213,8 @@ fi
                     String::from_utf8_lossy(&stderr),
                 );
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(poll_delay);
+            poll_delay = (poll_delay * 2).min(POLL_LIMIT);
         };
 
         Output {
