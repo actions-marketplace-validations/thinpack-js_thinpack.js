@@ -9,17 +9,14 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use deno_core::error::CoreErrorKind;
-use deno_core::v8;
-use deno_core::{ModuleSpecifier, OpDecl, OpState, op2};
-use deno_error::JsErrorBox;
 use thinpack_core::{BuiltinSources, Invocation, IsMainIsolate, file_url, path_from_url};
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 use thinpack_resolve::{FileSystem, Format, Resolved};
 use url::Url;
 
 #[cfg(feature = "esm-hooks")]
 use crate::error::HookError;
-use crate::error::LoaderError;
+use crate::error::{LoaderError, module_error_to_js_error};
 use crate::{EsmLoader, Main, ModuleFs, missing_builtin_message, posix_separators};
 
 pub(crate) const OPS: &[OpDecl] = &[
@@ -28,7 +25,8 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_loader_is_packed(),
     op_require_target(),
     op_require_source(),
-    op_require_esm(),
+    op_require_source_bytes(),
+    op_transform_large_scope_source(),
     op_entry(),
     op_module_file_url(),
     op_builtin_modules(),
@@ -99,17 +97,33 @@ fn require_resolve(
 ) -> Result<String, JsErrorBox> {
     let op_state = state.borrow();
     let builtins = op_state.borrow::<BuiltinSources>();
-    if builtin_name(specifier).is_some_and(|name| builtins.contains(&name)) {
-        return Ok(specifier.to_owned());
-    }
-    if specifier.starts_with("node:") || is_node_builtin(builtins, specifier) {
-        return Err(JsErrorBox::from_err(LoaderError::new(
-            "ERR_UNKNOWN_BUILTIN_MODULE",
-            missing_builtin_message(specifier),
-        )));
+    match classify_builtin(builtins, specifier) {
+        Builtin::Present(_) => return Ok(specifier.to_owned()),
+        Builtin::Missing(_) | Builtin::UnknownNode => {
+            return Err(JsErrorBox::from_err(LoaderError::new(
+                "ERR_UNKNOWN_BUILTIN_MODULE",
+                missing_builtin_message(specifier),
+            )));
+        }
+        Builtin::Absent => {}
     }
     let fs = op_state.borrow::<ModuleFs>();
-    match resolve_required_file(fs, specifier, parent, search) {
+    let result = match resolve_required_file(fs, specifier, parent, search) {
+        Err(error)
+            if matches!(error, thinpack_resolve::Error::NotFound)
+                && search.is_some_and(|paths| {
+                    paths.iter().any(|path| has_babel_json_config(fs, path))
+                })
+                && Path::new(parent).starts_with(thinpack_vfs::ROOT) =>
+        {
+            // A host .babelrc makes a payload Babel module resolve its preset
+            // relative to the host config directory. When that standalone lookup
+            // misses, fall back to the requiring module's packed node_modules.
+            resolve_required_file(fs, specifier, parent, None).map_err(|_| error)
+        }
+        result => result,
+    };
+    match result {
         Ok(resolved) => Ok(fs.js_path(&resolved.path)),
         Err(error) => {
             let message = if matches!(error, thinpack_resolve::Error::NotFound) {
@@ -124,6 +138,12 @@ fn require_resolve(
             }))
         }
     }
+}
+
+fn has_babel_json_config(fs: &ModuleFs, directory: &Path) -> bool {
+    [".babelrc", ".babelrc.json", "babel.config.json"]
+        .into_iter()
+        .any(|name| fs.is_file(&directory.join(name)))
 }
 
 fn resolve_required_file(
@@ -142,23 +162,56 @@ fn resolve_required_file(
     )
 }
 
-// These builtins require the `node:` prefix.
-const NODE_SCHEME_ONLY: &[&str] = &["ffi", "sea", "sqlite", "test"];
+enum Builtin<'a> {
+    /// A builtin compiled into this template, with its canonical `node:` specifier.
+    Present(Cow<'a, str>),
+    /// A catalog builtin the template omitted.
+    Missing(Cow<'a, str>),
+    /// A `node:` specifier that names no catalog builtin.
+    UnknownNode,
+    /// Not a builtin specifier.
+    Absent,
+}
 
+// These builtins require the `node:` prefix.
 fn builtin_name(specifier: &str) -> Option<Cow<'_, str>> {
     if specifier.starts_with("node:") {
         return Some(Cow::Borrowed(specifier));
     }
-    if specifier.starts_with("thinpack/") || NODE_SCHEME_ONLY.contains(&specifier) {
+    if specifier.starts_with("thinpack/") || matches!(specifier, "ffi" | "sea" | "sqlite" | "test")
+    {
         return None;
     }
     Some(Cow::Owned(format!("node:{specifier}")))
 }
 
+fn classify_builtin<'a>(builtins: &BuiltinSources, specifier: &'a str) -> Builtin<'a> {
+    let Some(name) = builtin_name(specifier) else {
+        return Builtin::Absent;
+    };
+    if builtins.contains(&name) {
+        Builtin::Present(name)
+    } else if thinpack_caps::module_of_builtin(&name).is_some() {
+        Builtin::Missing(name)
+    } else if specifier.starts_with("node:") {
+        Builtin::UnknownNode
+    } else {
+        Builtin::Absent
+    }
+}
+
+pub(crate) fn node_builtin_name<'a>(
+    builtins: &BuiltinSources,
+    specifier: &'a str,
+) -> Option<Cow<'a, str>> {
+    match classify_builtin(builtins, specifier) {
+        Builtin::Present(name) | Builtin::Missing(name) => Some(name),
+        Builtin::UnknownNode | Builtin::Absent => None,
+    }
+}
+
 pub(crate) fn is_node_builtin(builtins: &BuiltinSources, specifier: &str) -> bool {
-    builtin_name(specifier).is_some_and(|name| {
-        builtins.contains(&name) || thinpack_caps::module_of_builtin(&name).is_some()
-    })
+    node_builtin_name(builtins, specifier).is_some()
 }
 
 #[op2]
@@ -175,40 +228,31 @@ fn op_module_lookup_paths(
         return "n".to_owned();
     }
     let fs = op_state.borrow::<ModuleFs>();
-    let paths = if is_relative_specifier(specifier) {
-        vec![fs.js_path(parent_directory(parent))]
-    } else {
-        let mut paths = if parent.is_empty() {
-            Vec::new()
-        } else {
-            let directory = parent_directory(parent);
-            let packed = fs.is_packed(directory);
-            thinpack_resolve::node_module_paths(directory)
-                .into_iter()
-                .map(|path| {
-                    let path = path.display().to_string();
-                    // The lookup includes /node_modules above the /app mount.
-                    if packed { posix_separators(path) } else { path }
-                })
-                .collect()
-        };
-        paths.extend(
-            global_paths
-                .split('\0')
-                .filter(|path| !path.is_empty())
-                .map(str::to_owned),
-        );
-        paths
-    };
-    if paths.is_empty() {
-        return "n".to_owned();
+    if is_relative_specifier(specifier) {
+        let path = fs.js_path(parent_directory(parent));
+        return format!("p\0{path}");
     }
     let mut reply = String::from("p");
-    for path in paths {
-        reply.push('\0');
-        reply.push_str(&path);
+    if !parent.is_empty() {
+        let directory = parent_directory(parent);
+        let packed = fs.is_packed(directory);
+        for path in thinpack_resolve::node_module_paths(directory) {
+            let path = path.display().to_string();
+            // The lookup includes /node_modules above the /app mount.
+            let path = if packed { posix_separators(path) } else { path };
+            reply.push('\0');
+            reply.push_str(&path);
+        }
     }
-    reply
+    for path in global_paths.split('\0').filter(|path| !path.is_empty()) {
+        reply.push('\0');
+        reply.push_str(path);
+    }
+    if reply.len() == 1 {
+        "n".to_owned()
+    } else {
+        reply
+    }
 }
 
 fn is_relative_specifier(specifier: &str) -> bool {
@@ -305,23 +349,27 @@ fn op_esm_resolve_default(
     let referrer = if parent.is_empty() {
         let cwd =
             std::env::current_dir().map_err(|error| JsErrorBox::generic(error.to_string()))?;
-        Url::from_file_path(cwd.join("[cwd]"))
-            .map_err(|()| JsErrorBox::generic("the cwd cannot be represented as a URL"))?
-            .to_string()
+        Cow::Owned(
+            Url::from_file_path(cwd.join("[cwd]"))
+                .map(String::from)
+                .map_err(|()| JsErrorBox::generic("the cwd cannot be represented as a URL"))?,
+        )
     } else {
-        parent.to_owned()
+        Cow::Borrowed(parent)
     };
-    op_state.try_borrow::<Rc<EsmLoader>>().map_or_else(
+    let result = op_state.try_borrow::<Rc<EsmLoader>>().map_or_else(
         || {
             let builtins = op_state.borrow::<BuiltinSources>();
-            crate::esm::resolve(fs, builtins, specifier, &referrer).map(|(url, _)| url.to_string())
+            crate::esm::resolve(fs, builtins, specifier, &referrer)
+                .map(|(url, _)| String::from(url))
         },
         |loader| {
             loader
                 .resolve_default(specifier, &referrer)
-                .map(|url| url.to_string())
+                .map(String::from)
         },
-    )
+    );
+    result.map_err(module_error_to_js_error)
 }
 
 #[op2]
@@ -330,22 +378,30 @@ fn op_esm_load_default(
     state: Rc<RefCell<OpState>>,
     #[string] url: &str,
 ) -> Result<String, JsErrorBox> {
-    let specifier =
-        ModuleSpecifier::parse(url).map_err(|error| JsErrorBox::generic(error.to_string()))?;
+    let specifier = Url::parse(url).map_err(|error| JsErrorBox::generic(error.to_string()))?;
     let op_state = state.borrow();
     let fs = op_state.borrow::<ModuleFs>();
     let builtins = op_state.borrow::<BuiltinSources>();
+    if specifier.scheme() == "node"
+        && let Some(source) = builtins.get(specifier.as_str())
+    {
+        let mut reply = String::with_capacity("builtin\0".len() + source.len());
+        reply.push_str("builtin\0");
+        reply.push_str(source);
+        return Ok(reply);
+    }
     let format = op_state
         .try_borrow::<Rc<EsmLoader>>()
         .and_then(|loader| loader.resolved_format(&specifier));
-    let (format, source) = crate::esm::default_source(fs, builtins, &specifier, None, format)?;
+    let (format, source) = crate::esm::default_source(fs, builtins, &specifier, None, format, None)
+        .map_err(module_error_to_js_error)?;
     Ok(format!("{format}\0{source}"))
 }
 
 #[op2]
 #[string]
 fn op_esm_format(state: Rc<RefCell<OpState>>, #[string] url: &str) -> String {
-    let Ok(specifier) = ModuleSpecifier::parse(url) else {
+    let Ok(specifier) = Url::parse(url) else {
         return String::new();
     };
     let op_state = state.borrow();
@@ -376,19 +432,17 @@ fn op_require_target(
 ) -> String {
     let op_state = state.borrow();
     let builtins = op_state.borrow::<BuiltinSources>();
+    match classify_builtin(builtins, specifier) {
+        Builtin::Present(name) => return format!("b\0{name}\0{name}\0"),
+        Builtin::Missing(_) | Builtin::UnknownNode => {
+            return format!(
+                "e\0ERR_UNKNOWN_BUILTIN_MODULE\0{}\0",
+                missing_builtin_message(specifier)
+            );
+        }
+        Builtin::Absent => {}
+    }
     let fs = op_state.borrow::<ModuleFs>();
-
-    if let Some(name) = builtin_name(specifier)
-        && builtins.contains(&name)
-    {
-        return format!("b\0{name}\0{name}\0");
-    }
-    if specifier.starts_with("node:") || is_node_builtin(builtins, specifier) {
-        return format!(
-            "e\0ERR_UNKNOWN_BUILTIN_MODULE\0{}\0",
-            missing_builtin_message(specifier)
-        );
-    }
 
     match resolve_required_file(fs, specifier, parent, None) {
         Ok(resolved) => require_target(&resolved, fs),
@@ -470,29 +524,6 @@ fn loader(state: &Rc<RefCell<OpState>>) -> Result<Rc<EsmLoader>, HookError> {
         .ok_or_else(|| HookError::new("Error", "the ESM loader hook host is not installed"))
 }
 
-#[op2(reentrant)]
-fn op_require_esm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    state: Rc<RefCell<OpState>>,
-    #[string] specifier: &str,
-) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
-    let loader = state.borrow().try_borrow::<Rc<EsmLoader>>().cloned();
-    let _require = loader.as_deref().map(EsmLoader::enter_require);
-    deno_core::require_esm(scope, specifier)
-        .map(|namespace| v8::Local::<v8::Object>::new(scope, namespace).into())
-        .map_err(|error| {
-            // The engine reports top-level await as a plain generic error with
-            // no code; tag it with the standard `code\0detail` prefix so the
-            // loader can recognise it without matching the message prose.
-            match error.0.as_ref() {
-                CoreErrorKind::TLA => {
-                    JsErrorBox::new("Error", format!("ERR_REQUIRE_ASYNC_MODULE\0{error}"))
-                }
-                _ => JsErrorBox::generic(error.to_string()),
-            }
-        })
-}
-
 #[op2]
 #[string]
 fn op_entry(state: Rc<RefCell<OpState>>) -> String {
@@ -534,6 +565,7 @@ fn require_target(resolved: &Resolved, fs: &ModuleFs) -> String {
         Format::CommonJs => 'f',
         Format::Json => 'j',
         Format::Esm => 'm',
+        Format::Native => 'n',
     };
     format!("{kind}\0{path}\0{url}\0")
 }
@@ -591,6 +623,32 @@ fn op_require_source(
     })
 }
 
+/// Reads a native addon from the same file-system view as `op_require_source`.
+#[op2]
+#[buffer]
+fn op_require_source_bytes(
+    state: Rc<RefCell<OpState>>,
+    #[string] url: &str,
+) -> Result<Vec<u8>, JsErrorBox> {
+    let path = Url::parse(url)
+        .ok()
+        .and_then(|url| path_from_url(&url))
+        .ok_or_else(|| {
+            JsErrorBox::from_err(LoaderError::new(
+                "ERR_INVALID_URL",
+                format!("{url} is not a file URL"),
+            ))
+        })?;
+    let state = state.borrow();
+    let fs = state.borrow::<ModuleFs>();
+    fs.read(&path).map_err(|error| {
+        JsErrorBox::from_err(LoaderError::new(
+            "ERR_MODULE_READ",
+            format!("{}: {error}", fs.js_path(&path)),
+        ))
+    })
+}
+
 fn invalid_url(path: &str) -> String {
     format!("e\0ERR_INVALID_URL\0{path} cannot be converted to a file URL\0")
 }
@@ -613,4 +671,13 @@ fn resolve_error(error: &thinpack_resolve::Error, fs: &ModuleFs) -> String {
         resolve_code(error),
         error.message(|path| fs.js_path(path))
     )
+}
+
+/// Wraps safe branch blocks in arrow IIFEs when a generated function would
+/// exceed `QuickJS`'s 16-bit lexical-scope id. Returns an empty string when the
+/// source needs no rewrite.
+#[op2]
+#[string]
+fn op_transform_large_scope_source(#[string] source: &str) -> String {
+    crate::source_transform::transform_large_scopes(source).unwrap_or_default()
 }

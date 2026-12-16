@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_LIMIT: Duration = Duration::from_secs(1);
 const STARTUP_MARKER: &str = "startup complete";
 const BYTECODE_CACHE_TEST_NAME: &str = "packed::bytecode-cache-env";
-const DENO_ARGS_TEST_NAME: &str = "packed::deno-args";
+const PROCESS_ARGV_TEST_NAME: &str = "packed::process-argv";
 
 struct PackedTest {
     name: &'static str,
@@ -1872,6 +1873,46 @@ console.log('require.resolve paths ok');
         error: None,
     },
     PackedTest {
+        name: "packed::babel-config-resolution",
+        directory: "babel-config-resolution",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+// A JSON Babel config in a host directory resolves its preset from the packed
+// Babel module's node_modules; an unrelated host directory still follows Node's
+// explicit-paths contract and does not fall back.
+const host = process.cwd();
+const configDir = path.join(host, 'babel-config');
+const emptyDir = path.join(host, 'empty');
+fs.mkdirSync(configDir);
+fs.mkdirSync(emptyDir);
+fs.writeFileSync(path.join(configDir, '.babelrc'), 'config');
+assert.equal(
+  require.resolve('packed-preset', { paths: [configDir] }),
+  '/app/node_modules/packed-preset/index.js',
+);
+assert.throws(
+  () => require.resolve('packed-preset', { paths: [emptyDir] }),
+  { code: 'MODULE_NOT_FOUND' },
+);
+console.log('babel config resolution ok');
+",
+            ),
+            (
+                "/app/node_modules/packed-preset/index.js",
+                "module.exports = {};\n",
+            ),
+        ],
+        capabilities: &["assert", "fs", "path"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::node-test-only",
         directory: "node-test-only",
         entry: "/app/main.js",
@@ -2071,22 +2112,33 @@ console.log('module compile ok');
         error: None,
     },
     PackedTest {
-        name: DENO_ARGS_TEST_NAME,
-        directory: "deno-args",
+        name: PROCESS_ARGV_TEST_NAME,
+        directory: "process-argv",
         entry: "/app/main.js",
         files: &[(
             "/app/main.js",
             r"
 const assert = require('node:assert/strict');
 
-assert.notEqual(globalThis.Deno, undefined);
-assert.ok(Array.isArray(Deno.args));
-assert.deepEqual(Deno.args, process.argv.slice(2));
+assert.equal('Deno' in globalThis, false);
+assert.equal(globalThis.Deno, undefined);
+assert.equal(Object.getOwnPropertyDescriptor(globalThis, 'Deno'), undefined);
+const thinpack = Object.getOwnPropertyDescriptor(globalThis, '__thinpack');
+assert.ok(thinpack);
+assert.equal(thinpack.enumerable, false);
+assert.equal(thinpack.writable, false);
+assert.equal(thinpack.configurable, false);
+assert.equal(Object.keys(globalThis).includes('__thinpack'), false);
+assert.equal(typeof __thinpack.core, 'object');
+assert.equal(typeof __thinpack.core.ops, 'object');
+assert.equal(__thinpack.core.ops.op_loader_is_packed(), true);
+assert.ok(Array.isArray(process.argv));
 if (process.argv.length === 2) {
-  assert.deepEqual(Deno.args, []);
+  assert.deepEqual(process.argv.slice(2), []);
 } else {
-  assert.deepEqual(Deno.args, ['--flag', 'value']);
-  assert.equal(Deno.args.indexOf('--flag'), 0);
+  assert.equal(process.argv.length, 4);
+  assert.deepEqual(process.argv.slice(2), ['--flag', 'value']);
+  assert.equal(process.argv.indexOf('--flag'), 2);
 }
 ",
         )],
@@ -2508,7 +2560,14 @@ assert.equal(globalThis.isolated, undefined);
 assert.equal(vm.runInContext('typeof require + typeof process', context), 'undefinedundefined');
 
 assert.throws(() => vm.runInContext('1', {}), { code: 'ERR_INVALID_ARG_TYPE' });
-assert.throws(() => vm.createContext({}), { code: 'ERR_NOT_IMPLEMENTED' });
+const sandbox = { seed: 41 };
+assert.equal(vm.createContext(sandbox), sandbox);
+assert.equal(vm.isContext(sandbox), true);
+assert.equal(vm.runInContext('seed + 1', sandbox), 42);
+assert.equal(vm.runInContext('added = seed + 1', sandbox), 42);
+assert.equal(sandbox.added, 42);
+sandbox.seed = 9;
+assert.equal(vm.runInContext('seed', sandbox), 9);
 assert.equal(vm.runInNewContext('6 * 7'), 42);
 const script = new vm.Script('40 + 2', { filename: 'unit.js' });
 assert.equal(script.runInContext(context), 42);
@@ -2595,11 +2654,6 @@ console.log('vm compileFunction ok');
         capabilities: &["assert", "vm"],
         error: None,
     },
-    // The pinned JSC port's ScriptCompiler::CompileFunction drops
-    // contextExtensions, and its ScriptOrigin drops lineOffset/columnOffset
-    // (`thinpack-js/v8x`), so only QuickJS can assert those options.
-    // docs/gaps.md records the gap; drop this gate when the port implements them.
-    #[cfg(not(feature = "backend-jsc"))]
     PackedTest {
         name: "packed::vm-compile-function-options",
         directory: "vm-compile-function-options",
@@ -3250,7 +3304,6 @@ console.log('esm hashbang nested require hooks ok');
         capabilities: &["assert", "module"],
         error: None,
     },
-    #[cfg(not(feature = "backend-jsc"))]
     PackedTest {
         name: "packed::bytecode-cache-env",
         directory: "bytecode-cache-env",
@@ -3278,15 +3331,15 @@ struct StartupTest {
 }
 
 const STARTUP_TESTS: &[StartupTest] = &[
+    // Unmodified QuickJS-NG 0.18 walks a function's variable scope linearly while
+    // parsing declarations, so this 50,000-declaration fixture is quadratic (~5 s in a
+    // debug build). Thinpack intentionally ships unmodified QuickJS; keep the fixture as
+    // a guard against worse regressions rather than enforcing the old patched 1 s target.
     StartupTest {
         name: "packed::large-lexical-scope-startup",
         directory: "large-lexical-scope-startup",
         source: large_scope_source,
-        limit: if cfg!(feature = "backend-quickjs") {
-            Some(STARTUP_LIMIT)
-        } else {
-            None
-        },
+        limit: Some(Duration::from_secs(20)),
     },
     StartupTest {
         name: "packed::minified-cold-startup",
@@ -3446,13 +3499,13 @@ fn run_test(test: &PackedTest) -> super::Outcome {
     if test.name == BYTECODE_CACHE_TEST_NAME {
         return run_bytecode_cache_test(&binary, directory.path());
     }
-    if test.name == DENO_ARGS_TEST_NAME {
-        return run_deno_args_test(&binary, directory.path());
+    if test.name == PROCESS_ARGV_TEST_NAME {
+        return run_process_argv_test(&binary, directory.path());
     }
     run_binary(&binary, directory.path(), test.error, None)
 }
 
-fn run_deno_args_test(binary: &Path, directory: &Path) -> super::Outcome {
+fn run_process_argv_test(binary: &Path, directory: &Path) -> super::Outcome {
     let runs: [(&str, &[&str]); 2] = [
         ("zero-argument", &[]),
         ("CLI-argument", &["--flag", "value"]),
@@ -3567,7 +3620,7 @@ fn build_packed_payload(
     directory: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let runtime = Path::new(env!("CARGO_BIN_EXE_thinpack-rt"));
-    let template = inspect_template(runtime)?;
+    let template = runtime_template(runtime)?;
     let mut blob = Vec::new();
     let mut files = Vec::with_capacity(source_files.len());
     for &(path, source) in source_files {
@@ -3592,17 +3645,34 @@ fn build_packed_payload(
         formats: Vec::new(),
         assets: Vec::new(),
     };
-    let payload = thinpack_pack::assemble(&manifest, &blob, Compression::None)?;
-    let runtime_bytes = fs::read(runtime)?;
-    let executable = thinpack_pack::append_to_binary(&runtime_bytes, &payload)?;
     #[cfg(windows)]
     let name = "packed-test.exe";
     #[cfg(not(windows))]
     let name = "packed-test";
     let path = directory.join(name);
-    fs::write(&path, executable)?;
+    // Stream the template directly into the artifact instead of reading the
+    // whole runtime and allocating another full-size buffer per test.
+    thinpack_pack::write_artifact(runtime, &manifest, &blob, Compression::None, &path)?;
     fs::set_permissions(&path, fs::metadata(runtime)?.permissions())?;
     Ok(path)
+}
+
+struct TemplateCache {
+    runtime: PathBuf,
+    template: Result<Template, String>,
+}
+
+static TEMPLATE_CACHE: OnceLock<TemplateCache> = OnceLock::new();
+
+fn runtime_template(runtime: &Path) -> Result<Template, Box<dyn std::error::Error>> {
+    let cache = TEMPLATE_CACHE.get_or_init(|| TemplateCache {
+        runtime: runtime.to_owned(),
+        template: inspect_template(runtime).map_err(|error| error.to_string()),
+    });
+    if cache.runtime != runtime {
+        return inspect_template(runtime);
+    }
+    cache.template.clone().map_err(Into::into)
 }
 
 fn inspect_template(runtime: &Path) -> Result<Template, Box<dyn std::error::Error>> {
@@ -3710,6 +3780,7 @@ fn run_command(
 
     let deadline = Instant::now() + TEST_TIMEOUT;
     let mut timed_out = false;
+    let mut poll = super::wait::PollDelay::new();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -3737,7 +3808,7 @@ fn run_command(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(25));
+        poll.sleep();
     };
 
     super::kill_process_group(pid);

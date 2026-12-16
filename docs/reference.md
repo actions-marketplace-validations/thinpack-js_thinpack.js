@@ -8,10 +8,7 @@ The installer fetches the [latest published release](https://github.com/thinpack
 
 `thinpack-release.toml` lists each archive's backend, target, and minimum glibc version where applicable. The installer uses it to choose a compatible archive.
 
-QuickJS is the default. For releases that contain matching archives:
-
-- **Static Linux (QuickJS):** `THINPACK_STATIC=1` selects the musl archive for older Linux distributions. Its resolver reads `/etc/hosts` and `/etc/resolv.conf`; no NSS or mDNS.
-- **JavaScriptCore:** `THINPACK_BACKEND=jsc` selects a `-jsc-` archive on macOS. It uses the system framework and has [module compatibility limits](#known-limits).
+Releases use QuickJS-NG through rquickjs. For releases that contain matching archives, **Static Linux:** `THINPACK_STATIC=1` selects the musl archive for older Linux distributions. Its resolver reads `/etc/hosts` and `/etc/resolv.conf`; no NSS or mDNS.
 
 Each distribution includes a [link kit](link-kit.md) for its target and engine.
 `thinpack pack hello.js -o hello` analyzes the app, links the runtime with the required
@@ -34,7 +31,7 @@ under `dist/`. [Build and verify a release archive](link-kit.md#build-and-verify
 | `warm-cache <packed-executable>` | pre-compile the artifact's modules into the bytecode cache without running app code |
 | `templates` | list cached linked runtimes |
 | `capabilities` | list the module names accepted by this CLI |
-| `--backend <quickjs\|jsc>` | require the installed kit to use this engine for `pack` or `run` |
+| `--backend <quickjs>` | require the installed kit to use the QuickJS engine for `pack` or `run` |
 | `--asset <key>=<path>` | embed an asset, readable through `node:sea` |
 | `--include <path>` | pack extra files (`.d.ts`, templates, computed imports); paths are relative to the project root, and JavaScript and TypeScript are analyzed too |
 | `--with <module>` `--without <module>` | override the derived capability set. Both accept comma-separated lists or repeated flags. |
@@ -77,8 +74,10 @@ The promise API and that function inference require the `fs` namespace bound onc
 or `require('node:fs')`; a direct read keeps its previous receiver-independent behavior.
 Enumeration likewise counts only on that binding. Enumeration names entries; it does not load
 them, so those files are payload data and their imports are not analyzed. An enumerated directory
-is packed only when it is below the project root and is neither a package root nor `node_modules`;
-anything broader still needs `--include`. `path.join`, `path.resolve`, string concatenation, and
+is packed only when it is below the project root and not `node_modules`; a package root is included
+when `path.dirname(require.resolve("<package>"))` is assigned to an object property, because
+Node-RED scans its `@node-red/nodes` package tree that way. Other project package roots and
+arbitrary directories still need `--include`. `path.join`, `path.resolve`, string concatenation, and
 single-assignment bindings of them are evaluated. A `require` of one constant path built that way
 packs the named file. A computed `require`/`import` whose loaded binding has a
 `path.join`/`path.resolve` call with a literal `__dirname` directory and one final computed
@@ -97,6 +96,16 @@ binding must be stable; a directly required module contributes only the literals
 a later assignment there is not tracked. A computed, duplicated, aliased, spread, or reassigned
 local property still needs `--include`.
 
+A shipped asset directory can also be returned by a small exported helper in another module:
+for example Pi's `getExportTemplateDir()` walks up from its module directory with `existsSync`,
+`join`, `dirname` and `basename`, then appends `dist/core/export-html`. The analyzer evaluates
+that deterministic path subset across a static import, so the six template files are carried
+without `--include`. A helper that depends on an environment override or computed value only
+contributes its deterministic default; unresolved values never become guessed files. A
+`require.resolve` or `import.meta.resolve` target is still not parsed when it names data, a
+manifest or another non-JavaScript file. A JavaScript target can be passed to a later load
+(Jest's runner and test environment do this), so its module graph is packed too.
+
 Use the narrowest include paths that cover the files the app loads. An included file appears
 under `/app` at its path relative to the project root. A directory include also packs its other
 files and analyzes their imports. To check that a packed CLI is standalone, copy it and its
@@ -105,44 +114,58 @@ runtime inputs to a directory outside the build project with no `node_modules`.
 If a packed app reports `ENOENT` for a shipped resource at a computed path under `/app`,
 remove the `/app/` prefix and pass the remaining path to `--include`.
 
-Pi 1.5.0 and 1.8.0 compute their HTML export directory at runtime and need six explicit
-includes. Run the following from the npm project where `@earendil-works/pi-coding-agent`
-is installed, using a saved `session.jsonl`.
+Pi 1.5.0 and 1.8.0 compute their HTML export directory through
+`getExportTemplateDir()`, which the analyzer evaluates across the static import from
+`config.js`. The default pack carries the six export template files and vendor scripts
+without explicit includes. Run from the npm project where
+`@earendil-works/pi-coding-agent` is installed, using a saved `session.jsonl`:
 
 ```sh
-pi_dir=node_modules/@earendil-works/pi-coding-agent
-export_dir="$pi_dir/dist/core/export-html"
-thinpack pack "$pi_dir/dist/cli.js" \
-  --include "$export_dir/template.html" \
-  --include "$export_dir/template.css" \
-  --include "$export_dir/template.js" \
-  --include "$export_dir/vendor/marked.min.js" \
-  --include "$export_dir/vendor/marked-cjk-friendly.min.js" \
-  --include "$export_dir/vendor/highlight.min.js" \
-  -o pi-packed
+thinpack pack node_modules/@earendil-works/pi-coding-agent/dist/cli.js -o pi-packed
 ./pi-packed --export session.jsonl export.html
 ```
 
-If an app scans a package directory at run time, include that directory explicitly. Node-RED 5.0.10
-resolves `@node-red/nodes`, then scans that package root for node `.js`/`.html` pairs and walks its
-`examples` tree. A bare pack carries only the resolved entry, so startup fails on the missing
-`examples` tree and, once that is supplied, the node `.js`/`.html` pairs are still absent. Include
-the whole package:
+If an older or modified bundle computes the directory in a way the analyzer cannot prove,
+the six files can still be supplied with `--include "$export_dir/template.html"`,
+`template.css`, `template.js` and `vendor/{marked,marked-cjk-friendly,highlight}.min.js`.
+
+Node-RED 5.0.10 resolves `@node-red/nodes` and stores
+`path.dirname(require.resolve("@node-red/nodes"))` on an object property before scanning that
+package root for node `.js`/`.html` pairs and walking its `examples` tree. That assignment records
+the dependency package directory as scanned data, so a plain default pack carries the package
+tree and a headless HTTP flow starts without `--include`:
 
 ```sh
-thinpack pack node_modules/node-red/red.js \
-  --include node_modules/@node-red/nodes -o node-red
+thinpack pack node_modules/node-red/red.js -o node-red
 ```
 
-For a headless HTTP-only flow, you can narrow the include to
-`node_modules/@node-red/nodes/core` and `node_modules/@node-red/nodes/examples`.
+If you want to narrow a custom pack, `--include node_modules/@node-red/nodes/core` and
+`--include node_modules/@node-red/nodes/examples` cover the default nodes and examples.
 If the editor is enabled, also pass `--include node_modules/@node-red/editor-client/templates`.
 Those templates are in a separate package; including all of `@node-red/nodes` does not include them.
 The editor may load additional assets depending on the configuration.
 
-A config file can also select a package. For Babel 7 or 8, import
-`@babel/preset-typescript` statically from a standard `babel.config.mjs` and include
-only the config:
+A JSON Babel config in the project root (`.babelrc`, `.babelrc.json` or
+`babel.config.json`) names presets and plugins as packages without importing them. Packing
+reads those string names, standardizes them the way Babel does and carries each resolved package
+for the project root, so Babel 8.1.0 with `.babelrc` containing
+`{ "presets": ["@babel/preset-typescript"] }` works from a plain pack. Babel resolves the name
+from the config directory at run time; when that standalone lookup misses, the runtime falls back
+to the requiring Babel module's packed `node_modules` tree. The host `.babelrc` and input file stay
+on the host file system:
+
+```sh
+thinpack pack node_modules/@babel/cli/bin/babel.js -o babel
+```
+```json
+{ "presets": ["@babel/preset-typescript"] }
+```
+```sh
+./babel input.ts
+```
+
+A JavaScript Babel config is not read at pack time. Import presets statically from a
+`babel.config.mjs` and include the config; this works for Babel 7 or 8:
 
 ```js
 // babel.config.mjs
@@ -154,35 +177,20 @@ export default { presets: [typescript] };
 ```sh
 thinpack pack node_modules/@babel/cli/bin/babel.js \
   --include babel.config.mjs -o babel
-```
-
-The packed app reads the config at `/app/babel.config.mjs`; the input file stays on
-the host, relative to the working directory. Pass the packed path with `--no-babelrc`
-so Babel does not also look for a `.babelrc` beside the input:
-
-```sh
 ./babel --no-babelrc --config-file /app/babel.config.mjs input.ts
 ```
 
-If you keep a JSON `.babelrc`, its preset names are resolved at run time. Include
-both the config and the selected preset directory, and pass the packed config path:
-
-```sh
-thinpack pack node_modules/@babel/cli/bin/babel.js \
-  --include .babelrc --include node_modules/@babel/preset-typescript -o babel
-./babel --no-babelrc --config-file /app/.babelrc input.ts
-```
+For a JSON config outside the project root, include both the config and the selected preset
+directory and pass the packed config path with `--no-babelrc` so Babel reads it from `/app`.
 
 For Marp CLI 4.5.1 HTML output, the default pack follows the same-file loader that reads
 `lib/bespoke.js` and `lib/watch.js`, so no `--include` is needed. Marp references `emitter` in a
-fallback for `require('events')` that this workflow does not use. That fallback is still treated
-as a required dependency, so `--allow-missing emitter` is required; it does not supply the module
-if that branch runs. A bare pack without it still fails on `emitter`. For file input, use
-`--no-stdin`:
+fallback for `require('events')` that this workflow does not use; `batch` does not declare
+`emitter` in its own manifest, so the missing optional branch is a warning and the rest of the
+pack succeeds without `--allow-missing`. For file input, use `--no-stdin`:
 
 ```sh
-thinpack pack node_modules/@marp-team/marp-cli/marp-cli.js \
-  --allow-missing emitter -o marp
+thinpack pack node_modules/@marp-team/marp-cli/marp-cli.js -o marp
 ./marp --no-stdin -o slides.html slides.md
 ```
 
@@ -220,13 +228,27 @@ wrappers that store the script in an options object: pnpm 10.34.9 builds
 `path().resolve(__dirname, './threadChild.js')` follows the same rule. A capability that
 merely pulls `worker_threads` into the closure, such as the `fetch` bundle, does not arm it.
 
-A worker script selected by runtime state, or built from a path the analyzer cannot
-evaluate, can leave no static edge to follow; packing then emits no warning about it. Add it
-with `--include`; the file lands at the `/app` path the worker opens.
+A zero-argument same-file class method called as `new Worker(this.getWorkerPath())` is
+followed when its return expression is `new URL` over a template built from
+`import.meta.url`, `path.dirname`/`path.extname`, and stable literal bindings (npkill's
+worker script). A worker script selected by runtime state, or built from a path the
+analyzer cannot evaluate, can leave no static edge to follow; packing then emits no
+warning about it. Add it with `--include`; the file lands at the `/app` path the worker
+opens.
 
 A dependency's `package.json` loaded through `require` is metadata: a missing file is a
 warning, because version checks and feature detection own the failure. The app's own relative
-manifests stay required.
+manifests stay required. A missing dependency loaded only inside a conditional branch
+(`if`, `?:`, `&&`, `||`, `??`) is likewise a warning: Node only fails if that branch runs,
+and a package such as `union` can statically name an optional plugin in an inactive
+`if (options.spdy)` branch. A dependency reached outside a conditional branch still fails
+the pack unless it is guarded by `try`, declared under `optionalDependencies`, or excluded
+with `--allow-missing`. A dependency package that imports a bare package its own manifest does
+not declare also warns when that package is missing inside a function body or catch handler,
+because Node resolves it lazily only if that code path executes; PM2 6.0.13's `@pm2/blessed`
+terminal widget names `pty.js` inside its bootstrap method, and Marp's `batch` names `emitter`
+in a catch fallback. A top-level undeclared import still fails because loading the package could
+not initialize under Node either.
 
 The optionality of a guarded `require`/`import()` or an `optionalDependencies` entry extends
 through the static dependencies it reaches: a missing module there becomes a warning, and the
@@ -277,6 +299,27 @@ npm run build
 thinpack pack dist/cli.js -o my-cli
 ```
 
+### Native addons
+
+On Linux, a `.node` file resolved by `require` or `import` is packed as data without
+parsing. The runtime loads the host file when it exists outside `/app`, or the payload
+bytes (staged in a private temporary file for `dlopen`), and bridges Node-API calls onto
+QuickJS. No extra flag is needed for a project or dependency `.node` file:
+
+```sh
+thinpack pack main.js -o app
+```
+
+To embed a `.node` addon explicitly as a `node:sea` asset, pass `--asset addon=addon.node`,
+read its bytes with `node:sea.getRawAsset('addon')`, write them to a temporary `.node`
+file, and `require` that file. Legacy V8/NAN addons, automatic native-library discovery and
+Node-API families not implemented by the bridge are unsupported; see
+[Compatibility gaps](gaps.md#native-addons). Linux ELF link kits export the required
+`napi_*` symbols; macOS and Windows loading is not yet verified. In a packed executable
+Jest uses the loader's `unrs-resolver` JavaScript fallback because the native binding
+resolves paths against the host file system, while an unpacked runtime loads the real
+binding.
+
 ## Built-in modules
 
 Ambient (every linked runtime): `console`, `process`, `timers`, `buffer`, `url`, plus `util` because
@@ -314,14 +357,12 @@ crates/
   node/<name>/       Node built-ins with Rust code
 ```
 
-Thinpack pins the `deno_core`, `deno_v8` and `deno_ffi` crates from `thinpack-js/deno` and
-the `v8x` engine facade from `thinpack-js/v8x`. The facade provides QuickJS-ng and access to
-the macOS system JavaScriptCore framework. Each fork's `THINPACK.md` records its changes from
-upstream and its upgrade procedure.
-
-The engine appears only in `thinpack-core`; module crates declare their own
-`deno_core::Extension` and never depend on a backend; `capabilities.toml` is the single source
-of module metadata, and `cargo xtask gen` generates the module table and the feature blocks.
+The runtime uses `rquickjs` 0.15 with unmodified QuickJS-NG 0.18 sources. No
+QuickJS or WAMR C patches are carried. The engine seam lives in `thinpack-engine`
+with the `rquickjs` implementation in `thinpack-engine-rquickjs`; capability crates
+declare engine-neutral `thinpack_engine::Extension` values and never depend on a
+specific backend; `capabilities.toml` is the single source of module metadata, and
+`cargo xtask gen` generates the module table and the feature blocks.
 A capability that needs per-isolate state receives `thinpack_core::IsolateInputs` in its
 initializer; the packed FS mount and the FFI engine use that path.
 
@@ -344,37 +385,46 @@ for adding a module.
 ## Known limits
 
 - No full Intl data, no Temporal, no inspector protocol, no native backtraces;
-  `Intl.Segmenter` on QuickJS is a lazy fallback implementation.
-  QuickJS keeps legacy no-argument `Intl.DateTimeFormat()` output; explicit
-  locales and options throw `ERR_NOT_IMPLEMENTED` rather than silently using
-  the wrong format.
-- The `jsc` backend runs on the macOS system
-  `JavaScriptCore.framework`. Its ES module support is a source rewriter aimed at flattened
-  bundles; packed apps keep their file boundaries, so live bindings, cycles and namespace edge
-  cases may differ from QuickJS, and import attributes are unsupported.
+  `Intl.Segmenter` and the core `Intl` constructors (`Collator`, `DateTimeFormat`,
+  `NumberFormat`, `ListFormat`, `PluralRules`, `RelativeTimeFormat`, `Locale`,
+  `DurationFormat`) are lazy deterministic fallbacks on QuickJS. They preserve
+  Node's call/`new` rules and basic APIs, but formatting and collation use
+  generic English/UTC approximations rather than locale data; `DateTimeFormat`
+  always emits the legacy numeric UTC format.
 - `fetch`, `WebSocket` and their types are Node's own undici, vendored from
   `deps/undici/undici.js`, so they behave as Node does; `EventSource`, `MessageEvent`,
   `CloseEvent` and `ErrorEvent` are absent. `Blob`, `File` and `reportError` are present.
-  The bundle belongs to the `fetch` capability: an HTTP-only pack carries only the llhttp
-  wasm payload extracted into `node:http`. A `fetch` or `WebSocket` reference
-  selects the same capability and bundle. Omitting it omits both globals.
-  [Compatibility gaps](gaps.md)
-- No N-API or native addon loading; code that needs native code goes through `node:ffi`.
-  Jest 30.2.0's defaults (`jest-environment-node`, `jest-circus/runner`) are packed by the
-  constant rule, but its `unrs-resolver` native addon still requires Node; run Jest under Node.
-- On Linux x64, the v0.4.0 release pack command succeeds for PM2 7.1.2 without extra
-  flags. PM2 6.0.13 can fail packing because its terminal UI dependency imports
-  undeclared packages such as `pty.js`. Use 7.1.2 if you need to pack PM2. This verifies
-  packaging only; daemon and terminal behavior have not been verified.
-- QuickJS stores a lexical scope id in 16 bits. AJV's standalone validator for a large
-  schema creates more than 65,535 scopes in one function; Serverless 3.40.0 then fails with
-  `ReferenceError: data911 is not defined`. The engine needs a wider scope operand or an
-  explicit limit error.
+  The bundle belongs to the `fetch` capability: `node:http` and undici's client share a
+  pure-JavaScript HTTP/1.1 parser in `node:thinpack/internal/llhttp`. A `fetch` or
+  `WebSocket` reference selects the same capability and bundle. Omitting it omits both
+  globals. [Compatibility gaps](gaps.md)
+- Linux Node-API (N-API) addons can be packed and loaded from a host path or the payload through
+  the runtime bridge in `crates/thinpack-engine-rquickjs/src/napi.rs`; see
+  [Native addons](#native-addons) and [Compatibility gaps](gaps.md#native-addons). Legacy
+  V8/NAN addons, automatic native-library discovery and unsupported N-API entry points still
+  need Node.js or `node:ffi`. Jest 30.2.0's defaults (`jest-environment-node`,
+  `jest-circus/runner`) are packed by the constant rule. An unpacked runtime loads the real
+  `unrs-resolver` N-API binding; a packed artifact uses the loader's Node-resolution fallback
+  for that package because the native binding resolves paths on the host file system rather than
+  the virtual `/app` tree, so a basic Jest suite runs in a detached artifact.
+- PM2 6.0.13 packages without extra flags; its terminal UI dependency references an undeclared
+  optional `pty.js`, which is a warning instead of a pack failure. This verifies packaging only;
+  daemon and terminal behavior have not been verified.
+- QuickJS stores a lexical scope id in 16 bits. AJV's standalone validator for a large schema
+  creates more than 65,535 scopes in one function, so the loader rewrites safe `if`/`else` blocks
+  in an over-limit function as arrow IIFEs. Serverless 3.40.0's generated validator then parses
+  and runs normally. Blocks containing `var`, `return`, `break`, `continue`, `await`, `yield`,
+  `with`, direct `eval`, `function` or `class` are left intact; a generated function whose unsafe
+  blocks alone exceed the limit would still hit QuickJS's scope limit.
 - `crypto` key material covers RSA/RSA-PSS, EC (P-256/P-384/P-521/secp256k1), Ed25519 and
   X25519, plus secret keys from `createSecretKey` for HMAC, ciphers and HKDF. DSA, DH,
   Ed448 and X448 keys are rejected; encrypted PKCS#1/SEC1 PEM is not supported (PKCS#8
   encryption is).
-- WebAssembly is always available and cannot be trimmed (WAMR on QuickJS, about 217 KB).
+- `WebAssembly` dynamically loads an external unmodified WAMR 2.4.6 shared library via
+  `THINPACK_WAMR_LIB`, next to the executable, or the platform loader path; no WAMR code is
+  embedded in Thinpack binaries. The library is opened lazily on first WebAssembly use;
+  without it, operations fail with a clear runtime-unavailable error. Upstream wasm-c-api
+  gaps are documented in `crates/thinpack-wasm/README.md` and [Compatibility gaps](gaps.md).
 - The analyzer does not run ESM loader hooks. It determines formats from the file extension,
   package scope and syntax on disk. A hook cannot make a module analyzable or add it to the
   payload. To include a hook file inside the project, use `pack --include`. At runtime,

@@ -3,6 +3,7 @@ mod ops;
 mod error;
 
 mod esm;
+mod source_transform;
 
 #[cfg(feature = "esm-hooks")]
 mod hook;
@@ -12,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use deno_core::{Extension, ExtensionFileSource};
 use thinpack_core::{BuiltinSources, file_url};
+use thinpack_engine::{Extension, ExtensionFileSource};
 use thinpack_resolve::{FileSystem, HostFs};
 use thinpack_vfs::Vfs;
 
@@ -133,7 +134,7 @@ const fn posix_separators(path: String) -> String {
 /// resource name)` key, so both paths turn a hashbang into a line comment once.
 #[must_use]
 pub fn commonjs_script(path: &Path, source: &str) -> Option<(String, String)> {
-    let name = file_url(path)?.to_string();
+    let name = String::from(file_url(path)?);
     let source = strip_hashbang(source);
     Some((
         name,
@@ -181,9 +182,12 @@ pub const fn hooks_js() -> &'static [ExtensionFileSource] {
     const JS: &[ExtensionFileSource] = &[
         ExtensionFileSource::new_compressed(
             "thinpack:loader-hook-bridge",
-            thinpack_js::js!("module-hooks.js"),
+            thinpack_js::js_script!("module-hooks.js"),
         ),
-        ExtensionFileSource::new_compressed("thinpack:loader-hooks", thinpack_js::js!("hooks.js")),
+        ExtensionFileSource::new_compressed(
+            "thinpack:loader-hooks",
+            thinpack_js::js_script!("hooks.js"),
+        ),
     ];
     JS
 }
@@ -192,7 +196,7 @@ pub const fn hooks_js() -> &'static [ExtensionFileSource] {
 pub fn init(main: Main, fs: ModuleFs) -> Extension {
     const JS: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "thinpack:loader",
-        thinpack_js::js!("module.js"),
+        thinpack_js::js_script!("module.js"),
     )];
 
     Extension {
@@ -218,7 +222,10 @@ pub fn run(runtime: &mut thinpack_core::Runtime) -> Result<(), thinpack_core::Er
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "esm-hooks")]
+    mod hooks;
     mod require_cache;
+    mod require_esm;
 
     use super::commonjs_script;
     use std::path::Path;

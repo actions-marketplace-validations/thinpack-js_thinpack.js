@@ -2,7 +2,7 @@ mod ops;
 
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 use crate::ops::OPS;
 
@@ -10,7 +10,7 @@ use crate::ops::OPS;
 pub fn init() -> Extension {
     const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "thinpack:node/process",
-        thinpack_js::js!("process.js"),
+        thinpack_js::js_script!("process.js"),
     )];
     const BUILTINS: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "node:process",

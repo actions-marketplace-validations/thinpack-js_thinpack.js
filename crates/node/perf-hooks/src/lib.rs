@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 mod ops;
 
@@ -10,7 +10,7 @@ use crate::ops::OPS;
 pub fn init() -> Extension {
     const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "thinpack:node-perf-globals",
-        thinpack_js::js!("perf_globals.js"),
+        thinpack_js::js_script!("perf_globals.js"),
     )];
     const BUILTINS: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
         "node:perf_hooks",

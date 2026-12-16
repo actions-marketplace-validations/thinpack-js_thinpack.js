@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use deno_core::{Extension, ExtensionFileSource};
+use thinpack_engine::{Extension, ExtensionFileSource};
 
 #[must_use]
 pub fn init() -> Extension {
@@ -9,10 +9,6 @@ pub fn init() -> Extension {
         ExtensionFileSource::new_compressed(
             "node:thinpack/internal/llhttp",
             thinpack_js::js!("http/llhttp.js"),
-        ),
-        ExtensionFileSource::new_compressed(
-            "node:thinpack/internal/llhttp-wasm",
-            thinpack_js::js!("http/vendor/llhttp-wasm.js"),
         ),
     ];
 

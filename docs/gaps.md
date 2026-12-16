@@ -3,21 +3,31 @@
 This file records observable differences from Node.js and points to the
 implementations that account for them.
 
-## Backends
+## Engine
 
-- The `jsc` backend uses the macOS system `JavaScriptCore.framework`.
-  Its ES module support is a source rewriter aimed at flattened bundles
-  (`crates/thinpack-jsc-rewrite` in the `thinpack-js/v8x` fork);
-  packed apps keep their file boundaries, so live bindings, cycles and namespace edge cases can
-  differ from QuickJS. A missing named export evaluates as `undefined`
-  instead of failing instantiation, and Apple's framework does not parse import attributes
-  (`import ... assert { ... }`).
-- That backend cannot create a `SharedArrayBuffer` over a transferred backing store through
-  JSC's public C API, and v8x's serializer copies shared bytes into an ordinary `ArrayBuffer`.
-  `SharedArrayBuffer` and `Atomics` work within one isolate, but a cross-isolate worker message
-  does not share the buffer: the receiver gets a copy, and `Atomics.wait` on it throws. This is
-  a v8x limitation; the shared-store tests are skipped there
-  (`crates/thinpack-core/tests/sab_store.rs`).
+- The runtime uses unmodified QuickJS-NG 0.18 through `rquickjs`. `node:http` and
+  undici's client use the pure-JavaScript HTTP/1.1 parser
+  (`crates/node/builtins/src/http/llhttp.js`).
+- `WebAssembly` is backed by `crates/thinpack-wasm` and an external, dynamically loaded
+  unmodified upstream WAMR 2.4.6 shared library (`libiwasm.so`); no WAMR code is linked
+  into Thinpack binaries. The library is searched through `THINPACK_WAMR_LIB`, next to the
+  executable, then loader search paths, and is opened only on first use. Without it,
+  WebAssembly operations throw a runtime-unavailable error; the `WebAssembly` object and
+  standalone `Memory`/`Global`/`Table` still exist. Upstream WAMR wasm-c-api limits remain:
+  host-side memory/table grow is unsupported, imported memories/tables are rejected,
+  imported globals are snapshotted, `v128`/`funcref` call/global marshalling is absent,
+  compile errors are generic, and no trap stack frames are attached
+  (`crates/thinpack-wasm/README.md`).
+- Upstream QuickJS resolves function-scope declarations quadratically during parsing;
+  a function with 50,000 `const` declarations takes about 5 seconds to compile in a
+  debug build (`crates/thinpack-rt/tests/packed.rs` keeps the fixture with a relaxed
+  startup limit).
+- Upstream QuickJS has `Atomics.wait`/`notify` but no `Atomics.waitAsync`. The runtime
+  bootstrap supplies a polling compatibility implementation with Node's result shape
+  (`not-equal`/`timed-out`/`{ async: true, value: Promise }`) and unrefed timers; a
+  cross-thread wake is observed as a shared-memory value change, so `Atomics.notify`
+  without changing the watched value is not observed
+  (`crates/thinpack-engine-rquickjs/src/bootstrap.js`).
 
 ## TypeScript
 
@@ -62,10 +72,6 @@ implementations that account for them.
   `AsyncResource.emitDestroy()` before it returns, and timers/immediates before
   their queued microtasks. Node defers them to a later tick; the runtime has no
   deferred destroy queue (`crates/thinpack-node-internals/src/async_hooks.js`).
-- The JSC backend exposes no promise hooks and does not preserve the async
-  context across promise continuations, so `AsyncLocalStorage` does not follow
-  promises there; the local async-local case is skipped on JSC
-  (`thinpack-js/v8x`, `src/jsc/isolate.rs`).
 
 ## HTTP
 
@@ -134,6 +140,29 @@ implementations that account for them.
   over (EBUSY, EMFILE, …) surface directly
   (`crates/node/fs/src/binding_fs.js`).
 
+## Native addons
+
+- Linux Node-API addons (`.node`) are loaded from a host path or from the packed
+  payload. Packing carries a `.node` file as data; at run time the loader extracts its
+  bytes to a private temporary file, opens it with `dlopen`, and calls
+  `napi_register_module_v1` while the runtime's exported `napi_*` entry points bridge
+  calls onto QuickJS (`crates/thinpack-resolve/src/lib.rs`,
+  `crates/thinpack-engine-rquickjs/src/napi.rs`). The bridge covers the entry points
+  used by `unrs-resolver` 1.13.0 and common scalar, property, class, class-wrap,
+  callback, reference, promise, async-work, error and environment-cleanup APIs. A small
+  addon tested from a host file and as a packed payload matches Node, including its
+  cleanup hook and async promise result; the real `unrs-resolver` binding's sync and
+  async resolution match Node in an unpacked runtime.
+- Legacy V8/NAN addons, automatic native-library discovery, and Node-API families not
+  exported by the bridge (`napi_get_last_error_info`, buffers/typed arrays, external
+  values, threadsafe functions and module-filename lookup among them) are not supported:
+  a missing imported symbol fails the shared-library load. Only the Linux ELF link kit
+  currently exports the `napi_*` dynamic symbols; macOS and Windows loading is
+  unverified. In a packed executable Jest still uses the loader's pure-JavaScript
+  `unrs-resolver` fallback: the real binding resolves paths against the host file system
+  and cannot see the virtual `/app` tree, whereas an unpacked runtime loads the real
+  `.node` binding (`crates/thinpack-loader/src/module.js`).
+
 ## Module resolution
 
 - The resolver keeps lexical paths (Node's `--preserve-symlinks` behavior) instead of
@@ -162,7 +191,7 @@ implementations that account for them.
   than Linux and macOS, `rss` is the high-water mark from `getrusage`
   (`crates/node/process/src/ops.rs`).
 - `v8.getHeapStatistics()` returns real usage where the engine reports it, but
-  `heap_size_limit` stays zero: neither engine backend exposes a limit
+  `heap_size_limit` stays zero: QuickJS does not expose a limit
   (`crates/node/builtins/src/v8/v8.js`).
 - `os.getPriority`/`os.setPriority` throw `ERR_NOT_IMPLEMENTED`; a real
   implementation needs the platform priority mapping plus
@@ -245,17 +274,13 @@ implementations that account for them.
 
 ## vm
 
-- `vm.createContext` still accepts only `undefined`, so it returns one realm's
-  global object rather than a contextified sandbox; `vm.isContext` therefore
-  only recognises those globals (`crates/node/vm/src/vm.js`).
+- `vm.createContext(sandbox)` copies the sandbox's own property descriptors into the
+  new realm and synchronizes changes at `runInContext` and `compileFunction`
+  boundaries rather than proxying every property access live. `vm.createContext()`
+  with no sandbox still returns one realm's global proxy. Getters/setters and nested
+  object identity shared across the boundary are preserved, but external changes
+  made while a context script is running are not observed (`crates/node/vm/src/vm.js`).
 - `vm.compileFunction` compiles in `parsingContext`'s realm, but `cachedData`,
   `produceCachedData` and `importModuleDynamically` are accepted and ignored: a
   dynamic `import()` inside the compiled function has no host callback
   (`crates/node/vm/src/ops.rs`).
-- On the JSC backend `vm.compileFunction` also accepts but ignores
-  `contextExtensions`, `lineOffset` and `columnOffset`: the pinned v8x port's
-  `ScriptCompiler::CompileFunction` drops the extension objects, and its
-  `ScriptOrigin` keeps no line or column offset (`src/jsc/module.rs` in the
-  `thinpack-js/v8x` fork). QuickJS implements them; the packed option
-  fixture is gated off on JSC until its port does
-  (`crates/thinpack-rt/tests/packed.rs`).

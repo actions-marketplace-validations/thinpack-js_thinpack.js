@@ -1,4 +1,6 @@
 (() => {
+  const core = globalThis.__thinpack.core;
+  const { ops } = core;
   const { EventEmitter } = require("node:events");
   const { Readable, Writable } = require("node:stream");
   const { codes, opError, opErrorParts } = require("node:thinpack/internal/errors");
@@ -40,6 +42,7 @@
       this.signalCode = null;
       this.killed = false;
       this.connected = false;
+      this.channel = null;
       this.stdin = null;
       this.stdout = null;
       this.stderr = null;
@@ -63,7 +66,7 @@
       // signal itself failing to reach the process becomes an `error` event.
       const number = signalNumber(signal);
       try {
-        Deno.core.ops.op_child_kill(this._id, number);
+        ops.op_child_kill(this._id, number);
       } catch (error) {
         // `ESRCH` means the process is already gone, which `kill()` reports as false
         // rather than as an event, the same as Node.
@@ -77,12 +80,12 @@
     }
 
     ref() {
-      if (this.#waiting !== null) Deno.core.refOpPromise(this.#waiting);
+      if (this.#waiting !== null) core.refOpPromise(this.#waiting);
       return this;
     }
 
     unref() {
-      if (this.#waiting !== null) Deno.core.unrefOpPromise(this.#waiting);
+      if (this.#waiting !== null) core.unrefOpPromise(this.#waiting);
       return this;
     }
 
@@ -95,7 +98,7 @@
       const pump = () => {
         if (reading || ended) return;
         reading = true;
-        Deno.core.ops.op_child_read(this._id, which).then(
+        ops.op_child_read(this._id, which).then(
           (chunk) => {
             if (chunk.length === 0) {
               ended = true;
@@ -123,13 +126,13 @@
     #writable() {
       return new Writable({
         write: (chunk, encoding, callback) => {
-          Deno.core.ops.op_child_write(this._id, chunk).then(
+          ops.op_child_write(this._id, chunk).then(
             () => callback(),
             (error) => callback(opError(error)),
           );
         },
         final: (callback) => {
-          Deno.core.ops.op_child_close_stdin(this._id).then(
+          ops.op_child_close_stdin(this._id).then(
             () => callback(),
             (error) => callback(opError(error)),
           );
@@ -139,7 +142,7 @@
 
     async #wait() {
       let payload;
-      this.#waiting = Deno.core.ops.op_child_wait(this._id);
+      this.#waiting = ops.op_child_wait(this._id);
       try {
         payload = await this.#waiting;
       } catch (error) {
@@ -151,6 +154,12 @@
       const [code, signal] = payload.split("\0").map(Number);
       this.exitCode = code >= 0 ? code : null;
       this.signalCode = signalName(signal);
+      // A process that exited cannot keep its IPC channel; close it before
+      // emitting `exit` so listeners see the same disconnected state Node's
+      // child_process presents (and cluster removes the dead worker first).
+      if (this.connected && this.channel !== null) {
+        this.channel.close();
+      }
       this.emit("exit", this.exitCode, this.signalCode);
       // Drain untouched pipes so they can close even when no one reads them.
       process.nextTick(() => {

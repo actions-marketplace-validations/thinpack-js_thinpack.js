@@ -1,5 +1,5 @@
 (() => {
-  const core = Deno.core;
+  const core = globalThis.__thinpack.core;
   const ROOT_ASYNC_ID = 1;
   const ROOT_TRIGGER_ASYNC_ID = 0;
   const ROOT_ASYNC_RESOURCE = {};
@@ -97,7 +97,7 @@
         enabled = true;
         for (const entry of entries) hookLists[entry.name].push(entry);
         if (entries.length !== 0 && activeHookCount++ === 0 && promiseDepth === 0) {
-          core.ops.op_set_promise_hooks(promiseInit, promiseBefore, promiseAfter, promiseResolve);
+          core.setPromiseHooks(promiseInit, promiseBefore, promiseAfter, promiseResolve);
         }
         return hook;
       },
@@ -119,8 +119,9 @@
   }
 
   function uninstallPromiseHooks() {
-    // Deno.core.setPromiseHooks accumulates callbacks. Its op replaces them.
-    core.ops.op_set_promise_hooks(undefined, undefined, undefined, undefined);
+    // The hidden core binding's setPromiseHooks accumulates callbacks. Its op
+    // replaces them.
+    core.setPromiseHooks(undefined, undefined, undefined, undefined);
   }
   function promiseInit(promise, parent) {
     const parentScope = promiseScopes.get(parent);
@@ -310,11 +311,23 @@
       this.#enable();
       const previousContext = core.getAsyncContext();
       core.setAsyncContext(enterStore(previousContext, this.#id, store));
+      let result;
       try {
-        return Reflect.apply(callback, undefined, args);
-      } finally {
+        result = Reflect.apply(callback, undefined, args);
+      } catch (error) {
+        core.setAsyncContext(previousContext);
+        throw error;
+      }
+      const isThenable = result !== null &&
+        (typeof result === "object" || typeof result === "function") &&
+        typeof result.then === "function";
+      if (isThenable) {
+        const restore = () => core.setAsyncContext(previousContext);
+        core.rawPromiseThen(Promise.resolve(result), restore, restore);
+      } else {
         core.setAsyncContext(previousContext);
       }
+      return result;
     }
 
     exit(callback, ...args) {

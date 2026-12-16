@@ -1,5 +1,5 @@
 (() => {
-  const { ops } = Deno.core;
+  const { ops } = globalThis.__thinpack.core;
   const HREF = 0;
   const PROTOCOL = 1;
   const USERNAME = 2;
@@ -648,9 +648,7 @@
     "wss:",
   ]);
 
-  globalThis.URL = URL;
-  globalThis.URLSearchParams = URLSearchParams;
-  globalThis.__thinpack_url = {
+  const urlImpl = {
     URL,
     URLPattern,
     URLSearchParams,
@@ -662,4 +660,6 @@
     unsafeProtocol,
     urlToHttpOptions,
   };
+  globalThis.__thinpack_url = urlImpl;
+  module.exports = urlImpl;
 })();

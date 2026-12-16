@@ -60,6 +60,20 @@ fn exercise(root: &Path, binary: &Path) -> Result<(), String> {
     if warm.join("ran-marker").exists() {
         return Err("warming evaluated app code".to_owned());
     }
+    let bytecode = root.join("cache").join("bytecode");
+    let populated = fs::read_dir(&bytecode).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            entry
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+        })
+    });
+    if !populated {
+        return Err(format!(
+            "warm-cache did not create QuickJS bytecode files in {}",
+            bytecode.display()
+        ));
+    }
 
     run_packed(
         root,
@@ -117,8 +131,8 @@ fn run_in(
     command
         .current_dir(&directory)
         .env("THINPACK_CACHE", root.join("cache"))
-        .env_remove("V82JSC_BC_CACHE_DIR")
-        .env_remove("V82JSC_NO_BC_CACHE")
+        .env_remove("THINPACK_BC_CACHE_DIR")
+        .env_remove("THINPACK_NO_BC_CACHE")
         .stdin(Stdio::null());
     match run_command(command, None, Some(expected_stdout), None) {
         Outcome::Passed => Ok(directory),
