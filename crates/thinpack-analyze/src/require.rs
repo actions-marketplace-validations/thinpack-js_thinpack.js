@@ -4,7 +4,7 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, BinaryOperator, BindingPattern, CallExpression, Expression,
     FormalParameters, IdentifierReference, ObjectExpression, ObjectPropertyKind, PropertyKey,
-    PropertyKind, Statement, StaticMemberExpression,
+    Statement, StaticMemberExpression,
 };
 use oxc_semantic::{IsGlobalReference, NodeId, Reference, ScopeId, Scoping, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
@@ -18,6 +18,77 @@ pub(super) fn bindings(semantic: &Semantic<'_>) -> BTreeSet<SymbolId> {
                 is_runtime_require(init, semantic)
                     || is_create_require_call(init, semantic)
                     || is_esbuild_wrapper(init, semantic)
+            })
+        })
+        .collect()
+}
+
+pub(super) fn exported_esbuild_wrappers(
+    program: &oxc_ast::ast::Program<'_>,
+    semantic: &Semantic<'_>,
+) -> BTreeSet<String> {
+    let scoping = semantic.scoping();
+    if scoping.root_scope_flags().contains_direct_eval() {
+        return BTreeSet::new();
+    }
+    let is_wrapper = |symbol| {
+        initializer(symbol, semantic).is_some_and(|init| is_esbuild_wrapper(init, semantic))
+    };
+    let mut names = BTreeSet::new();
+    for statement in &program.body {
+        match statement {
+            Statement::ExportNamedDeclaration(export) => {
+                for specifier in &export.specifiers {
+                    if scoping
+                        .get_root_binding(specifier.local.name().into())
+                        .is_some_and(is_wrapper)
+                    {
+                        names.insert(specifier.exported.name().to_string());
+                    }
+                }
+            }
+            Statement::ExportDeclaration(export) => {
+                if let oxc_ast::ast::Declaration::VariableDeclaration(declaration) =
+                    &export.declaration
+                {
+                    for item in &declaration.declarations {
+                        if let Some(binding) = item.id.get_binding_identifier()
+                            && binding.symbol_id.get().is_some_and(is_wrapper)
+                        {
+                            names.insert(binding.name.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+pub(super) fn named_imports<'a>(
+    program: &oxc_ast::ast::Program<'a>,
+) -> BTreeMap<SymbolId, (&'a str, &'a str)> {
+    program
+        .body
+        .iter()
+        .filter_map(|statement| {
+            let Statement::ImportDeclaration(import) = statement else {
+                return None;
+            };
+            Some((import.source.value.as_str()?, import.specifiers.as_ref()?))
+        })
+        .flat_map(|(source, specifiers)| {
+            specifiers.iter().filter_map(move |specifier| {
+                let oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(specifier) =
+                    specifier
+                else {
+                    return None;
+                };
+                Some((
+                    specifier.local.symbol_id.get()?,
+                    (source, specifier.imported.name().as_str()),
+                ))
             })
         })
         .collect()
@@ -493,7 +564,7 @@ pub(super) fn plain_object_expression(object: &ObjectExpression<'_>) -> bool {
         let ObjectPropertyKind::ObjectProperty(property) = entry else {
             return false;
         };
-        if property.kind != PropertyKind::Init || property.method || property.key.is_computed() {
+        if property.key.is_computed() {
             return false;
         }
         property_key(&property.key).is_some_and(|key| key != "__proto__" && keys.insert(key))
@@ -992,7 +1063,7 @@ pub(super) fn is_import_meta_url(expression: &Expression<'_>) -> bool {
     member.property.name == "url" && matches!(&member.object, Expression::ImportMeta(_))
 }
 
-/// Whether every `import.meta` in the module is a `.url` read passed as a value.
+/// Whether every `import.meta` use passes a path property as a value.
 ///
 /// `import.meta.url` is an ordinary writable property, so a syntactic member read
 /// is only the module URL while no other expression can write it or expose
@@ -1008,7 +1079,11 @@ pub(super) fn importer_url_is_stable(semantic: &Semantic<'_>) -> bool {
         let AstKind::StaticMemberExpression(member) = nodes.parent_kind(node.id()) else {
             return false;
         };
-        if member.property.name != "url" || !matches!(&member.object, Expression::ImportMeta(_)) {
+        if !matches!(
+            member.property.name.as_str(),
+            "url" | "dirname" | "filename"
+        ) || !matches!(&member.object, Expression::ImportMeta(_))
+        {
             return false;
         }
         match nodes.parent_kind(nodes.parent_id(node.id())) {

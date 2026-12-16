@@ -617,6 +617,7 @@ struct ParsedModule {
     specifiers: Specifiers,
     detected: Option<Format>,
     static_dirs: BTreeMap<PathBuf, StaticDir>,
+    guarded_dirs: BTreeMap<PathBuf, StaticDir>,
     // Manifest specifiers resolve relative to this module, not the whole graph.
     bin_selections: BTreeMap<String, BTreeSet<String>>,
 }
@@ -899,7 +900,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                     return Ok(());
                 };
                 self.walk_dependencies(&path, &module.parsed, reach)?;
-                return self.expand_static_dirs(&module.parsed.static_dirs, reach);
+                return self.expand_module_dirs(&module.parsed, reach);
             }
             Some(_) => return Ok(()),
             None => {}
@@ -920,7 +921,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         self.walk_dependencies(&path, &parsed, reach)?;
         let optional_warnings =
             (reach == Reach::Optional).then(|| self.output.warnings.split_off(warnings));
-        self.expand_static_dirs(&parsed.static_dirs, reach)?;
+        self.expand_module_dirs(&parsed, reach)?;
         if let Some(warnings) = optional_warnings {
             self.optional_modules
                 .insert(path, OptionalModule { parsed, warnings });
@@ -1066,6 +1067,11 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         self.pending_optional.push_back(path);
     }
 
+    fn expand_module_dirs(&mut self, parsed: &ParsedModule, reach: Reach) -> Result<(), Error> {
+        self.expand_static_dirs(&parsed.static_dirs, reach)?;
+        self.expand_static_dirs(&parsed.guarded_dirs, Reach::Optional)
+    }
+
     fn expand_static_dirs(
         &mut self,
         dirs: &BTreeMap<PathBuf, StaticDir>,
@@ -1179,6 +1185,7 @@ struct CachedModule {
     source: OnceLock<Result<Arc<ModuleSource>, Error>>,
     dialect: OnceLock<Result<ParserDialect, Error>>,
     constants: OnceLock<Arc<constants::Properties>>,
+    require_exports: OnceLock<BTreeSet<String>>,
 }
 
 impl ModuleCache {
@@ -1246,6 +1253,40 @@ impl ModuleCache {
             });
             Arc::new(values.unwrap_or_default())
         }))
+    }
+
+    fn exports_require_wrapper(
+        &self,
+        path: &Path,
+        name: &str,
+        fs: &dyn FileSystem,
+        resolver: &Resolver<'_>,
+    ) -> bool {
+        let module = self.entry(path);
+        module
+            .require_exports
+            .get_or_init(|| {
+                let Ok(source) = module.source(path, fs) else {
+                    return BTreeSet::new();
+                };
+                let source = source.text();
+                if !source.contains("typeof") || !source.contains("require") {
+                    return BTreeSet::new();
+                }
+                let allocator = Allocator::default();
+                let Ok((program, _)) = module
+                    .dialect(path, resolver)
+                    .and_then(|dialect| parse_module(&allocator, source, path, resolver, dialect))
+                else {
+                    return BTreeSet::new();
+                };
+                let semantic = SemanticBuilder::new()
+                    .with_build_nodes(true)
+                    .build(&program)
+                    .semantic;
+                require::exported_esbuild_wrappers(&program, &semantic)
+            })
+            .contains(name)
     }
 
     fn into_sources(self) -> impl Iterator<Item = (PathBuf, Arc<ModuleSource>)> {
@@ -1410,6 +1451,7 @@ fn collect_specifiers_isolated(
         try_depth: 0,
         semantic: &semantic,
         require_bindings,
+        named_imports: None,
         late_import_bindings,
         late_import_factories,
         manifest_bindings: BTreeMap::new(),
@@ -1430,6 +1472,7 @@ fn collect_specifiers_isolated(
         warnings: &mut output.warnings,
         data_files: &mut output.data_files,
         static_dirs: BTreeMap::new(),
+        guarded_dirs: BTreeMap::new(),
         bin_selections: BTreeMap::new(),
         fs,
         resolver,
@@ -1442,6 +1485,7 @@ fn collect_specifiers_isolated(
         specifiers: collector.specifiers,
         detected,
         static_dirs: collector.static_dirs,
+        guarded_dirs: collector.guarded_dirs,
         bin_selections: collector.bin_selections,
     }
 }
@@ -1486,6 +1530,7 @@ impl<'s> StaticSpecifiers<'s> {
             specifiers: collector.specifiers,
             detected,
             static_dirs: BTreeMap::new(),
+            guarded_dirs: BTreeMap::new(),
             bin_selections: BTreeMap::new(),
         }
     }
@@ -1684,6 +1729,7 @@ struct SpecifierCollector<'a, 's> {
     try_depth: usize,
     semantic: &'s Semantic<'a>,
     require_bindings: BTreeSet<SymbolId>,
+    named_imports: Option<BTreeMap<SymbolId, (&'a str, &'a str)>>,
     late_import_bindings: BTreeMap<SymbolId, require::LateImport>,
     /// The constructor expressions that belong to a stable late-import binding.
     late_import_factories: BTreeSet<Span>,
@@ -1710,6 +1756,7 @@ struct SpecifierCollector<'a, 's> {
     warnings: &'s mut Vec<Warning>,
     data_files: &'s mut BTreeSet<PathBuf>,
     static_dirs: BTreeMap<PathBuf, StaticDir>,
+    guarded_dirs: BTreeMap<PathBuf, StaticDir>,
     bin_selections: BTreeMap<String, BTreeSet<String>>,
     fs: &'s dyn FileSystem,
     resolver: &'s Resolver<'s>,
@@ -1760,6 +1807,40 @@ impl<'a> SpecifierCollector<'a, '_> {
 
     fn is_require_binding(&self, identifier: &IdentifierReference<'_>) -> bool {
         require::is_require_binding(identifier, self.semantic.scoping(), &self.require_bindings)
+    }
+
+    fn imported_require_builtin(&mut self, call: &CallExpression<'_>) {
+        let Some(argument) = call.arguments.first().and_then(literal_module_argument) else {
+            return;
+        };
+        let Some(builtin) = argument.value.as_str() else {
+            return;
+        };
+        if thinpack_caps::module_for_builtin(builtin).is_none() {
+            return;
+        }
+        let Some(identifier) = call.callee.without_parentheses().get_identifier_reference() else {
+            return;
+        };
+        let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping()) else {
+            return;
+        };
+        let Some(&(specifier, name)) = self
+            .named_imports
+            .get_or_insert_with(|| require::named_imports(self.program))
+            .get(&symbol)
+        else {
+            return;
+        };
+        let Some(producer) = constants::dependency_file(specifier, self.path, self.resolver) else {
+            return;
+        };
+        if self
+            .modules
+            .exports_require_wrapper(&producer, name, self.fs, self.resolver)
+        {
+            self.add_specifier(builtin.to_owned(), false);
+        }
     }
 
     fn literal_require_call(&mut self, call: &CallExpression<'_>) {
@@ -1902,7 +1983,8 @@ impl<'a> SpecifierCollector<'a, '_> {
         }
         let static_module_dir = !optional
             && !resolve_only
-            && expression.is_some_and(|argument| self.add_static_module_dir(argument));
+            && expression
+                .is_some_and(|argument| self.add_static_module_dir(argument, Reach::Required));
         let parameter_specifier = !complete
             && self.add_parameter_specifiers(expression, is_import, optional, resolve_only);
         if !complete && !static_module_dir && !parameter_specifier {
@@ -2412,7 +2494,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// `__dirname` prefix and one final computed segment. The filter keeps only
     /// files with the literal suffix that segment appends, or JavaScript modules
     /// when it has none.
-    fn add_static_module_dir(&mut self, expression: &Expression<'_>) -> bool {
+    fn add_static_module_dir(&mut self, expression: &Expression<'_>, reach: Reach) -> bool {
         let expression = module_target(expression);
         let values: Vec<&Expression<'_>> = match expression.without_parentheses() {
             Expression::Identifier(identifier) => {
@@ -2432,13 +2514,23 @@ impl<'a> SpecifierCollector<'a, '_> {
             else {
                 continue;
             };
+            if reach == Reach::Optional
+                && (extension.is_none()
+                    || !matches!(value.without_parentheses(), Expression::CallExpression(_)))
+            {
+                continue;
+            }
             if !self.resolver.is_dir(&directory) {
                 continue;
             }
             let filter = extension.map_or_else(StaticDir::modules, |extension| {
                 StaticDir::extensions([extension])
             });
-            record_static_dir(&mut self.static_dirs, directory, filter);
+            let dirs = match reach {
+                Reach::Required => &mut self.static_dirs,
+                Reach::Optional => &mut self.guarded_dirs,
+            };
+            record_static_dir(dirs, directory, filter);
             found = true;
         }
         found
@@ -2587,8 +2679,12 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
                 false,
                 &mut Vec::new(),
             );
-            let optional = self.try_depth > 0;
-            if !parameter && (optional || !self.add_static_module_dir(&expression.source)) {
+            let reach = if self.try_depth > 0 {
+                Reach::Optional
+            } else {
+                Reach::Required
+            };
+            if !parameter && !self.add_static_module_dir(&expression.source, reach) {
                 self.warnings.push(Warning {
                     message: format!(
                         "{}: `import(...)` with a non-literal argument cannot be analyzed; add computed local files with `--include <path>` (relative to the project root)",
@@ -2606,6 +2702,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
             self.static_asset(call);
             self.static_directory(call);
         }
+        self.imported_require_builtin(call);
         match self.module_loads {
             ModuleLoads::None => {}
             ModuleLoads::Literal => self.literal_require_call(call),
@@ -3610,6 +3707,42 @@ mod tests {
     }
 
     #[test]
+    fn records_assets_only_from_the_stable_module_directory() {
+        let entry = Path::new("/app/main.mjs");
+        let builtin = "import { join } from 'node:path';";
+        for (join, change, expected) in [
+            (builtin, "", true),
+            (builtin, "import.meta.dirname = '/app/other';", false),
+            (
+                builtin,
+                "const meta = import.meta; meta.dirname = '/app/other';",
+                false,
+            ),
+            (
+                "function join() { return '/app/other/template.txt'; }",
+                "",
+                false,
+            ),
+        ] {
+            let source = format!(
+                "import {{ readFileSync }} from 'node:fs';
+                 {join}
+                 {change}
+                 readFileSync(join(import.meta.dirname, 'template.txt'));"
+            );
+            let fs = MemoryFs::new(&[
+                ("/app/main.mjs", &source),
+                ("/app/template.txt", "template"),
+            ]);
+            let analysis = analyze(entry, &fs).unwrap();
+            assert_eq!(
+                analysis.data_files.contains(Path::new("/app/template.txt")),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn records_assets_named_by_relative_module_urls() {
         let fs = MemoryFs::new(&[
             (
@@ -4187,6 +4320,52 @@ mod tests {
     }
 
     #[test]
+    fn guarded_file_url_import_keeps_bounded_candidates_optional() {
+        let fs = MemoryFs::new(&[
+            (
+                "/app/lib/main.cjs",
+                r"const path = require('node:path');
+                   const { pathToFileURL } = require('node:url');
+                   async function load(name) {
+                     let target;
+                     try { target = require.resolve(name); }
+                     catch { target = path.resolve(__dirname, '../plugins', `${name}.cjs`); }
+                     try { return await import(pathToFileURL(target)); } catch {}
+                   }
+                   load(process.argv[2]);",
+            ),
+            ("/app/plugins/one.cjs", "require('./missing.cjs');"),
+            ("/app/plugins/two.js", "export default 2;"),
+        ]);
+        let entry = Path::new("/app/lib/main.cjs");
+        let analysis = analyze_roots_with_directories(
+            entry,
+            &[],
+            &fs,
+            &BTreeSet::new(),
+            &[],
+            &MemoryDirectories { fs: &fs },
+        )
+        .unwrap();
+        assert!(
+            analysis
+                .files
+                .contains(&PathBuf::from("/app/plugins/one.cjs"))
+        );
+        assert!(
+            !analysis
+                .files
+                .contains(&PathBuf::from("/app/plugins/two.js"))
+        );
+        assert_eq!(analysis.required, BTreeSet::from([entry.to_path_buf()]));
+        assert!(analysis.warnings.iter().any(|warning| {
+            warning
+                .message
+                .contains("optional dependency `./missing.cjs`")
+        }));
+    }
+
+    #[test]
     fn a_concatenated_module_load_keeps_its_literal_extension() {
         let fs = MemoryFs::new(&[
             (
@@ -4590,6 +4769,33 @@ mod tests {
         assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
         assert!(analysis.builtins.contains_key("tty"));
         assert!(analysis.builtins.contains_key("constants"));
+    }
+
+    #[test]
+    fn follows_split_esbuild_require_for_builtin_calls_only() {
+        let fs = MemoryFs::new(&[
+            (
+                "/app/chunks/shim.mjs",
+                "import { createRequire } from 'node:module';
+                 const require = createRequire(import.meta.url);
+                 var r = (x => typeof require < 'u' ? require : x)(null);
+                 export { r };
+                 export { r as identity } from './identity.mjs';",
+            ),
+            ("/app/chunks/identity.mjs", "export const r = x => x;"),
+            (
+                "/app/main.mjs",
+                "import { r as load, identity } from './chunks/shim.mjs';
+                 load('constants');
+                 identity('os');
+                 function run(load) { return load('tty'); }
+                 run(x => x);",
+            ),
+        ]);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        assert!(analysis.builtins.contains_key("constants"));
+        assert!(!analysis.builtins.contains_key("tty"));
+        assert!(!analysis.builtins.contains_key("os"));
     }
 
     #[test]

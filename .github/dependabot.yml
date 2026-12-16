@@ -15,16 +15,11 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
-    # Roll patch bumps into one PR to keep the queue small. Minor and major
-    # bumps stay separate: 0.x crates may break within a minor version. Oxc's
-    # crates share a version and type graph, so they move together.
+    # Keep every Rust dependency update (including Oxc, minor and major bumps)
+    # in a single PR per weekly run so the dependency graph moves together.
     groups:
-      cargo-oxc:
-        patterns: ["oxc_*"]
-        update-types: ["minor", "patch"]
-      cargo-patch:
+      cargo:
         patterns: ["*"]
-        update-types: ["patch"]
     commit-message:
       prefix: "chore"
       include: "scope"
