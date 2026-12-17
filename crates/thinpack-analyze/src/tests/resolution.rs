@@ -719,6 +719,27 @@ fn dynamic_import_is_required_unless_guarded() {
 }
 
 #[test]
+fn follows_a_guarded_require_binding() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "var exports = exports || this,\n\
+             require = require || function () { return exports; };\n\
+             module.exports = require('./dependency').value;\n",
+        ),
+        ("/app/dependency.js", "exports.value = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .files
+            .contains(&PathBuf::from("/app/dependency.js")),
+        "{analysis:?}"
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
 fn a_shadowed_require_is_not_a_dependency() {
     let fs = MemoryFs::new(&[(
         "/app/main.js",
@@ -1094,6 +1115,43 @@ fn follows_type_script_umd_factory_requires() {
         let path = PathBuf::from(path);
         assert!(
             analysis.files.contains(&path) && analysis.required.contains(&path),
+            "missing {path:?}: {analysis:?}"
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn follows_import_lazy_factory_requires() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const importLazy = require('import-lazy')(require);\n\
+             const load = importLazy('configstore');\n\
+             module.exports = load;\n",
+        ),
+        (
+            "/app/node_modules/import-lazy/index.js",
+            "module.exports = (fn) => (id) => () => fn(id);\n",
+        ),
+        (
+            "/app/node_modules/configstore/index.js",
+            "module.exports = require('./dep.js');\n",
+        ),
+        (
+            "/app/node_modules/configstore/dep.js",
+            "module.exports = 1;\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    for path in [
+        "/app/node_modules/import-lazy/index.js",
+        "/app/node_modules/configstore/index.js",
+        "/app/node_modules/configstore/dep.js",
+    ] {
+        let path = PathBuf::from(path);
+        assert!(
+            analysis.files.contains(&path),
             "missing {path:?}: {analysis:?}"
         );
     }

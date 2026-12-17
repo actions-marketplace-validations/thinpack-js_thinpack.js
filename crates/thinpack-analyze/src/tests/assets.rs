@@ -368,7 +368,7 @@ fn a_resolved_asset_still_resets_at_a_leading_slash() {
 }
 
 #[test]
-fn a_concatenated_asset_keeps_its_leading_slash_under_dirname() {
+fn records_a_concatenated_asset_keeps_its_leading_slash_under_dirname() {
     let fs = MemoryFs::new(&[
         (
             "/app/main.js",
@@ -380,6 +380,23 @@ fn a_concatenated_asset_keeps_its_leading_slash_under_dirname() {
     assert_eq!(
         analysis.data_files,
         BTreeSet::from([PathBuf::from("/app/data.css")])
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn records_an_asset_read_through_a_template_literal_path() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const fs = require('node:fs');\nconst wasmPath = `${__dirname}/one_ini_bg.wasm`;\nfs.readFileSync(wasmPath);\n",
+        ),
+        ("/app/one_ini_bg.wasm", "wasm"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert_eq!(
+        analysis.data_files,
+        BTreeSet::from([PathBuf::from("/app/one_ini_bg.wasm")])
     );
     assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }
@@ -1428,6 +1445,35 @@ fn records_a_static_file_passed_to_a_helper() {
         "{:?}",
         analysis.data_files
     );
+}
+
+#[test]
+fn path_component_arguments_do_not_record_intermediate_directories() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import { join } from 'node:path';\n\
+             import { getDocsPath } from './config.mjs';\n\
+             export const guide = join(getDocsPath(), 'guide.md');\n\
+             export const url = import.meta.url;\n",
+        ),
+        (
+            "/app/config.mjs",
+            "import { dirname, join } from 'node:path';\n\
+             import { fileURLToPath } from 'node:url';\n\
+             const here = dirname(fileURLToPath(import.meta.url));\n\
+             export function getDocsPath() { return join(here, 'docs'); }\n",
+        ),
+        ("/app/docs/guide.md", "guide\n"),
+        ("/app/docs/image.png", "image\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        !analysis.static_dirs.contains_key(Path::new("/app/docs")),
+        "{:?}",
+        analysis.static_dirs
+    );
+    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
 }
 
 #[test]
