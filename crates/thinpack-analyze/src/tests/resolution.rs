@@ -1040,6 +1040,29 @@ fn follows_split_esbuild_require_for_builtin_calls_only() {
 }
 
 #[test]
+fn follows_exported_create_require_alias_for_builtin_calls() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/chunks/runtime.mjs",
+            "import { createRequire as e } from 'node:module';
+             const p = e(import.meta.url);
+             export { p as i };",
+        ),
+        (
+            "/app/main.mjs",
+            "import { i as load } from './chunks/runtime.mjs';
+             load('constants');",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis.builtins.contains_key("constants"),
+        "{:?}",
+        analysis.builtins
+    );
+}
+
+#[test]
 fn follows_type_script_umd_factory_requires() {
     let fs = MemoryFs::new(&[
         (
@@ -1445,5 +1468,74 @@ fn a_dynamic_call_keeps_the_parameter_diagnostic() {
             .any(|warning| warning.strict && warning.message.contains("`require(...)`")),
         "{:?}",
         analysis.warnings
+    );
+}
+
+#[test]
+fn a_required_factory_relative_path_packs_the_wrapped_entry() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/pkg/package.json",
+            r#"{"name":"pkg","type":"module","main":"lib/cli.js"}"#,
+        ),
+        (
+            "/app/node_modules/pkg/bin/entry.cjs",
+            "require('wrapper')('../lib/cli.js', 12, 22);\n",
+        ),
+        (
+            "/app/node_modules/pkg/lib/cli.js",
+            "import './dep.js';\nexport const cli = 1;\n",
+        ),
+        (
+            "/app/node_modules/pkg/lib/dep.js",
+            "export const dep = 1;\n",
+        ),
+        (
+            "/app/node_modules/wrapper/package.json",
+            r#"{"name":"wrapper","main":"index.cjs"}"#,
+        ),
+        (
+            "/app/node_modules/wrapper/index.cjs",
+            "module.exports = (file) => file;\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/node_modules/pkg/bin/entry.cjs"), &fs).unwrap();
+    for path in [
+        "/app/node_modules/pkg/lib/cli.js",
+        "/app/node_modules/pkg/lib/dep.js",
+    ] {
+        assert!(
+            analysis.files.contains(&PathBuf::from(path)),
+            "{path}: {:?}",
+            analysis.files
+        );
+    }
+}
+
+#[test]
+fn a_factory_relative_path_cannot_leave_the_package() {
+    let fs = MemoryFs::new(&[
+        ("/app/node_modules/pkg/package.json", r#"{"name":"pkg"}"#),
+        (
+            "/app/node_modules/pkg/bin/entry.cjs",
+            "require('wrapper')('../../escape.js', 1);\n",
+        ),
+        ("/app/node_modules/escape.js", "module.exports = 1;\n"),
+        (
+            "/app/node_modules/wrapper/package.json",
+            r#"{"name":"wrapper","main":"index.cjs"}"#,
+        ),
+        (
+            "/app/node_modules/wrapper/index.cjs",
+            "module.exports = (file) => file;\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/node_modules/pkg/bin/entry.cjs"), &fs).unwrap();
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/node_modules/escape.js")),
+        "{:?}",
+        analysis.files
     );
 }

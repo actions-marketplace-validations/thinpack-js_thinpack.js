@@ -14,6 +14,56 @@
   if (typeof invocation === "string" && invocation.length > 0) {
     argv.splice(1, 0, invocation);
   }
+  const argv0Override = ops.op_thinpack_argv0?.();
+  const argv0 = typeof argv0Override === "string" && argv0Override.length > 0
+    ? argv0Override
+    : executable;
+  const execArgvRaw = ops.op_thinpack_exec_argv?.();
+  const execArgv = typeof execArgvRaw === "string" ? fields(execArgvRaw) : [];
+  // Node 26.13.1's NODE_OPTIONS policy: libraries such as v8flags iterate this
+  // Set and supports-preserve-symlinks-flag probes it. Build it on first access:
+  // every packed app starts this script, while most never read the flag list.
+  const loadAllowedNodeEnvironmentFlags = () => new Set((
+    "--allow-addons --no-allow-addons --experimental-package-map --allow-fs-read --experimental-abortcontroller --experimental-report --experimental-modules --force-context-aware " +
+    "--no-force-context-aware --max-semi-space-size --perf-prof-unwinding-info --http-parser --experimental-fetch --experimental-quic --disable-sigusr1 --no-disable-sigusr1 " +
+    "--allow-wasi --no-allow-wasi --input-type --jitless --experimental-sqlite --no-experimental-sqlite --allow-inspector --no-allow-inspector " +
+    "--experimental-web-worker --no-experimental-web-worker --experimental-addon-modules --no-experimental-addon-modules --test-coverage-functions --expose-gc --experimental-loader --allow-net " +
+    "--no-allow-net --experimental-require-module --no-experimental-require-module --watch --no-watch --bench-reporter --preserve-symlinks-main --no-preserve-symlinks-main " +
+    "--allow-fs-write --allow-child-process --no-allow-child-process --allow-ffi --no-allow-ffi --permission-audit --no-permission-audit --trace-require-module " +
+    "--experimental-import-meta-resolve --no-experimental-import-meta-resolve --allow-worker --no-allow-worker --experimental-vm-modules --no-experimental-vm-modules --experimental-ffi --no-experimental-ffi " +
+    "--experimental-wasi-unstable-preview1 --test-randomize --no-test-randomize --test-coverage-include --test-coverage-exclude --inspect-publish-uid --inspect-brk --no-inspect-brk " +
+    "--inspect-port --trace-exit --no-trace-exit --experimental-top-level-await --report-on-signal --no-report-on-signal --cpu-prof-dir --experimental-json-modules " +
+    "--enable-etw-stack-walking --max-old-space-size --perf-basic-prof --inspect-wait --no-inspect-wait --perf-prof --track-heap-objects --no-track-heap-objects " +
+    "--max-heap-size --worker-snapshot --no-worker-snapshot --experimental-dtls --watch-path --max-old-space-size-percentage --extra-info-on-fatal-exception --no-extra-info-on-fatal-exception " +
+    "--stack-trace-limit --network-family-autoselection --no-network-family-autoselection --report-signal --abort-on-uncaught-exception --test-random-seed --tls-min-v1.0 --no-tls-min-v1.0 " +
+    "--interpreted-frames-native-stack --inspect --no-inspect --report-uncaught-exception --no-report-uncaught-exception --cpu-prof-name --tls-min-v1.2 --no-tls-min-v1.2 " +
+    "--experimental-import-text --no-experimental-import-text --trace-promises --no-trace-promises --tls-keylog --async-context-frame --no-async-context-frame --experimental-shadow-realm " +
+    "--no-experimental-shadow-realm --experimental-print-required-tla --no-experimental-print-required-tla --use-system-ca --no-use-system-ca --warnings --no-warnings --perf-basic-prof-only-functions " +
+    "--tls-max-v1.3 --no-tls-max-v1.3 --experimental-repl-await --no-experimental-repl-await --test-coverage-include-all --no-test-coverage-include-all --trace-env-native-stack --no-trace-env-native-stack " +
+    "--report-exclude-network --no-report-exclude-network --heap-prof-dir --allow-fs-vfs --no-allow-fs-vfs --bench-samples --test-coverage-lines --bench-name-pattern " +
+    "--disallow-code-generation-from-strings --title --use-largepages --import --localstorage-file --trace-sigint --no-trace-sigint --experimental-bench " +
+    "--no-experimental-bench --secure-heap-min --enable-fips-indicator-events --no-enable-fips-indicator-events --allow-openssl-store --no-allow-openssl-store --redirect-warnings --max-http-header-size " +
+    "--test-name-pattern --test-isolation --entry-url --no-entry-url --test-rerun-failures --trace-env --no-trace-env --openssl-shared-config " +
+    "--no-openssl-shared-config --heap-prof-interval --cpu-prof-interval --disable-proto --cpu-prof --no-cpu-prof --zero-fill-buffers --no-zero-fill-buffers " +
+    "--experimental-global-webcrypto --trace-event-categories --force-fips --no-force-fips --trace-sync-io --no-trace-sync-io --report-compact --no-report-compact " +
+    "--debug-arraybuffer-allocations --no-debug-arraybuffer-allocations --addons --no-addons --node-memory-debug --experimental-specifier-resolution --test-reporter-destination --trace-event-file-pattern " +
+    "--trace-env-js-stack --no-trace-env-js-stack --disable-wasm-trap-handler --no-disable-wasm-trap-handler --snapshot-blob --unhandled-rejections --test-coverage-branches --network-family-autoselection-attempt-timeout " +
+    "--report-dir --tls-min-v1.3 --no-tls-min-v1.3 --experimental-websocket --no-experimental-websocket --enable-fips --no-enable-fips --test-global-setup " +
+    "--report-on-fatalerror --no-report-on-fatalerror --diagnostic-dir --trace-uncaught --no-trace-uncaught --openssl-config --bench-warmup --enable-source-maps " +
+    "--no-enable-source-maps --report-filename --tls-cipher-list --experimental-wasm-modules --use-openssl-ca --no-use-openssl-ca --experimental-worker --use-bundled-ca " +
+    "--no-use-bundled-ca --test-shard --tls-min-v1.1 --no-tls-min-v1.1 --experimental-global-navigator --no-experimental-global-navigator --heap-prof --no-heap-prof " +
+    "--node-snapshot --no-node-snapshot --icu-data-dir --frozen-intrinsics --no-frozen-intrinsics --heap-prof-name --preserve-symlinks --no-preserve-symlinks " +
+    "--secure-heap --test-reporter --experimental-eventsource --no-experimental-eventsource --use-env-proxy --no-use-env-proxy --test-skip-pattern --force-node-api-uncaught-exceptions-policy " +
+    "--no-force-node-api-uncaught-exceptions-policy --deprecation --no-deprecation --global-search-paths --no-global-search-paths --watch-kill-signal --trace-warnings --no-trace-warnings " +
+    "--insecure-http-parser --no-insecure-http-parser --watch-preserve-output --no-watch-preserve-output --bench-isolation --disable-warning --heapsnapshot-near-heap-limit --heapsnapshot-signal " +
+    "--openssl-legacy-provider --no-openssl-legacy-provider --v8-pool-size --experimental-webstorage --no-experimental-webstorage --experimental-vfs --no-experimental-vfs --report-exclude-env " +
+    "--no-report-exclude-env --experimental-global-customevent --bench-reporter-destination --force-async-hooks-checks --no-force-async-hooks-checks --strip-types --no-strip-types --pending-deprecation " +
+    "--no-pending-deprecation --dns-result-order --test-only --no-test-only --require-module --no-require-module --experimental-stream-iter --no-experimental-stream-iter " +
+    "--conditions --experimental-detect-module --no-experimental-detect-module --throw-deprecation --no-throw-deprecation --trace-deprecation --no-trace-deprecation --verify-base-objects " +
+    "--no-verify-base-objects --require --napi-modules --trace-tls --no-trace-tls --permission --no-permission --tls-max-v1.2 " +
+    "--no-tls-max-v1.2 --enable-network-family-autoselection --report-directory --es-module-specifier-resolution --loader --debug-port --experimental-test-isolation -r " +
+    "--trace-events-enabled --experimental-strip-types -C --prof-process --webstorage "
+  ).trim().split(" "));
 
   const loadEnv = () => {
     const snapshot = ops.op_worker_env?.();
@@ -149,6 +199,8 @@
       destroyed: false,
       writableEnded: false,
       write: sink,
+      cork() {},
+      uncork() {},
       // A Writable destination forwards its chunk here. This stays on the same
       // sink as `write`; routing it back through the public method would
       // recurse if stdio were a Writable.
@@ -234,6 +286,7 @@
   memoryUsage.rss = () => ops.op_process_rss();
 
   let exitCode;
+  let sourceMapsEnabled = false;
   let exiting = false;
   // The shared host table, loaded lazily on first named signal lookup so startup
   // avoids parsing signal constants when `process.kill` is unused.
@@ -259,7 +312,13 @@
     throw error;
   };
   const processListeners = new Map();
+  const emitProcessListeners = (event, ...args) => {
+    const entries = processListeners.get(event) ?? [];
+    for (const listener of entries.slice()) listener(...args);
+    return entries.length > 0;
+  };
   const addProcessListener = (event, listener, prepend = false) => {
+    emitProcessListeners("newListener", event, listener);
     if (!processListeners.has(event)) processListeners.set(event, []);
     const entries = processListeners.get(event);
     if (prepend) entries.unshift(listener);
@@ -269,7 +328,10 @@
   const removeProcessListener = (event, listener) => {
     const entries = processListeners.get(event);
     if (entries !== undefined) {
-      processListeners.set(event, entries.filter((entry) => entry !== listener));
+      const kept = entries.filter((entry) => entry !== listener);
+      if (kept.length === 0) processListeners.delete(event);
+      else processListeners.set(event, kept);
+      emitProcessListeners("removeListener", event, listener);
     }
     return process;
   };
@@ -381,9 +443,9 @@
 
   const process = {
     argv,
-    argv0: executable,
+    argv0,
     execPath: executable,
-    execArgv: [],
+    execArgv,
     version: "v26.13.1",
     versions: {
       node: "26.13.1",
@@ -430,15 +492,27 @@
     off: (event, listener) => removeProcessListener(event, listener),
     removeListener: (event, listener) => removeProcessListener(event, listener),
     removeAllListeners: (event) => {
-      if (event === undefined) processListeners.clear();
-      else processListeners.delete(event);
+      if (event === undefined) {
+        for (const [name, entries] of [...processListeners]) {
+          if (name === "removeListener") continue;
+          processListeners.delete(name);
+          for (const listener of entries.slice()) {
+            emitProcessListeners("removeListener", name, listener);
+          }
+        }
+        processListeners.delete("removeListener");
+      } else {
+        const entries = processListeners.get(event);
+        if (entries !== undefined) {
+          processListeners.delete(event);
+          for (const listener of entries.slice()) {
+            emitProcessListeners("removeListener", event, listener);
+          }
+        }
+      }
       return process;
     },
-    emit: (event, ...args) => {
-      const entries = processListeners.get(event) ?? [];
-      for (const listener of entries.slice()) listener(...args);
-      return entries.length > 0;
-    },
+    emit: (event, ...args) => emitProcessListeners(event, ...args),
     listeners: (event) => (processListeners.get(event) ?? []).slice(),
     listenerCount: (event) => (processListeners.get(event) ?? []).length,
     _maxListeners: undefined,
@@ -517,6 +591,7 @@
       let endEmitted = false;
       let readableScheduled = false;
       let pending = null;
+      const pipes = [];
       const popQueue = () => {
         const chunk = queue[queueHead];
         queue[queueHead++] = undefined;
@@ -737,6 +812,7 @@
             if (destination.write(chunk) === false) source.pause();
           };
           const ondrain = () => { source.resume(); };
+          let entry;
           const cleanup = () => {
             source.removeListener("data", ondata);
             source.removeListener("end", onend);
@@ -745,6 +821,8 @@
             destination.removeListener?.("drain", ondrain);
             destination.removeListener?.("error", onerror);
             destination.removeListener?.("close", onclose);
+            const index = pipes.indexOf(entry);
+            if (index !== -1) pipes.splice(index, 1);
           };
           function onend() {
             if (didOnEnd) return;
@@ -762,6 +840,8 @@
             cleanup();
             if ((this.listenerCount?.("error") ?? 0) === 0) this.emit("error", error);
           }
+          entry = { destination, cleanup };
+          pipes.push(entry);
           source.on("data", ondata);
           if (!options || options.end !== false) source.on("end", onend);
           source.once("close", onclose);
@@ -775,6 +855,16 @@
           }
           destination.emit?.("pipe", source);
           return destination;
+        },
+        unpipe(destination) {
+          const targets = destination === undefined
+            ? pipes.slice()
+            : pipes.filter((entry) => entry.destination === destination);
+          for (const entry of targets) {
+            entry.cleanup();
+            entry.destination.emit?.("unpipe", this);
+          }
+          return this;
         },
         get isRaw() {
           return stdinRawMode;
@@ -817,6 +907,16 @@
     },
     nextTick,
     emitWarning,
+    get sourceMapsEnabled() {
+      return sourceMapsEnabled;
+    },
+    setSourceMapsEnabled(enabled) {
+      if (typeof enabled !== "boolean") {
+        const { codes } = internalErrors();
+        throw new codes.ERR_INVALID_ARG_TYPE("enabled", "boolean", enabled);
+      }
+      sourceMapsEnabled = enabled;
+    },
     kill: (pid, signal) => {
       try {
         ops.op_process_kill(pid | 0, signalNumber(signal));
@@ -842,6 +942,23 @@
     get: () => exitCode,
     set: (value) => {
       exitCode = value;
+    },
+  });
+  Object.defineProperty(process, "allowedNodeEnvironmentFlags", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      const flags = loadAllowedNodeEnvironmentFlags();
+      process.allowedNodeEnvironmentFlags = flags;
+      return process.allowedNodeEnvironmentFlags;
+    },
+    set(value) {
+      Object.defineProperty(process, "allowedNodeEnvironmentFlags", {
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
     },
   });
 

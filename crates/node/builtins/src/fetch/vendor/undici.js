@@ -9,7 +9,11 @@
 //   agents, Dispatcher convenience methods, CloseEvent/ErrorEvent/MessageEvent/
 //   createFastMessageEvent, getGlobalDispatcher/setGlobalDispatcher) are trimmed together with
 //   the modules that become unreachable, and the module exports only fetch, Headers, Request,
-//   Response and FormData. The WebSocket stack and the HTTP/1.1 and HTTP/2 clients live in
+//   Response and FormData. Because Response is exported lazily, request.js initializes
+//   response.js before constructing its shared RequestInit converter, so BodyInit exists
+//   when a body option is converted. HTTP/2 is advertised over ALPN only when the
+//   optional `http2` capability is present, so fetch falls back to HTTP/1.1 when it
+//   is omitted. The WebSocket stack and the HTTP/1.1 and HTTP/2 clients live in
 //   the lazy chunks `node:thinpack/internal/undici/websocket`, `.../h1` and `.../h2`, which
 //   share this bundle's internal module instances through a hidden symbol-keyed dependency
 //   object. The core bundle is registered as `node:thinpack/internal/undici` and requires only
@@ -4643,6 +4647,12 @@ var require_connect = __commonJS({
     var util = require_util();
     var { InvalidArgumentError, ConnectTimeoutError } = require_errors();
     var tls;
+    var http2Available = false;
+    try {
+      require("node:http2");
+      http2Available = true;
+    } catch {
+    }
     var SessionCache = class WeakSessionCache {
       static {
         __name(this, "WeakSessionCache");
@@ -4697,7 +4707,7 @@ var require_connect = __commonJS({
       const options = { path: socketPath, ...opts };
       const sessionCache = new SessionCache(maxCachedSessions == null ? 100 : maxCachedSessions);
       timeout = timeout == null ? 1e4 : timeout;
-      allowH2 = allowH2 != null ? allowH2 : true;
+      allowH2 = http2Available && (allowH2 != null ? allowH2 : true);
       return /* @__PURE__ */ __name(function connect({ hostname, host, protocol, port, servername, localAddress, httpSocket }, callback) {
         let socket;
         if (protocol === "https:") {
@@ -7335,6 +7345,9 @@ var require_response = __commonJS({
 var require_request2 = __commonJS({
   "lib/web/fetch/request.js"(exports2, module2) {
     "use strict";
+    // Thinpack patch: response.js defines the shared BodyInit converter used by
+    // RequestInit below; initialize it even though Response is exported lazily.
+    require_response();
     var { extractBody, mixinBody, cloneBody, bodyUnusable } = require_body();
     var { Headers, fill: fillHeaders, HeadersList, setHeadersGuard, getHeadersGuard, setHeadersList, getHeadersList } = require_headers();
     var util = require_util();

@@ -5,9 +5,7 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use thinpack_caps::Module;
-#[cfg(unix)]
-use thinpack_link::Platform;
-use thinpack_link::{KitManifest, Linker, Target};
+use thinpack_link::{KitManifest, Linker, Platform, Target};
 use thinpack_pack::{Backend, TEMPLATE_API};
 
 use crate::templates::{
@@ -153,6 +151,27 @@ impl Selection {
     #[cfg(unix)]
     pub(crate) const fn packs_macho(&self) -> bool {
         matches!(self.target.platform, Platform::Darwin)
+    }
+
+    /// The WAMR shared library bundled with this kit, or an explicit override.
+    pub(crate) fn wasm_library(&self) -> Option<PathBuf> {
+        let names: &[&str] = match self.target.platform {
+            Platform::Gnu => &["libiwasm.so"],
+            Platform::Darwin => &["libiwasm.dylib"],
+            Platform::GnuPe => &["iwasm.dll", "libiwasm.dll"],
+            Platform::Musl => return None,
+        };
+        if let Some(path) = std::env::var_os("THINPACK_WAMR_LIB")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+        {
+            return Some(path);
+        }
+        names
+            .iter()
+            .map(|name| self.root.join("lib").join(name))
+            .chain(names.iter().map(|name| self.root.join(name)))
+            .find(|path| path.is_file())
     }
 
     fn cached_runtime(&self, runtime: &Path) -> Option<ResolvedTemplate> {

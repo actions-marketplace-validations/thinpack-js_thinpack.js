@@ -1569,6 +1569,34 @@ const padded = Buffer.concat([gzip, Buffer.alloc(4)]);
 assert.equal(zlib.gunzipSync(gzip).toString(), 'firstsecond');
 assert.equal(zlib.unzipSync(padded).toString(), 'firstsecond');
 
+// minizlib (minipass-fetch, tar) drives Node's sync zlib handle directly:
+// it swaps Buffer.concat for a passthrough around `_processChunk` and requires
+// a closeable `_handle` object.
+const handle = new zlib.Gunzip({
+  flush: zlib.constants.Z_SYNC_FLUSH,
+  finishFlush: zlib.constants.Z_SYNC_FLUSH,
+});
+assert.equal(typeof handle._handle.close, 'function');
+const compressedHandleInput = zlib.gzipSync('minizlib handle mode');
+const handleOutput = [];
+const savedConcat = Buffer.concat;
+try {
+  Buffer.concat = (pieces) => pieces;
+  for (let index = 0; index < compressedHandleInput.length; index += 7) {
+    handleOutput.push(handle._processChunk(
+      compressedHandleInput.subarray(index, index + 7),
+      zlib.constants.Z_SYNC_FLUSH,
+    ));
+  }
+  handleOutput.push(handle._processChunk(
+    Buffer.alloc(0),
+    zlib.constants.Z_SYNC_FLUSH,
+  ));
+} finally {
+  Buffer.concat = savedConcat;
+}
+assert.equal(Buffer.concat(handleOutput).toString(), 'minizlib handle mode');
+
 const gunzip = zlib.createGunzip();
 const members = [];
 gunzip.on('data', (chunk) => members.push(chunk));
@@ -1705,6 +1733,112 @@ console.log('signals shared');
 ",
         )],
         capabilities: &["os"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::fetch-request-body",
+        directory: "fetch-request-body",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+
+(async () => {
+  const request = new Request('https://example.test', { method: 'POST', body: 'hello' });
+  assert.equal(request.method, 'POST');
+  assert.equal(request.headers.get('content-type'), 'text/plain;charset=UTF-8');
+  assert.equal(await request.text(), 'hello');
+
+  const streamed = new Request('https://example.test', {
+    method: 'POST',
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('streamed'));
+        controller.close();
+      },
+    }),
+    duplex: 'half',
+  });
+  assert.equal(await streamed.text(), 'streamed');
+
+  assert.equal(await new Response('body').text(), 'body');
+  console.log('fetch request body ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "fetch"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::fetch-http2-secure",
+        directory: "fetch-http2-secure",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http2 = require('node:http2');
+const tls = require('node:tls');
+
+// The fixture CA is not in the host trust store, so give fetch's TLS
+// connector the same `ca` the fixture uses.
+const connectTls = tls.connect;
+tls.connect = (options, ...rest) =>
+  connectTls({ ca: fs.readFileSync('/app/ca.pem'), ...options }, ...rest);
+
+(async () => {
+  const server = http2.createSecureServer({
+    key: fs.readFileSync('/app/server.key'),
+    cert: fs.readFileSync('/app/server.pem'),
+  });
+  const sessions = new Set();
+  server.on('session', (session) => {
+    sessions.add(session);
+    session.on('close', () => sessions.delete(session));
+  });
+  server.on('stream', (stream, headers) => {
+    stream.respond({ ':status': 200, 'content-type': 'text/plain' });
+    stream.end(`h2-ok:${headers[':method']}:${headers[':path']}`);
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const response = await fetch(`https://127.0.0.1:${server.address().port}/hello`);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), 'h2-ok:GET:/hello');
+  } finally {
+    for (const session of sessions) session.destroy();
+    server.close();
+  }
+  console.log('fetch http2 secure ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            (
+                "/app/ca.pem",
+                include_str!("../../../tests/fixtures/tls/ca.pem"),
+            ),
+            (
+                "/app/server.pem",
+                include_str!("../../../tests/fixtures/tls/server.pem"),
+            ),
+            (
+                "/app/server.key",
+                include_str!("../../../tests/fixtures/tls/server.key"),
+            ),
+        ],
+        capabilities: &["assert", "fetch", "fs", "http2", "tls"],
         error: None,
     },
     PackedTest {
@@ -2090,6 +2224,300 @@ if (process.argv[2] === 'child') {
         error: None,
     },
     PackedTest {
+        name: "packed::child-process-fork",
+        directory: "child-process-fork",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { fork } = require('node:child_process');
+
+assert.throws(
+  () => fork('/app/worker.cjs', [], { stdio: ['ignore', 'pipe', 'pipe'] }),
+  (error) => error.code === 'ERR_CHILD_PROCESS_IPC_REQUIRED',
+);
+assert.throws(
+  () => fork(123),
+  (error) => error.code === 'ERR_INVALID_ARG_TYPE' && error.message.includes('modulePath'),
+);
+
+const collect = (child) => new Promise((resolve, reject) => {
+  let stdout = '';
+  let stderr = '';
+  let message;
+  child.stdout?.setEncoding('utf8');
+  child.stderr?.setEncoding('utf8');
+  child.stdout?.on('data', (chunk) => { stdout += chunk; });
+  child.stderr?.on('data', (chunk) => { stderr += chunk; });
+  child.on('message', (value) => { message = value; });
+  child.on('error', reject);
+  child.on('close', (code, signal) => {
+    resolve({ child, code, signal, stdout, stderr, message });
+  });
+});
+
+(async () => {
+  const child = fork('/app/worker.cjs', ['-e', 'two words'], {
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    env: { ...process.env, FORK_MARK: 'yes' },
+    argv0: 'custom-fork',
+    execArgv: ['--title=worker'],
+  });
+  assert.deepEqual(child.spawnargs, [
+    'custom-fork', '--title=worker', '/app/worker.cjs', '-e', 'two words',
+  ]);
+  child.send({ ping: 'ping' });
+  const result = await collect(child);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.signal, null);
+  assert.match(result.stdout, /worker-stdout/);
+  assert.deepEqual(result.message, {
+    echo: 'ping',
+    argv: [process.execPath, '/app/worker.cjs', '-e', 'two words'],
+    argv0: 'custom-fork',
+    execArgv: ['--title=worker'],
+    execPath: process.execPath,
+    cwd: process.cwd(),
+    mark: 'yes',
+    hidden: [],
+    connected: true,
+  });
+
+  fs.writeFileSync('host-worker.cjs', `
+    console.log('host-worker-stdout');
+    process.on('message', (message) => {
+      process.send({ hostEcho: message.ping, argv: process.argv });
+      process.disconnect();
+    });
+  `);
+  const hostChild = fork('./host-worker.cjs', ['host-arg'], { silent: true });
+  hostChild.send({ ping: 'host' });
+  const hostResult = await collect(hostChild);
+  assert.equal(hostResult.code, 0, hostResult.stderr);
+  assert.match(hostResult.stdout, /host-worker-stdout/);
+  assert.deepEqual(hostResult.message, {
+    hostEcho: 'host',
+    argv: [process.execPath, fs.realpathSync('host-worker.cjs'), 'host-arg'],
+  });
+
+  const esmChild = fork('/app/worker.mjs', [], { silent: true });
+  esmChild.send({ ping: 'esm' });
+  const esmResult = await collect(esmChild);
+  assert.equal(esmResult.code, 0, esmResult.stderr);
+  assert.equal(esmResult.message.echo, 'esm');
+
+  // Stream objects in a stdio slot (nodemon's default fork shape) forward
+  // the stream's descriptor to the child.
+  const streamChild = fork('/app/worker-quiet.cjs', [], {
+    stdio: [process.stdin, process.stderr, process.stderr, 'ipc'],
+  });
+  assert.equal(streamChild.stdin, null);
+  assert.equal(streamChild.stdout, null);
+  assert.equal(streamChild.stderr, null);
+  streamChild.send({ ping: 'streams' });
+  const streamResult = await collect(streamChild);
+  assert.equal(streamResult.code, 0, streamResult.stderr);
+  assert.equal(streamResult.message.echo, 'streams');
+
+  // A forked child with no message listeners exits instead of staying alive
+  // on its IPC read.
+  const exitChild = fork('/app/worker-exit.cjs', [], { silent: true });
+  const exitResult = await collect(exitChild);
+  assert.equal(exitResult.code, 0, exitResult.stderr);
+  assert.match(exitResult.stdout, /worker-exit/);
+
+  // A child that only sends and returns still flushes its message before exit.
+  const sendChild = fork('/app/worker-send.cjs', [], { silent: true });
+  const sendResult = await collect(sendChild);
+  assert.equal(sendResult.code, 0, sendResult.stderr);
+  assert.deepEqual(sendResult.message, { echo: 'send-only' });
+
+  console.log('child_process fork ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            (
+                "/app/worker.cjs",
+                r"
+console.log('worker-stdout');
+process.on('message', (message) => {
+  process.send({
+    echo: message.ping,
+    argv: process.argv,
+    argv0: process.argv0,
+    execArgv: process.execArgv,
+    execPath: process.execPath,
+    cwd: process.cwd(),
+    mark: process.env.FORK_MARK,
+    hidden: Object.keys(process.env).filter((key) => key.startsWith('THINPACK_INTERNAL_FORK_')),
+    connected: process.connected,
+  });
+  process.disconnect();
+});
+",
+            ),
+            (
+                "/app/worker.mjs",
+                r"
+process.on('message', (message) => {
+  process.send({ echo: message.ping });
+  process.disconnect();
+});
+",
+            ),
+            (
+                "/app/worker-quiet.cjs",
+                r"
+process.on('message', (message) => {
+  process.send({ echo: message.ping });
+  process.disconnect();
+});
+",
+            ),
+            ("/app/worker-exit.cjs", "console.log('worker-exit');\n"),
+            (
+                "/app/worker-send.cjs",
+                "process.send({ echo: 'send-only' });\n",
+            ),
+        ],
+        capabilities: &["assert", "child_process", "fs"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::child-process-shell",
+        directory: "child-process-shell",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { spawn, spawnSync } = require('node:child_process');
+
+(async () => {
+  const sync = spawnSync('echo sync-shell', [], { shell: true, encoding: 'utf8' });
+  assert.equal(sync.status, 0, sync.stderr ?? 'shell spawn failed');
+  assert.equal(sync.stdout.trim(), 'sync-shell');
+
+  const customShell = process.platform === 'win32'
+    ? (process.env.ComSpec ?? 'cmd.exe')
+    : '/bin/sh';
+  const custom = spawnSync('echo custom-shell', [], {
+    shell: customShell,
+    encoding: 'utf8',
+  });
+  assert.equal(custom.status, 0, custom.stderr ?? 'custom shell spawn failed');
+  assert.equal(custom.stdout.trim(), 'custom-shell');
+
+  const child = spawn('echo async-shell', [], { shell: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const code = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', resolve);
+  });
+  assert.equal(code, 0, stderr || 'async shell failed');
+  assert.equal(stdout.trim(), 'async-shell');
+  console.log('child_process shell ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::node-environment-flags",
+        directory: "node-environment-flags",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const { fork, spawnSync } = require('node:child_process');
+
+(async () => {
+  const flags = process.allowedNodeEnvironmentFlags;
+  assert.ok(flags instanceof Set);
+  assert.ok(Array.from(flags).includes('--preserve-symlinks'));
+  assert.equal(flags.has('--preserve-symlinks'), true);
+  assert.equal(flags.has('--no-warnings'), true);
+
+  const v8 = spawnSync(process.execPath, ['--v8-options'], {
+    encoding: 'utf8',
+    env: {},
+  });
+  assert.equal(v8.status, 0, v8.stderr ?? 'v8 options failed');
+  assert.match(v8.stdout, /\nOptions:/);
+
+  const child = fork('/app/worker.cjs', ['--v8-options'], { silent: true });
+  let message;
+  child.on('message', (value) => { message = value; });
+  const code = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', resolve);
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(message, { args: ['--v8-options'] });
+  console.log('node environment flags ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            (
+                "/app/worker.cjs",
+                "process.send({ args: process.argv.slice(2) });\n",
+            ),
+        ],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::cluster-fork",
+        directory: "cluster-fork",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const cluster = require('node:cluster');
+
+assert.equal(process.argv[1], '/app/main.cjs');
+if (cluster.isPrimary) {
+  const worker = cluster.fork();
+  const messages = [];
+  worker.on('message', (message) => messages.push(message));
+  worker.once('exit', (code) => {
+    assert.equal(code, 0);
+    assert.deepEqual(messages, ['worker-ok']);
+    console.log('cluster fork ok');
+  });
+} else {
+  assert.equal(cluster.isWorker, true);
+  assert.equal(process.argv[1], '/app/main.cjs');
+  process.send('worker-ok');
+  process.disconnect();
+}
+",
+        )],
+        capabilities: &["assert", "cluster"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::stdin-pipe",
         directory: "stdin-pipe",
         entry: "/app/main.cjs",
@@ -2107,7 +2535,9 @@ if (process.argv[2] === 'child') {
       callback();
     },
   });
-  process.stdin.pipe(destination);
+  assert.equal(process.stdin.pipe(destination), destination);
+  assert.equal(process.stdin.unpipe(destination), process.stdin);
+  assert.equal(process.stdin.pipe(destination), destination);
   process.stdin.on('end', () => { console.log(`piped:${chunks.join('')}`); });
 } else {
   const child = spawn(process.execPath, ['child'], { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -2335,6 +2765,7 @@ assert.equal(typeof __thinpack.core, 'object');
 assert.equal(typeof __thinpack.core.ops, 'object');
 assert.equal(__thinpack.core.ops.op_loader_is_packed(), true);
 assert.ok(Array.isArray(process.argv));
+assert.equal(process.argv[1], '/app/main.js');
 if (process.argv.length === 2) {
   assert.deepEqual(process.argv.slice(2), []);
 } else {
@@ -3177,7 +3608,7 @@ new Promise((resolve, reject) => {
 
   server.listen({ port: 0, host: '127.0.0.1' }, () => {
     try {
-      client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+      client = http2.connect(new URL(`http://127.0.0.1:${server.address().port}`));
       client.on('error', fail);
       const request = client.request({ ':method': 'POST', ':path': '/' });
       const responseChunks = [];
@@ -3416,6 +3847,58 @@ console.log('string decoder chunk splits ok');
         error: None,
     },
     PackedTest {
+        name: "packed::http-agent-response-surface",
+        directory: "http-agent-response-surface",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const http = require('node:http');
+
+(async () => {
+  const server = http.createServer((req, res) => {
+    res.setHeader('connection', 'keep-alive');
+    res.end('agent body');
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const agent = new http.Agent({ keepAlive: true });
+  const response = await new Promise((resolve, reject) => {
+    const request = http.request({
+      hostname: '127.0.0.1',
+      port: String(server.address().port),
+      path: '/',
+      method: 'GET',
+      agent,
+    }, resolve);
+    request.on('error', reject);
+    request.end();
+  });
+  assert.deepEqual(response.trailers, {});
+  assert.deepEqual(response.rawTrailers, []);
+  response.setEncoding('utf8');
+  let body = '';
+  response.on('data', (chunk) => { body += chunk; });
+  await new Promise((resolve) => response.on('end', resolve));
+  assert.equal(response.complete, true);
+  assert.equal(body, 'agent body');
+  // The agent holds the idle keep-alive socket unref'd, so closing the
+  // listening server is enough for the process to exit.
+  server.close();
+  console.log('http agent response surface ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "http"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::zlib-crc32-async-compression",
         directory: "zlib-crc32-async-compression",
         entry: "/app/main.js",
@@ -3620,6 +4103,209 @@ console.log('esm hashbang nested require hooks ok');
             ),
             ("/app/dependency.js", "module.exports = 42;\n"),
         ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-esm-exports",
+        directory: "process-esm-exports",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import process from 'node:process';
+import {
+  cwd,
+  env,
+  hrtime,
+  setSourceMapsEnabled,
+  sourceMapsEnabled,
+} from 'node:process';
+assert.equal(typeof process, 'object');
+assert.equal(cwd(), process.cwd());
+assert.equal(typeof env, 'object');
+assert.equal(typeof hrtime, 'function');
+assert.equal(typeof setSourceMapsEnabled, 'function');
+assert.equal(sourceMapsEnabled, false);
+console.log('process esm exports ok');
+",
+        )],
+        capabilities: &["assert", "process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::v8-serializer-surface",
+        directory: "v8-serializer-surface",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const v8 = require('node:v8');
+const headerSerializer = new v8.DefaultSerializer();
+headerSerializer.writeHeader();
+const header = headerSerializer.releaseBuffer();
+assert.equal(header.length, 2);
+assert.deepEqual([...header], [0xff, 0x0f]);
+const serializer = new v8.DefaultSerializer();
+serializer.writeHeader();
+serializer.writeRawBytes(Buffer.alloc(4));
+serializer.writeHeader();
+serializer.writeValue({ hello: 'world', values: [1, 2, 3] });
+const message = serializer.releaseBuffer();
+const size = message.length - 6;
+message.writeUInt32BE(size, 2);
+const deserializer = new v8.DefaultDeserializer(message.subarray(6));
+deserializer.readHeader();
+assert.deepEqual(deserializer.readValue(), {
+  hello: 'world',
+  values: [1, 2, 3],
+});
+const encoded = v8.serialize({ n: 42, values: [1, 2] });
+assert.deepEqual(v8.deserialize(encoded), { n: 42, values: [1, 2] });
+const plain = new v8.Serializer();
+plain.writeValue('abc');
+const plainBytes = plain.releaseBuffer();
+assert.deepEqual(new v8.Deserializer(plainBytes).readValue(), 'abc');
+console.log('v8 serializer ok');
+",
+        )],
+        capabilities: &["assert", "v8"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::module-source-map-surface",
+        directory: "module-source-map-surface",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import {
+  SourceMap,
+  findPackageJSON,
+  findSourceMap,
+  getSourceMapsSupport,
+  setSourceMapsSupport,
+} from 'node:module';
+assert.equal(typeof SourceMap, 'function');
+assert.equal(typeof findSourceMap, 'function');
+assert.equal(findSourceMap('file:///app/main.mjs'), undefined);
+assert.equal(findPackageJSON('node:path'), undefined);
+const map = new SourceMap({ version: 3, sources: [], names: [], mappings: '' });
+assert.deepEqual(map.payload, { version: 3, sources: [], names: [], mappings: '' });
+assert.deepEqual(map.findEntry(1, 1), {});
+const support = getSourceMapsSupport();
+assert.equal(support.enabled, false);
+assert.equal(support.nodeModules, false);
+assert.equal(support.generatedCode, false);
+setSourceMapsSupport(true, { nodeModules: true, generatedCode: true });
+assert.deepEqual({ ...getSourceMapsSupport() }, {
+  enabled: true,
+  nodeModules: true,
+  generatedCode: true,
+});
+assert.throws(() => setSourceMapsSupport(1), { code: 'ERR_INVALID_ARG_TYPE' });
+console.log('module source maps ok');
+",
+        )],
+        capabilities: &["assert", "module"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::buffer-esm-exports",
+        directory: "buffer-esm-exports",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import {
+  Buffer,
+  Blob,
+  File,
+  resolveObjectURL,
+  INSPECT_MAX_BYTES,
+} from 'node:buffer';
+const buffer = Buffer.from('hello');
+assert.equal(buffer.toString(), 'hello');
+assert.equal(typeof Blob, 'function');
+assert.equal(typeof File, 'function');
+assert.equal(typeof resolveObjectURL, 'function');
+assert.equal(INSPECT_MAX_BYTES, 50);
+const file = new File(['abc'], 'test.txt', { type: 'text/plain' });
+assert.equal(file.name, 'test.txt');
+assert.equal(await file.text(), 'abc');
+console.log('buffer esm exports ok');
+",
+        )],
+        capabilities: &["assert", "buffer"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::net-block-list",
+        directory: "net-block-list",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { BlockList } = require('node:net');
+const block = new BlockList();
+block.addSubnet('10.0.0.0', 8, 'ipv4');
+block.addSubnet('fc00::', 7, 'ipv6');
+assert.equal(block.check('10.1.2.3', 'ipv4'), true);
+assert.equal(block.check('11.1.2.3', 'ipv4'), false);
+assert.equal(block.check('fd00::1', 'ipv6'), true);
+assert.equal(block.check('::ffff:10.1.2.3', 'ipv6'), true);
+assert.equal(block.check('10.1.2.3', 'ipv6'), false);
+assert.equal(block.check('bogus', 'ipv4'), false);
+assert.deepEqual(block.rules, [
+  'Subnet: IPv6 fc00::/7',
+  'Subnet: IPv4 10.0.0.0/8',
+]);
+assert.equal(block.size, 2);
+block.removeSubnet('10.0.0.0', 8, 'ipv4');
+assert.equal(block.size, 1);
+const copy = new BlockList();
+assert.equal(copy.fromJSON(block.toJSON()), undefined);
+assert.equal(copy.check('fc00::1', 'ipv6'), true);
+assert.equal(BlockList.isBlockList(block), true);
+assert.equal(BlockList.isBlockList({}), false);
+assert.equal(BlockList.PRIVATE_RANGES.includes('10.0.0.0/8'), true);
+assert.throws(() => block.addSubnet('10.0.0.0', 99, 'ipv4'), { code: 'ERR_OUT_OF_RANGE' });
+assert.throws(() => block.addSubnet('10.0.0.0', 8, 'bad'), { code: 'ERR_INVALID_ARG_VALUE' });
+console.log('net block list ok');
+",
+        )],
+        capabilities: &["assert", "net"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-source-maps-surface",
+        directory: "process-source-maps-surface",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+assert.equal(process.sourceMapsEnabled, false);
+assert.equal(process.setSourceMapsEnabled(true), undefined);
+assert.equal(process.sourceMapsEnabled, true);
+process.setSourceMapsEnabled(false);
+assert.equal(process.sourceMapsEnabled, false);
+assert.throws(() => process.setSourceMapsEnabled(1), { code: 'ERR_INVALID_ARG_TYPE' });
+const descriptor = Object.getOwnPropertyDescriptor(process, 'sourceMapsEnabled');
+assert.equal(typeof descriptor.get, 'function');
+assert.equal(descriptor.enumerable, true);
+assert.equal(typeof process.stdout.cork, 'function');
+assert.equal(process.stdout.cork(), undefined);
+assert.equal(process.stdout.uncork(), undefined);
+assert.equal(typeof process.stderr.uncork, 'function');
+console.log('process source maps ok');
+",
+        )],
         capabilities: &["assert"],
         error: None,
     },
