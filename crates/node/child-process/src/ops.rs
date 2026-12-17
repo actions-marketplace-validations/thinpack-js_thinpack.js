@@ -1,7 +1,87 @@
+use std::path::{Component, Path, PathBuf};
+
 use thinpack_child::{ChildError, Spawn, Stdio, run_to_completion};
 use thinpack_ops::{OpDecl, OpState, OpValue, op2};
 
-pub(crate) const OPS: &[OpDecl] = &[op_child_spawn(), op_child_spawn_sync()];
+pub(crate) const OPS: &[OpDecl] = &[
+    op_child_spawn(),
+    op_child_spawn_sync(),
+    op_child_resolve_entry(),
+];
+
+/// Resolves a `fork` module path against `cwd` (or the current directory)
+/// with Node's lexical normalization, without touching the file system.
+///
+/// A packed payload is rooted at the POSIX `/app` path on every platform. Win32
+/// path resolution would rebase `/app/worker.cjs` onto the current drive
+/// (`C:\app\worker.cjs`), which the virtual file system never holds, so payload
+/// paths keep their POSIX spelling.
+#[op2]
+#[string]
+fn op_child_resolve_entry(#[string] entry: &str, #[string] cwd: &str, packed: bool) -> String {
+    if packed && entry.starts_with('/') {
+        let normalized = normalize_posix(entry);
+        if normalized == "/app" || normalized.starts_with("/app/") {
+            return normalized;
+        }
+    }
+    let current = std::env::current_dir().unwrap_or_default();
+    let base = if cwd.is_empty() {
+        normalize(&current)
+    } else {
+        resolve_against(&current, Path::new(cwd))
+    };
+    let resolved = resolve_against(&base, Path::new(entry));
+    resolved.to_string_lossy().into_owned()
+}
+
+fn normalize_posix(path: &str) -> String {
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    let mut normalized = String::with_capacity(path.len());
+    for segment in segments {
+        normalized.push('/');
+        normalized.push_str(segment);
+    }
+    if normalized.is_empty() {
+        normalized.push('/');
+    }
+    normalized
+}
+
+fn resolve_against(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        normalize(path)
+    } else {
+        normalize(&base.join(path))
+    }
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => result.push(prefix.as_os_str()),
+            Component::RootDir => result.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !result.pop() && !result.has_root() {
+                    result.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => result.push(part),
+        }
+    }
+    result
+}
 
 /// Spawns the child and returns `[id, pid, channel, fd]`.
 ///
