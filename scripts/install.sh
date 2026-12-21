@@ -262,8 +262,9 @@ tar -xzf "${work}/${downloaded}" -C "${install_stage}"
 bundle="${install_stage}/${staging}"
 [ -x "${bundle}/thinpack" ] || fail "missing executable thinpack in ${downloaded}"
 [ -f "${bundle}/link-kit/kit.json" ] || fail "incomplete link kit in ${downloaded}"
-if [ ! -x "${bundle}/link-kit/bin/rust-lld" ] && [ ! -x "${bundle}/link-kit/bin/ld" ]; then
-    fail "incomplete link kit in ${downloaded}"
+if [ ! -x "${bundle}/host/bin/lld" ] && [ ! -x "${bundle}/host/bin/ld" ] &&
+    [ ! -x "${bundle}/link-kit/bin/rust-lld" ] && [ ! -x "${bundle}/link-kit/bin/ld" ]; then
+    fail "incomplete host linker in ${downloaded}"
 fi
 installed=".thinpack-${actual}"
 if [ ! -d "${INSTALL_DIR}/${installed}" ]; then

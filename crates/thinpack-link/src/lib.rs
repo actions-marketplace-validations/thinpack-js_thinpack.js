@@ -1,3 +1,7 @@
+use std::fs;
+use std::path::Path;
+
+use object::Object as _;
 use object::write::{Object, Relocation, StandardSection, Symbol, SymbolSection};
 use object::{
     Architecture, BinaryFormat, Endianness, RelocationEncoding, RelocationFlags, RelocationKind,
@@ -8,9 +12,9 @@ use thinpack_pack::Backend;
 
 mod manifest;
 
-pub use manifest::{KitManifest, Linker};
+pub use manifest::{KitManifest, LinkRequest, Linker};
 
-pub const KIT_FORMAT: u32 = 2;
+pub const KIT_FORMAT: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Platform {
@@ -27,45 +31,45 @@ pub struct Target {
     pub architecture: Architecture,
 }
 
-const TARGETS: [Target; 7] = [
-    Target::new(
-        "x86_64-unknown-linux-gnu",
-        Platform::Gnu,
-        Architecture::X86_64,
-    ),
-    Target::new(
-        "aarch64-unknown-linux-gnu",
-        Platform::Gnu,
-        Architecture::Aarch64,
-    ),
-    Target::new(
-        "x86_64-unknown-linux-musl",
-        Platform::Musl,
-        Architecture::X86_64,
-    ),
-    Target::new(
-        "aarch64-unknown-linux-musl",
-        Platform::Musl,
-        Architecture::Aarch64,
-    ),
-    Target::new(
-        "x86_64-apple-darwin",
-        Platform::Darwin,
-        Architecture::X86_64,
-    ),
-    Target::new(
-        "aarch64-apple-darwin",
-        Platform::Darwin,
-        Architecture::Aarch64,
-    ),
-    Target::new(
-        "x86_64-pc-windows-gnullvm",
-        Platform::GnuPe,
-        Architecture::X86_64,
-    ),
-];
-
 impl Target {
+    pub const ALL: [Self; 7] = [
+        Self::new(
+            "x86_64-unknown-linux-gnu",
+            Platform::Gnu,
+            Architecture::X86_64,
+        ),
+        Self::new(
+            "aarch64-unknown-linux-gnu",
+            Platform::Gnu,
+            Architecture::Aarch64,
+        ),
+        Self::new(
+            "x86_64-unknown-linux-musl",
+            Platform::Musl,
+            Architecture::X86_64,
+        ),
+        Self::new(
+            "aarch64-unknown-linux-musl",
+            Platform::Musl,
+            Architecture::Aarch64,
+        ),
+        Self::new(
+            "x86_64-apple-darwin",
+            Platform::Darwin,
+            Architecture::X86_64,
+        ),
+        Self::new(
+            "aarch64-apple-darwin",
+            Platform::Darwin,
+            Architecture::Aarch64,
+        ),
+        Self::new(
+            "x86_64-pc-windows-gnullvm",
+            Platform::GnuPe,
+            Architecture::X86_64,
+        ),
+    ];
+
     const fn new(triple: &'static str, platform: Platform, architecture: Architecture) -> Self {
         Self {
             triple,
@@ -76,7 +80,7 @@ impl Target {
 
     #[must_use]
     pub fn parse(triple: &str) -> Option<Self> {
-        TARGETS.into_iter().find(|target| target.triple == triple)
+        Self::ALL.into_iter().find(|target| target.triple == triple)
     }
 
     #[must_use]
@@ -101,7 +105,7 @@ impl Target {
         } else {
             return None;
         };
-        TARGETS
+        Self::ALL
             .into_iter()
             .find(|target| target.platform == platform && target.architecture == architecture)
     }
@@ -113,12 +117,65 @@ impl Target {
         }
     }
 
-    const fn format(self) -> BinaryFormat {
+    #[must_use]
+    pub const fn executable_suffix(self) -> &'static str {
+        match self.platform {
+            Platform::GnuPe => ".exe",
+            Platform::Gnu | Platform::Musl | Platform::Darwin => "",
+        }
+    }
+
+    #[must_use]
+    pub const fn object_format(self) -> BinaryFormat {
         match self.platform {
             Platform::Gnu | Platform::Musl => BinaryFormat::Elf,
             Platform::Darwin => BinaryFormat::MachO,
             Platform::GnuPe => BinaryFormat::Coff,
         }
+    }
+
+    #[must_use]
+    pub const fn executable_format(self) -> BinaryFormat {
+        match self.platform {
+            Platform::Gnu | Platform::Musl => BinaryFormat::Elf,
+            Platform::Darwin => BinaryFormat::MachO,
+            Platform::GnuPe => BinaryFormat::Pe,
+        }
+    }
+
+    /// Verify that a linked artifact has this target's executable format and machine type.
+    ///
+    /// Cross-pack validation cannot execute the linked template, so the image header is the
+    /// platform proof available on the host.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read or parsed, or describes another target.
+    pub fn validate_binary(self, path: &Path) -> Result<(), String> {
+        let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let file = object::File::parse(bytes.as_slice())
+            .map_err(|error| format!("{}: cannot parse linked binary: {error}", path.display()))?;
+        if file.format() != self.executable_format() || file.architecture() != self.architecture {
+            return Err(format!(
+                "{}: linked binary is {:?} {:?}, expected {:?} {:?}",
+                path.display(),
+                file.format(),
+                file.architecture(),
+                self.executable_format(),
+                self.architecture,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `path` parses as an executable for this target's object format and architecture.
+    ///
+    /// Returns `None` when the file is not a recognized object (for example a test script).
+    #[must_use]
+    pub fn binary_target_matches(self, path: &Path) -> Option<bool> {
+        let bytes = fs::read(path).ok()?;
+        let file = object::File::parse(bytes.as_slice()).ok()?;
+        Some(file.format() == self.executable_format() && file.architecture() == self.architecture)
     }
 }
 
@@ -153,7 +210,11 @@ pub fn selection(target: Target, modules: &[&Module]) -> Result<Vec<u8>, object:
         ));
     }
 
-    let mut object = Object::new(target.format(), target.architecture, Endianness::Little);
+    let mut object = Object::new(
+        target.object_format(),
+        target.architecture,
+        Endianness::Little,
+    );
     let section = object.section_id(StandardSection::ReadOnlyDataWithRel);
     let mut data = vec![0; 8 + 8 * symbols.len()];
     data[..8].copy_from_slice(&(symbols.len() as u64).to_le_bytes());
@@ -199,9 +260,46 @@ pub fn selection(target: Target, modules: &[&Module]) -> Result<Vec<u8>, object:
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationTarget};
 
-    use super::{TARGETS, selection};
+    use super::{Target, selection};
+
+    #[test]
+    fn pe_targets_use_coff_inputs_and_pe_executables() {
+        let windows = Target::parse("x86_64-pc-windows-gnullvm").expect("Windows target");
+        assert_eq!(windows.object_format(), object::BinaryFormat::Coff);
+        assert_eq!(windows.executable_format(), object::BinaryFormat::Pe);
+        assert_eq!(windows.executable_suffix(), ".exe");
+    }
+
+    #[test]
+    fn validate_binary_checks_the_requested_object_format_and_architecture() {
+        let executable = std::env::current_exe().expect("locate test binary");
+        let bytes = fs::read(&executable).expect("read test binary");
+        let object = object::File::parse(bytes.as_slice()).expect("parse test binary");
+        let format = object.format();
+        let architecture = object.architecture();
+        let host = Target::ALL
+            .into_iter()
+            .find(|target| {
+                target.executable_format() == format && target.architecture == architecture
+            })
+            .expect("test binary matches a supported target");
+        host.validate_binary(&executable)
+            .expect("test binary matches its target");
+        let other = Target::ALL
+            .into_iter()
+            .find(|target| {
+                target.executable_format() != format || target.architecture != architecture
+            })
+            .expect("another target exists");
+        let error = other
+            .validate_binary(&executable)
+            .expect_err("another target must not match the test binary");
+        assert!(error.contains("expected"), "{error}");
+    }
 
     #[test]
     fn selection_lists_shared_layers_once_and_has_the_same_pointer_abi_on_every_target() {
@@ -236,11 +334,11 @@ mod tests {
             .expect("child layer");
         assert!(process_pos < child_layer_pos);
 
-        for target in TARGETS {
+        for target in Target::ALL {
             let bytes = selection(target, &modules).expect("encode registry");
             let object = object::File::parse(bytes.as_slice()).expect("read native object");
             assert_eq!(object.architecture(), target.architecture);
-            assert_eq!(object.format(), target.format());
+            assert_eq!(object.format(), target.object_format());
 
             let section = object
                 .sections()
@@ -264,7 +362,7 @@ mod tests {
                 };
                 let symbol = object.symbol_by_index(symbol).expect("descriptor symbol");
                 let literal = symbol.name().expect("descriptor name");
-                if target.format() == object::BinaryFormat::MachO {
+                if target.object_format() == object::BinaryFormat::MachO {
                     assert_eq!(literal.strip_prefix('_'), Some(name.as_str()));
                 } else {
                     assert_eq!(literal, name);
