@@ -3797,6 +3797,7 @@ dependencies = [
  "percent-encoding",
  "rustc-hash",
  "serde",
+ "socket2",
  "thinpack-engine",
  "thinpack-engine-rquickjs",
  "thinpack-ops",
