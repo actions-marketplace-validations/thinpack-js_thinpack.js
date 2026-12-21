@@ -681,10 +681,35 @@
       ERR_INVALID_URI,
       ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION,
       ERR_SINGLE_EXECUTABLE_APPLICATION_ASSET_NOT_FOUND,
+      ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING:
+        class ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING extends TypeError {
+          constructor() {
+            super("A dynamic import callback was not specified.");
+            this.code = "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING";
+          }
+        },
+      ERR_VM_MODULE_NOT_MODULE: class ERR_VM_MODULE_NOT_MODULE extends TypeError {
+        constructor() {
+          super("Provided module is not an instance of Module");
+          this.code = "ERR_VM_MODULE_NOT_MODULE";
+        }
+      },
       ERR_NOT_IMPLEMENTED: class ERR_NOT_IMPLEMENTED extends Error {
         constructor(feature) {
           super((feature || "This feature") + " is not implemented yet");
           this.code = "ERR_NOT_IMPLEMENTED";
+        }
+      },
+      ERR_INVALID_FD_TYPE: class ERR_INVALID_FD_TYPE extends TypeError {
+        constructor(type) {
+          super("Unsupported fd type: " + type);
+          this.code = "ERR_INVALID_FD_TYPE";
+        }
+      },
+      ERR_IP_BLOCKED: class ERR_IP_BLOCKED extends Error {
+        constructor(ip) {
+          super(`IP(${ip}) is blocked by net.BlockList`);
+          this.code = "ERR_IP_BLOCKED";
         }
       },
       ERR_ARG_NOT_ITERABLE: class extends TypeError {
@@ -744,6 +769,20 @@
             : "";
           super(`Unknown option '${option}'${suggest}`);
           this.code = "ERR_PARSE_ARGS_UNKNOWN_OPTION";
+        }
+      },
+      // Same diagnostic as Node's ERR_WORKER_PATH (`lib/internal/errors.js`).
+      ERR_WORKER_PATH: class extends TypeError {
+        constructor(filename) {
+          const value = String(filename);
+          super(
+            "The worker script or module filename must be an absolute path or a " +
+              "relative path starting with './' or '../'." +
+              (value.startsWith("file://") ? " Wrap file:// URLs with `new URL`." : "") +
+              (value.startsWith("data:text/javascript") ? " Wrap data: URLs with `new URL`." : "") +
+              ` Received "${value}"`,
+          );
+          this.code = "ERR_WORKER_PATH";
         }
       },
       ERR_WORKER_UNSUPPORTED_OPERATION: class extends TypeError {

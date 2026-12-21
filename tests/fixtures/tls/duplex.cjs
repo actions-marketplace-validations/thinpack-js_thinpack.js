@@ -397,15 +397,87 @@ const runThinpackLifetime = async (files) => {
   await earlyClosedOnce;
   assert.equal(earlyCloseErrors, 0);
 
-  phase('lifetime: rejected server');
-  const rejectedServer = new tls.TLSSocket(new PassThrough(), { isServer: true });
-  const rejectedServerError = once(rejectedServer, 'error');
-  rejectedServer._start();
-  assert.equal((await rejectedServerError)[0].code, 'ERR_NOT_IMPLEMENTED');
-  const rejectedConnect = new tls.TLSSocket(new PassThrough());
-  const rejectedConnectError = once(rejectedConnect, 'error');
-  rejectedConnect.connect({ isServer: true, ca: files.ca, servername: 'localhost' });
-  assert.equal((await rejectedConnectError)[0].code, 'ERR_NOT_IMPLEMENTED');
+  phase('lifetime: duplex server');
+  const [serverTransport, clientTransport] = duplexPair();
+  const duplexServer = new tls.TLSSocket(serverTransport, {
+    isServer: true,
+    secureContext: tls.createSecureContext({
+      key: files.key,
+      cert: files.cert,
+    }),
+  });
+  const duplexServerErrors = [];
+  let duplexClientWriting = false;
+  duplexServer.on('error', (error) => duplexServerErrors.push(error));
+  const duplexServerSecure = once(duplexServer, 'secure');
+  duplexServer.on('data', (chunk) => {
+    assert.equal(duplexClientWriting, false, 'TLS data arrived synchronously during write');
+    duplexServer.write(chunk);
+  });
+  duplexServer.on('end', () => duplexServer.end());
+  const duplexClient = tls.connect({
+    socket: clientTransport,
+    ca: files.ca,
+    servername: 'localhost',
+  });
+  duplexClient.on('error', () => {});
+  duplexServer._start();
+  await once(duplexClient, 'secureConnect');
+  await duplexServerSecure;
+  assert.equal(duplexClient.authorized, true);
+  assert.equal(duplexClient.getPeerCertificate().subject.CN, '127.0.0.1');
+  assert.ok(Buffer.isBuffer(duplexClient.getSession()));
+  assert.ok(Buffer.isBuffer(duplexServer.getSession()));
+  const duplexEcho = once(duplexClient, 'data');
+  duplexClientWriting = true;
+  duplexClient.write('duplex-echo');
+  duplexClientWriting = false;
+  assert.equal(String((await duplexEcho)[0]), 'duplex-echo');
+  const duplexServerClosed = once(duplexServer, 'close');
+  const duplexClosed = once(duplexClient, 'close');
+  duplexClient.end();
+  await duplexClosed;
+  await duplexServerClosed;
+  assert.deepEqual(duplexServerErrors, []);
+
+  phase('lifetime: buffered close_notify');
+  const [bufferedServerTransport, bufferedClientTransport] = duplexPair();
+  const bufferedServer = new tls.TLSSocket(bufferedServerTransport, {
+    isServer: true,
+    secureContext: tls.createSecureContext({
+      key: files.key,
+      cert: files.cert,
+    }),
+  });
+  const bufferedErrors = [];
+  bufferedServer.on('error', (error) => bufferedErrors.push(error));
+  const bufferedServerSecure = once(bufferedServer, 'secure');
+  bufferedServer.on('data', (chunk) => bufferedServer.write(chunk));
+  bufferedServer.on('end', () => bufferedServer.end());
+  const bufferedClient = tls.connect({
+    socket: bufferedClientTransport,
+    ca: files.ca,
+    servername: 'localhost',
+  });
+  bufferedClient.on('error', (error) => bufferedErrors.push(error));
+  bufferedServer._start();
+  await once(bufferedClient, 'secureConnect');
+  await bufferedServerSecure;
+  const bufferedEcho = once(bufferedClient, 'data');
+  bufferedClient.write('buffered-close');
+  assert.equal(String((await bufferedEcho)[0]), 'buffered-close');
+  // Pause the transport's readable side while the raw pair closes so the
+  // peer's close_notify and EOF queue in the wrapper. They must still be
+  // delivered before the transport reports close.
+  const bufferedTransport = bufferedClient._handle._parentWrap;
+  const bufferedClosed = once(bufferedClient, 'close');
+  const bufferedServerClosed = once(bufferedServer, 'close');
+  bufferedTransport.pause();
+  bufferedClient.end();
+  await bufferedServerClosed;
+  bufferedTransport.resume();
+  await bufferedClosed;
+  assert.deepEqual(bufferedErrors, []);
 };
 
 const main = async (root = process.argv[2] ?? '/app') => {

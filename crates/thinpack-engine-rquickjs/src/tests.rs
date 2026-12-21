@@ -464,6 +464,7 @@ fn reentrant_resolver_and_loader_guards_fail_cleanly() {
         modules: Rc::new(RefCell::new(crate::modules::ModuleStore::default())),
         loader: Rc::new(RefCell::new(Some(loader))),
         in_host_call: Rc::new(Cell::new(true)),
+        compile_callbacks: Rc::new(RefCell::new(rustc_hash::FxHashMap::default())),
     };
     let runtime = rquickjs::Runtime::new().expect("runtime");
     let context = rquickjs::Context::full(&runtime).expect("context");
@@ -2107,6 +2108,89 @@ impl ModuleLoader for SingleModuleLoader {
             )))
         }
     }
+}
+
+struct PathReferrerLoader {
+    seen: Rc<RefCell<Vec<(String, String)>>>,
+}
+
+impl ModuleLoader for PathReferrerLoader {
+    fn resolve(
+        &self,
+        specifier: &str,
+        referrer: &str,
+        _host: &dyn ModuleHost,
+    ) -> Result<ResolvedModule, ModuleError> {
+        self.seen
+            .borrow_mut()
+            .push((specifier.to_owned(), referrer.to_owned()));
+        if specifier == "./dep.mjs" && referrer == "file:///app/main.js" {
+            Ok(ResolvedModule::new("file:///app/dep.mjs"))
+        } else {
+            Err(ModuleError::generic(format!(
+                "unexpected import `{specifier}` from `{referrer}`"
+            )))
+        }
+    }
+
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
+        if specifier == "file:///app/dep.mjs" {
+            Ok(ModuleSource::javascript("export default 42;"))
+        } else {
+            Err(ModuleError::generic(format!(
+                "unknown module `{specifier}`"
+            )))
+        }
+    }
+}
+
+#[tokio::test]
+async fn eval_context_path_filename_keeps_stack_paths_and_resolves_relative_imports() {
+    let mut core = test_core(Extension::new("callsite"));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    core.set_module_loader(Rc::new(PathReferrerLoader {
+        seen: Rc::clone(&seen),
+    }))
+    .expect("install loader");
+    core.evaluate(
+        r#"
+        const [fn, error] = __thinpack.core.evalContext(`
+          (function () {
+            const previous = Error.prepareStackTrace;
+            try {
+              Error.prepareStackTrace = (_, frames) => frames;
+              const frames = new Error("probe").stack;
+              globalThis.__evalStackName = frames.find(
+                (frame) => frame.getFileName() === "/app/main.js",
+              ).getFileName();
+            } finally {
+              Error.prepareStackTrace = previous;
+            }
+            globalThis.__pathImport = import("./dep.mjs").then((module) => {
+              globalThis.__pathImport = module.default;
+            });
+          })
+        `, "/app/main.js");
+        if (error !== null) throw error.thrown;
+        fn();
+        0;
+        "#,
+    )
+    .expect("evaluate path-named script");
+    assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    assert_eq!(
+        eval_text(&mut core, "globalThis.__evalStackName"),
+        "/app/main.js"
+    );
+    assert_eq!(
+        core.evaluate("globalThis.__pathImport")
+            .expect("import result"),
+        OpValue::Number(42.0)
+    );
+    assert_eq!(
+        *seen.borrow(),
+        vec![("./dep.mjs".to_owned(), "file:///app/main.js".to_owned())]
+    );
 }
 
 #[test]

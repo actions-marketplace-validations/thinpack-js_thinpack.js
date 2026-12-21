@@ -12,10 +12,12 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+glob.workspace = true
 rayon.workspace = true
 same-file = "1"
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
 tempfile.workspace = true
 thinpack-analyze.workspace = true
 thinpack-caps.workspace = true
@@ -23,6 +25,12 @@ thinpack-link.workspace = true
 thinpack-pack = { workspace = true, features = ["encode"] }
 thinpack-resolve.workspace = true
 walkdir.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+object = { workspace = true, features = ["elf", "write_std"] }
 
 [lints]
 workspace = true

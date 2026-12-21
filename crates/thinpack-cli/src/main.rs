@@ -3,12 +3,16 @@ mod capabilities;
 mod commands;
 mod link_kit;
 mod options;
+mod root;
+mod secure_cache;
 mod templates;
 
 use std::process::ExitCode;
 
 use clap::Parser as _;
 use clap::error::ErrorKind;
+#[cfg(test)]
+use object as _;
 
 use crate::options::{Cli, Command};
 

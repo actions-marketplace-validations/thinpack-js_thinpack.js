@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use thinpack_pack::{Compression, FileRecord, Manifest, Template};
 
+mod intl;
 mod require_extensions;
 mod stdin;
 mod warm_cache;
@@ -23,7 +24,13 @@ mod tty;
 // A packed test normally finishes in under a second, but a debug-build RSA key generation
 // can spend several seconds searching for primes.
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
-const STARTUP_LIMIT: Duration = Duration::from_secs(1);
+// Windows CI runs the large minified fixture on shared runners where process
+// startup and file I/O are slower; keep a bounded guard below the ~6 s
+// quadratic-parser regression this test exists to catch.
+#[cfg(windows)]
+const MINIFIED_STARTUP_LIMIT: Duration = Duration::from_secs(3);
+#[cfg(not(windows))]
+const MINIFIED_STARTUP_LIMIT: Duration = Duration::from_secs(1);
 const STARTUP_MARKER: &str = "startup complete";
 const BYTECODE_CACHE_TEST_NAME: &str = "packed::bytecode-cache-env";
 const PROCESS_ARGV_TEST_NAME: &str = "packed::process-argv";
@@ -361,6 +368,93 @@ promisify(dns.lookup)('localhost', { family: 4 }).then((result) => {
 ",
         )],
         capabilities: &["assert", "dns", "util"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::dns-lookup-hints",
+        directory: "dns-lookup-hints",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const dns = require('node:dns');
+
+(async () => {
+  // Node short-circuits numeric literals before dispatching to getaddrinfo.
+  const numeric = await dns.promises.lookup('127.0.0.1', {
+    family: 6,
+    hints: dns.V4MAPPED,
+  });
+  assert.deepEqual(numeric, { address: '127.0.0.1', family: 4 });
+  const numericAll = await dns.promises.lookup('127.0.0.1', {
+    family: 6,
+    hints: dns.V4MAPPED | dns.ALL,
+    all: true,
+  });
+  assert.deepEqual(numericAll, [{ address: '127.0.0.1', family: 4 }]);
+  const numericCallback = await new Promise((resolve, reject) => {
+    dns.lookup(
+      '127.0.0.1',
+      { family: 6, hints: dns.V4MAPPED },
+      (error, address, family) => {
+        if (error) reject(error);
+        else resolve({ address, family });
+      },
+    );
+  });
+  assert.deepEqual(numericCallback, { address: '127.0.0.1', family: 4 });
+
+  // V4MAPPED | ALL turns IPv4 localhost answers into IPv4-mapped IPv6.
+  const ipv4 = await dns.promises.lookup('localhost', {
+    family: 4,
+    all: true,
+  });
+  assert.ok(ipv4.length > 0);
+  const mapped = await dns.promises.lookup('localhost', {
+    family: 6,
+    hints: dns.V4MAPPED | dns.ALL,
+    all: true,
+  });
+  assert.ok(mapped.length >= ipv4.length);
+  for (const entry of mapped) assert.equal(entry.family, 6);
+  for (const entry of ipv4) {
+    assert.ok(mapped.some((result) =>
+      result.address === `::ffff:${entry.address}` && result.family === 6));
+  }
+  const mappedSingle = await dns.promises.lookup('localhost', {
+    family: 6,
+    hints: dns.V4MAPPED | dns.ALL,
+  });
+  assert.equal(mappedSingle.family, 6);
+  const viaCallback = await new Promise((resolve, reject) => {
+    dns.lookup(
+      'localhost',
+      { family: 6, hints: dns.V4MAPPED | dns.ALL, all: true },
+      (error, addresses) => {
+        if (error) reject(error);
+        else resolve(addresses);
+      },
+    );
+  });
+  assert.deepEqual(viaCallback, mapped);
+
+  assert.throws(
+    () => dns.lookup('localhost', { hints: 1 << 30 }, () => {}),
+    { code: 'ERR_INVALID_ARG_VALUE' },
+  );
+  assert.throws(
+    () => dns.promises.lookup('localhost', { hints: 'V4MAPPED' }),
+    { code: 'ERR_INVALID_ARG_TYPE' },
+  );
+  console.log('dns hints ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+        )],
+        capabilities: &["assert", "dns"],
         error: None,
     },
     PackedTest {
@@ -921,6 +1015,105 @@ console.log(readFileSync);
             "/app/main.js is loaded as CommonJS; if it is an ES module, rename it to .mjs \
              or add \"type\": \"module\" to the nearest package.json.",
         ]),
+    },
+    PackedTest {
+        name: "packed::commonjs-callsite-paths",
+        directory: "commonjs-callsite-paths",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { captureCallerFrame, getCallerFile } = require('./lib/caller.js');
+
+const frame = captureCallerFrame();
+assert.equal(frame.getFileName(), '/app/lib/caller.js');
+assert.equal(String(frame).includes('file:///'), false);
+
+const callerFile = getCallerFile();
+assert.equal(callerFile, '/app/main.js');
+
+// yargs.commandDir/get-caller-file derives the command directory from the
+// caller frame and resolves it. A file:// URL becomes a relative `file:/app`
+// path under cwd instead of the payload directory.
+const commandDir = path.resolve(path.dirname(callerFile), 'cmds');
+assert.equal(commandDir.startsWith('file:'), false);
+assert.equal(require(path.join(commandDir, 'hello.js')).command, 'hello');
+
+(async () => {
+  const esm = await import('./esm.mjs');
+  assert.equal(esm.esmFileName, 'file:///app/esm.mjs');
+  assert.equal(esm.default, 'esm-default');
+  let esmError;
+  try { esm.fail(); } catch (error) { esmError = error; }
+  assert.match(esmError.stack, /file:\/\/\/app\/esm\.mjs:\d+/);
+
+  // A Function-constructed dynamic import resolves relative to the CommonJS
+  // module that created it, preserving Node's eval behavior for path frames.
+  const dynamicImport = new Function('specifier', 'return import(specifier)');
+  assert.equal((await dynamicImport('./esm.mjs')).default, 'esm-default');
+  console.log('commonjs callsite paths ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            (
+                "/app/lib/caller.js",
+                r"
+const getStack = () => {
+  const previous = Error.prepareStackTrace;
+  try {
+    Error.prepareStackTrace = (_, frames) => frames;
+    return new Error('probe').stack;
+  } finally {
+    Error.prepareStackTrace = previous;
+  }
+};
+
+exports.captureCallerFrame = () => {
+  const frame = getStack().find((entry) => entry.getFileName() === __filename);
+  if (!frame) throw new Error('missing caller frame');
+  return frame;
+};
+
+// Mirrors get-caller-file used by yargs.commandDir.
+exports.getCallerFile = () => {
+  const frame = getStack().find((entry) => {
+    const file = entry.getFileName();
+    return file !== undefined && file !== __filename && file.startsWith('/');
+  });
+  return frame?.getFileName();
+};
+",
+            ),
+            ("/app/cmds/hello.js", "exports.command = 'hello';\n"),
+            (
+                "/app/esm.mjs",
+                r"
+const capture = () => {
+  const previous = Error.prepareStackTrace;
+  try {
+    Error.prepareStackTrace = (_, frames) => frames;
+    return new Error('probe').stack;
+  } finally {
+    Error.prepareStackTrace = previous;
+  }
+};
+const frame = capture().find((entry) => (entry.getFileName() ?? '').endsWith('/esm.mjs'));
+export const esmFileName = frame.getFileName();
+export function fail() {
+  throw new Error('esm boom');
+}
+export default 'esm-default';
+",
+            ),
+        ],
+        capabilities: &["assert", "path"],
+        error: None,
     },
     PackedTest {
         name: "packed::esm-link-error",
@@ -2376,6 +2569,64 @@ test('skipped sibling', () => {
         error: None,
     },
     PackedTest {
+        name: "packed::node-test-runner-api",
+        directory: "node-test-runner-api",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+const { test, run } = require('node:test');
+const { tap } = require('node:test/reporters');
+const { pathToFileURL, fileURLToPath } = require('node:url');
+
+assert.strictEqual(pathToFileURL('/app/child.cjs').href, 'file:///app/child.cjs');
+assert.strictEqual(fileURLToPath(pathToFileURL('/app/child.cjs')), '/app/child.cjs');
+
+test('packed context and mock trackers', async (t) => {
+  t.plan(4);
+  t.assert.ok(true);
+  const target = { _value: 1, get value() { return this._value; }, label: 'real' };
+  const getter = t.mock.getter(target, 'value');
+  t.assert.strictEqual(target.value, 1);
+  t.assert.strictEqual(getter.mock.callCount(), 1);
+  getter.mock.restore();
+  const property = t.mock.property(target, 'label', 'mocked');
+  t.assert.strictEqual(target.label, 'mocked');
+  property.mock.restore();
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const fired = t.mock.fn();
+  setTimeout(fired, 10);
+  t.mock.timers.tick(10);
+  t.mock.timers.reset();
+  assert.strictEqual(fired.mock.callCount(), 1);
+
+  const stream = run({ files: ['/app/child.cjs'] });
+  let passed = 0;
+  let failed = 0;
+  stream.on('test:pass', () => passed++);
+  stream.on('test:fail', () => failed++);
+  const chunks = await stream.compose(tap).toArray();
+  assert.strictEqual(passed, 1);
+  assert.strictEqual(failed, 0);
+  assert.match(chunks.map((chunk) => chunk.toString()).join(''), /ok 1 - child pass/);
+});
+",
+            ),
+            (
+                "/app/child.cjs",
+                r"
+const { test } = require('node:test');
+test('child pass', (t) => { t.plan(1); t.assert.strictEqual(2 + 2, 4); });
+",
+            ),
+        ],
+        capabilities: &["test"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::child-process-ipc",
         directory: "child-process-ipc",
         entry: "/app/main.js",
@@ -2761,7 +3012,7 @@ const { fork } = require('node:child_process');
     child.once('error', reject);
   });
   assert.equal(code, 0);
-  assert.equal(process.env.THINPACK_INTERNAL_IPC_ADVANCED, undefined);
+  assert.equal(process.env.NODE_CHANNEL_SERIALIZATION_MODE, undefined);
   console.log('child process advanced ipc ok');
 })().catch((error) => {
   console.error(error);
@@ -2787,13 +3038,168 @@ process.on('message', (message) => {
     message.circular.self === message.circular &&
     Object.hasOwn(message, 'missing') &&
     message.missing === undefined &&
-    process.env.THINPACK_INTERNAL_IPC_ADVANCED === undefined;
+    process.env.NODE_CHANNEL_SERIALIZATION_MODE === undefined;
   process.send({ ok, echo: message }, () => process.disconnect());
 });
 ",
             ),
         ],
         capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::child-process-advanced-spawn",
+        directory: "child-process-advanced-spawn",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+
+if (process.argv[2] === 'advanced-child') {
+  process.on('message', (message) => {
+    const ok = message.big === 9876543210123456789n &&
+      message.map instanceof Map &&
+      message.map.get('k') === 'v' &&
+      message.bytes instanceof Uint8Array &&
+      message.bytes[2] === 9 &&
+      process.env.NODE_CHANNEL_SERIALIZATION_MODE === undefined;
+    process.send(
+      { ok, back: new Map([['n', 7]]), big: 55n },
+      () => process.disconnect(),
+    );
+  });
+} else {
+  (async () => {
+    assert.throws(
+      () => spawn(process.execPath, ['advanced-child'], { serialization: 'bad' }),
+      (error) => error.code === 'ERR_INVALID_ARG_VALUE',
+    );
+    const child = spawn(process.execPath, ['advanced-child'], {
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      serialization: 'advanced',
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const message = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('message', resolve);
+      child.send({
+        big: 9876543210123456789n,
+        map: new Map([['k', 'v']]),
+        bytes: new Uint8Array([7, 8, 9]),
+      });
+    });
+    assert.equal(message.ok, true);
+    assert.equal(message.big, 55n);
+    assert.equal(message.back.get('n'), 7);
+    const code = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    assert.equal(code, 0, stderr);
+    console.log('child process advanced spawn ok');
+  })().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
+",
+        )],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::child-process-extra-stdio",
+        directory: "child-process-extra-stdio",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { spawn, spawnSync } = require('node:child_process');
+
+const mode = process.argv[2];
+if (mode === 'extra-child') {
+  fs.writeSync(3, 'pipe-out');
+  const buffer = Buffer.alloc(32);
+  const bytes = fs.readSync(4, buffer, 0, buffer.length, null);
+  fs.writeSync(3, '|' + buffer.toString('utf8', 0, bytes));
+  process.exit(0);
+}
+if (mode === 'fd-child') {
+  fs.writeSync(3, 'fd-out');
+  process.exit(0);
+}
+if (mode === 'sync-child') {
+  fs.writeSync(3, 'sync-out');
+  process.exit(0);
+}
+
+if (process.platform === 'win32') {
+  assert.throws(
+    () => spawn(process.execPath, ['extra-child'], {
+      stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
+    }),
+    (error) => error.code === 'ERR_NOT_IMPLEMENTED',
+  );
+  assert.throws(
+    () => spawn(process.execPath, ['fd-child'], {
+      stdio: ['ignore', 'ignore', 'ignore', 1],
+    }),
+    (error) => error.code === 'ERR_NOT_IMPLEMENTED',
+  );
+  console.log('child_process extra stdio windows guard ok');
+} else {
+  (async () => {
+    const child = spawn(process.execPath, ['extra-child'], {
+      stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
+    });
+    assert.equal(child.stdio.length, 5);
+    assert.equal(child.stdio[0], null);
+    assert.equal(child.stdin, null);
+    assert.equal(child.stdio[3].readable, true);
+    assert.equal(child.stdio[3].writable, true);
+    const chunks = [];
+    child.stdio[3].on('data', (chunk) => chunks.push(chunk));
+    child.stdio[4].end('pipe-in');
+    const code = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    assert.equal(code, 0);
+    assert.equal(Buffer.concat(chunks).toString('utf8'), 'pipe-out|pipe-in');
+
+    const fd = fs.openSync('extra-fd.txt', 'w');
+    const fdChild = spawn(process.execPath, ['fd-child'], {
+      stdio: ['ignore', 'ignore', 'ignore', fd],
+    });
+    const fdCode = await new Promise((resolve, reject) => {
+      fdChild.once('error', reject);
+      fdChild.once('close', resolve);
+    });
+    fs.closeSync(fd);
+    assert.equal(fdCode, 0);
+    assert.equal(fs.readFileSync('extra-fd.txt', 'utf8'), 'fd-out');
+
+    const sync = spawnSync(process.execPath, ['sync-child'], {
+      stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
+    });
+    assert.equal(sync.status, 0, sync.error?.message);
+    assert.equal(sync.output.length, 4);
+    assert.equal(sync.output[3].toString('utf8'), 'sync-out');
+    console.log('child_process extra stdio ok');
+  })().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
+",
+        )],
+        capabilities: &["assert", "child_process", "fs"],
         error: None,
     },
     PackedTest {
@@ -3434,6 +3840,7 @@ setTimeout(() => console.log('stdio event emitter ok'), 20);
             "/app/main.js",
             r"
 const assert = require('node:assert/strict');
+const { PassThrough } = require('node:stream');
 const repl = require('repl');
 const nodeRepl = require('node:repl');
 assert.equal(repl, nodeRepl);
@@ -3447,17 +3854,116 @@ const recoverable = new repl.Recoverable(cause);
 assert.ok(recoverable instanceof SyntaxError);
 assert.equal(recoverable.err, cause);
 assert.equal(typeof repl.writer({ value: 1 }), 'string');
-assert.equal(typeof repl.isValidSyntax('1 + 1'), 'boolean');
-const server = new repl.REPLServer();
-assert.equal(typeof server.defineCommand, 'function');
-server.defineCommand('hello', { help: 'say hello', action() {} });
-assert.equal(typeof server.commands.hello.action, 'function');
-assert.equal(server.close(), server);
-assert.throws(() => repl.start({}), (error) => error.code === 'ERR_NOT_IMPLEMENTED');
-console.log('repl stub ok');
+assert.equal(repl.isValidSyntax('1 + 1'), true);
+assert.equal(repl.isValidSyntax('function f() {'), false);
+
+const input = new PassThrough();
+let text = '';
+const output = { write(chunk) { text += chunk; } };
+const server = repl.start({ input, output, terminal: false, prompt: 'R> ' });
+server.context.answer = 41;
+server.defineCommand('hello', {
+  help: 'say hello',
+  action(name) {
+    this.output.write(`hello ${name}\n`);
+    this.displayPrompt();
+  },
+});
+server.on('exit', () => {
+  assert.match(text, /R> 42\n/);
+  assert.match(text, /\.hello\s+say hello/);
+  assert.match(text, /hello world\n/);
+  assert.match(text, /R> 7\n/);
+  console.log('repl module ok');
+  assert.equal(server.close(), server);
+});
+input.write('answer + 1\n');
+input.write('function f() {\n');
+input.write('return 7;\n');
+input.write('}\n');
+input.write('f()\n');
+input.write('.help\n');
+input.write('.hello world\n');
+input.write('.exit\n');
+input.end();
 ",
         )],
-        capabilities: &["assert", "repl"],
+        capabilities: &["assert", "repl", "stream"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::repl-interactive",
+        directory: "repl-interactive",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { PassThrough } = require('node:stream');
+const repl = require('node:repl');
+
+const run = (options, lines) => new Promise((resolve) => {
+  const input = new PassThrough();
+  let text = '';
+  const output = { write(chunk) { text += chunk; } };
+  const server = repl.start({ input, output, terminal: false, ...options });
+  server.on('exit', () => resolve({ server, text }));
+  for (const line of lines) input.write(`${line}\n`);
+  input.end();
+});
+
+(async () => {
+  const custom = await run({
+    prompt: 'C> ',
+    writer: (value) => `<<${String(value)}>>`,
+  }, ['2 + 3', '.exit']);
+  assert.match(custom.text, /C> <<5>>\n/);
+
+  const seen = [];
+  const customEval = await run({
+    prompt: 'E> ',
+    eval(code, context, file, callback) {
+      seen.push({ code, file, context });
+      callback(null, code.trim() === 'custom' ? 123 : 456);
+    },
+  }, ['first', 'custom', '.exit']);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].file, '<repl>');
+  assert.equal(seen[0].context.foo, undefined);
+  assert.match(customEval.text, /E> 456\n/);
+  assert.match(customEval.text, /E> 123\n/);
+
+  const ignored = await run({ prompt: 'I> ', ignoreUndefined: true }, [
+    'undefined',
+    'void 0',
+    '40 + 2',
+    '.exit',
+  ]);
+  assert.equal(ignored.text.includes('undefined\n'), false, ignored.text);
+  assert.match(ignored.text, /42\n/);
+  assert.equal(typeof ignored.server.context.require, 'function');
+  assert.equal(typeof ignored.server.context.module, 'object');
+
+  const globalRepl = await run({ prompt: 'G> ', useGlobal: true }, [
+    'globalThis.replMarker = 41',
+    'replMarker + 1',
+    '.exit',
+  ]);
+  assert.equal(globalRepl.server.context, globalThis);
+  assert.equal(globalThis.replMarker, 41);
+  assert.match(globalRepl.text, /G> 42\n/);
+
+  const cleared = await run({}, ['saved = 1', '.clear', 'typeof saved', '.exit']);
+  assert.match(cleared.text, /Clearing context\.\.\./);
+  assert.match(cleared.text, /'undefined'/);
+  console.log('repl interactive ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "repl", "stream"],
         error: None,
     },
     PackedTest {
@@ -3653,6 +4159,139 @@ server.bind(0, '127.0.0.1', () => {
         error: None,
     },
     PackedTest {
+        name: "packed::dgram-sync-blocklist-diagnostics",
+        directory: "dgram-sync-blocklist-diagnostics",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const dgram = require('node:dgram');
+const dc = require('node:diagnostics_channel');
+const fs = require('node:fs');
+const { BlockList } = require('node:net');
+
+const nextTick = () => new Promise((resolve) => process.nextTick(resolve));
+const nextMessage = (socket) =>
+  new Promise((resolve) => socket.once('message', (message, rinfo) => resolve({ message, rinfo })));
+
+(async () => {
+  const published = [];
+  const onSocket = ({ socket }) => published.push(socket);
+  dc.subscribe('udp.socket', onSocket);
+  const receiver = dgram.createSocket('udp4');
+  dc.unsubscribe('udp.socket', onSocket);
+  assert.equal(published.length, 1);
+  assert.equal(published[0], receiver);
+
+  let listening = 0;
+  receiver.on('listening', () => { listening += 1; });
+  const address = receiver.bindSync({ port: 0, address: '127.0.0.1' });
+  assert.equal(address.address, '127.0.0.1');
+  assert.equal(address.family, 'IPv4');
+  assert.ok(address.port > 0);
+  assert.equal(listening, 0);
+  await nextTick();
+  assert.equal(listening, 1);
+  assert.throws(() => receiver.bindSync(), { code: 'ERR_SOCKET_ALREADY_BOUND' });
+  assert.throws(
+    () => dgram.createSocket('udp4').bindSync({ address: 'localhost' }),
+    { code: 'ERR_INVALID_ARG_VALUE' },
+  );
+  assert.throws(
+    () => dgram.createSocket({ type: 'udp4', sendBlockList: {} }),
+    { code: 'ERR_INVALID_ARG_TYPE' },
+  );
+
+  const fileFd = fs.openSync('/app/main.js', 'r');
+  const invalidFd = dgram.createSocket('udp4');
+  let fdError;
+  try {
+    invalidFd.bind({ fd: fileFd });
+  } catch (error) {
+    fdError = error;
+  }
+  assert.ok(fdError);
+  if (process.platform === 'win32') {
+    assert.equal(fdError.code, 'ENOTSUP');
+  } else {
+    assert.equal(fdError.code, 'ERR_INVALID_FD_TYPE');
+    assert.equal(fdError.name, 'TypeError');
+    assert.match(fdError.message, /^Unsupported fd type: /);
+  }
+  invalidFd.close();
+  fs.closeSync(fileFd);
+
+  const blocked = new BlockList();
+  blocked.addAddress('127.0.0.1', 'ipv4');
+  const blockedSender = dgram.createSocket({ type: 'udp4', sendBlockList: blocked });
+  blockedSender.bindSync({ port: 0, address: '127.0.0.1' });
+  const sendError = await new Promise((resolve) => {
+    blockedSender.send('blocked', address.port, '127.0.0.1', (error) => resolve(error));
+  });
+  assert.equal(sendError.code, 'ERR_IP_BLOCKED');
+  blockedSender.close();
+
+  const blockedConnect = dgram.createSocket({ type: 'udp4', sendBlockList: blocked });
+  assert.throws(
+    () => blockedConnect.connectSync(address.port, '127.0.0.1'),
+    { code: 'ERR_IP_BLOCKED' },
+  );
+  blockedConnect.close();
+
+  const filtered = dgram.createSocket({ type: 'udp4', receiveBlockList: blocked });
+  filtered.bindSync({ port: 0, address: '127.0.0.1' });
+  let filteredMessages = 0;
+  filtered.on('message', () => { filteredMessages += 1; });
+
+  const sender = dgram.createSocket('udp4');
+  sender.bindSync({ port: 0, address: '127.0.0.1' });
+  await new Promise((resolve, reject) => {
+    sender.send('dropped', filtered.address().port, '127.0.0.1', (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+
+  const received = nextMessage(receiver);
+  sender.send('visible', address.port, '127.0.0.1');
+  const { message, rinfo } = await received;
+  assert.equal(message.toString(), 'visible');
+  assert.equal(rinfo.address, '127.0.0.1');
+  assert.equal(rinfo.family, 'IPv4');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(filteredMessages, 0);
+
+  const connected = dgram.createSocket('udp4');
+  let connectEvents = 0;
+  connected.on('connect', () => { connectEvents += 1; });
+  assert.equal(connected.connectSync(address.port, '127.0.0.1'), undefined);
+  await nextTick();
+  await nextTick();
+  assert.equal(connectEvents, 1);
+  const connectedMessage = nextMessage(receiver);
+  connected.send('connected');
+  assert.equal((await connectedMessage).message.toString(), 'connected');
+  connected.disconnect();
+  connected.close();
+  assert.throws(
+    () => dgram.createSocket('udp4').connectSync(address.port, 'localhost'),
+    { code: 'ERR_INVALID_ARG_VALUE' },
+  );
+
+  sender.close();
+  filtered.close();
+  receiver.close(() => console.log('dgram extras ok'));
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "dgram", "diagnostics_channel", "fs", "net"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::net-early-write",
         directory: "net-early-write",
         entry: "/app/main.js",
@@ -3663,6 +4302,40 @@ server.bind(0, '127.0.0.1', () => {
             ),
         )],
         capabilities: &["assert", "net"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::fs-open-as-blob",
+        directory: "fs-open-as-blob",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"const assert = require('node:assert/strict');
+const { Blob } = require('node:buffer');
+const fs = require('node:fs');
+(async () => {
+  const blob = fs.openAsBlobSync('/app/data.txt', { type: 'text/plain' });
+  assert.ok(blob instanceof Blob);
+  assert.equal(blob.size, 8);
+  assert.equal(blob.type, 'text/plain');
+  assert.equal(await blob.text(), 'payload\n');
+  assert.equal(await fs.openAsBlob('/app/data.txt').then((value) => value.text()), 'payload\n');
+  assert.throws(() => fs.openAsBlobSync('/app/missing'), {
+    code: 'ENOENT',
+    syscall: 'stat',
+    path: '/app/missing',
+  });
+  console.log('packed fs openAsBlob ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+            ),
+            ("/app/data.txt", "payload\n"),
+        ],
+        capabilities: &["assert", "buffer", "fs"],
         error: None,
     },
     PackedTest {
@@ -3963,6 +4636,262 @@ console.log('vm compileFunction options ok');
 "#,
         )],
         capabilities: &["assert", "vm"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::vm-compile-function-cached-data",
+        directory: "vm-compile-function-cached-data",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r#"const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+const context = vm.createContext();
+vm.runInContext('var marker = "cached";', context);
+const extension = vm.runInContext('({ ext: 21 })', context);
+
+const first = vm.compileFunction(
+  'return [marker, ext * 2, filename]',
+  ['filename'],
+  {
+    filename: '/app/cached.js',
+    lineOffset: 3,
+    produceCachedData: true,
+    parsingContext: context,
+    contextExtensions: [extension],
+  },
+);
+assert.equal(first('/app/x.js').join('|'), 'cached|42|/app/x.js');
+assert.equal(first.cachedDataProduced, true);
+assert.equal(Object.prototype.hasOwnProperty.call(first, 'cachedDataRejected'), false);
+assert.ok(Buffer.isBuffer(first.cachedData));
+const cachedData = first.cachedData;
+
+const compileWithCache = (overrides = {}) =>
+  vm.compileFunction(
+    overrides.code ?? 'return [marker, ext * 2, filename]',
+    overrides.params ?? ['filename'],
+    {
+      filename: overrides.filename ?? '/app/cached.js',
+      lineOffset: 3,
+      cachedData: overrides.cachedData ?? cachedData,
+      parsingContext: context,
+      contextExtensions: [extension],
+      ...(overrides.extra ?? {}),
+    },
+  );
+
+const second = compileWithCache();
+assert.equal(second.cachedDataRejected, false);
+assert.equal(Object.prototype.hasOwnProperty.call(second, 'cachedDataProduced'), false);
+assert.equal(second('/app/y.js').join('|'), 'cached|42|/app/y.js');
+assert.equal(
+  Object.getPrototypeOf(second),
+  vm.runInContext('Function.prototype', context),
+);
+
+// A sliced view with a non-zero byteOffset is accepted.
+const padded = Buffer.concat([
+  Buffer.from([1, 2, 3]),
+  cachedData,
+  Buffer.from([4, 5]),
+]);
+const view = compileWithCache({
+  cachedData: padded.subarray(3, 3 + cachedData.length),
+});
+assert.equal(view.cachedDataRejected, false);
+const dataView = compileWithCache({
+  cachedData: new DataView(
+    padded.buffer,
+    padded.byteOffset + 3,
+    cachedData.length,
+  ),
+});
+assert.equal(dataView.cachedDataRejected, false);
+
+// Filename and line offset survive the cached bytecode.
+const thrower = vm.compileFunction('throw new Error("cached boom")', [], {
+  filename: '/app/cached-throw.js',
+  lineOffset: 5,
+  produceCachedData: true,
+  parsingContext: context,
+});
+const throwerCached = vm.compileFunction('throw new Error("cached boom")', [], {
+  filename: '/app/cached-throw.js',
+  lineOffset: 5,
+  cachedData: thrower.cachedData,
+  parsingContext: context,
+});
+assert.equal(throwerCached.cachedDataRejected, false);
+let cachedError;
+try {
+  throwerCached();
+} catch (error) {
+  cachedError = error;
+}
+assert.equal(cachedError instanceof Error, false);
+assert.equal(cachedError instanceof vm.runInContext('Error', context), true);
+assert.match(cachedError.stack, /\/app\/cached-throw\.js:6/);
+
+// A cached compilation requested with produceCachedData emits a fresh cache.
+const acceptedWithProduce = compileWithCache({
+  extra: { produceCachedData: true },
+});
+assert.equal(acceptedWithProduce.cachedDataRejected, false);
+assert.equal(acceptedWithProduce.cachedDataProduced, true);
+const acceptedRoundTrip = compileWithCache({
+  cachedData: acceptedWithProduce.cachedData,
+});
+assert.equal(acceptedRoundTrip.cachedDataRejected, false);
+
+// Mismatched compilation inputs and malformed caches are rejected and recompiled.
+const changedSource = compileWithCache({ code: 'return "fresh";' });
+assert.equal(changedSource.cachedDataRejected, true);
+assert.equal(changedSource(), 'fresh');
+const mismatches = [
+  compileWithCache({ filename: '/app/other.js' }),
+  compileWithCache({ params: ['other'] }),
+  compileWithCache({ extra: { contextExtensions: [extension, extension] } }),
+  compileWithCache({ cachedData: Buffer.from('not bytecode') }),
+  compileWithCache({ cachedData: Buffer.alloc(0) }),
+];
+for (const mismatched of mismatches) {
+  assert.equal(mismatched.cachedDataRejected, true);
+}
+
+// A rejected cache with produceCachedData emits a fresh usable cache.
+const rejectedWithProduce = compileWithCache({
+  cachedData: Buffer.from('bad cache'),
+  extra: { produceCachedData: true },
+});
+assert.equal(rejectedWithProduce.cachedDataRejected, true);
+assert.equal(rejectedWithProduce.cachedDataProduced, true);
+assert.ok(Buffer.isBuffer(rejectedWithProduce.cachedData));
+const roundTrip = compileWithCache({
+  cachedData: rejectedWithProduce.cachedData,
+});
+assert.equal(roundTrip.cachedDataRejected, false);
+assert.equal(roundTrip('/app/z.js').join('|'), 'cached|42|/app/z.js');
+
+assert.throws(
+  () => vm.compileFunction('1', [], { cachedData: 'not a buffer' }),
+  { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' },
+);
+assert.throws(
+  () => vm.compileFunction('1', [], { produceCachedData: 1 }),
+  { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' },
+);
+assert.throws(
+  () => vm.compileFunction('1', [], { importModuleDynamically: 1 }),
+  { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' },
+);
+console.log('vm compileFunction cached data ok');
+"#,
+        )],
+        capabilities: &["assert", "buffer", "vm"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::vm-compile-function-dynamic-import",
+        directory: "vm-compile-function-dynamic-import",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r#"const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+(async () => {
+  const context = vm.createContext();
+  let calls = 0;
+  let compiled;
+  compiled = vm.compileFunction(
+    'return import("virtual:thing", { with: { type: "json" } })',
+    [],
+    {
+      filename: '/app/vm-callback.js',
+      parsingContext: context,
+      importModuleDynamically: async (specifier, referrer, attributes) => {
+        calls += 1;
+        assert.equal(specifier, 'virtual:thing');
+        assert.equal(referrer, compiled);
+        assert.equal(attributes.type, 'json');
+        return { default: { answer: 42 }, named: 'value' };
+      },
+    },
+  );
+  const namespace = await compiled();
+  assert.equal(namespace.default.answer, 42);
+  assert.equal(namespace.named, 'value');
+  assert.equal(calls, 1);
+
+  const sync = vm.compileFunction('return import("sync:module")', [], {
+    importModuleDynamically: (specifier) => {
+      assert.equal(specifier, 'sync:module');
+      return { value: 7 };
+    },
+  });
+  assert.equal((await sync()).value, 7);
+
+  const failure = new Error('import rejected');
+  const rejecting = vm.compileFunction('return import("reject:module")', [], {
+    importModuleDynamically: () => Promise.reject(failure),
+  });
+  await assert.rejects(rejecting(), (error) => error === failure);
+
+  const throwing = vm.compileFunction('return import("throw:module")', [], {
+    importModuleDynamically: () => {
+      throw failure;
+    },
+  });
+  await assert.rejects(throwing(), (error) => error === failure);
+
+  const primitive = vm.compileFunction('return import("primitive:module")', [], {
+    importModuleDynamically: () => 42,
+  });
+  await assert.rejects(primitive(), {
+    name: 'TypeError',
+    code: 'ERR_VM_MODULE_NOT_MODULE',
+    message: 'Provided module is not an instance of Module',
+  });
+
+  const source = 'return import("cached:module")';
+  const cachedCompiled = vm.compileFunction(source, [], {
+    filename: '/app/vm-cached-callback.js',
+    importModuleDynamically: () => ({ fromCached: true }),
+    produceCachedData: true,
+  });
+  const restored = vm.compileFunction(source, [], {
+    filename: '/app/vm-cached-callback.js',
+    cachedData: cachedCompiled.cachedData,
+    importModuleDynamically: () => ({ restored: true }),
+  });
+  assert.equal(restored.cachedDataRejected, false);
+  assert.equal((await restored()).restored, true);
+
+  const missing = vm.compileFunction('return import("missing:callback")', [], {
+    filename: '/app/vm-missing-callback.js',
+    parsingContext: context,
+  });
+  await assert.rejects(missing(), (error) => {
+    assert.equal(error.name, 'TypeError');
+    assert.equal(error.code, 'ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING');
+    assert.equal(error.message, 'A dynamic import callback was not specified.');
+    return true;
+  });
+
+  const sentinel = vm.compileFunction('return 1', [], {
+    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+  });
+  assert.equal(sentinel(), 1);
+  console.log('vm compileFunction dynamic import ok');
+})().catch((error) => {
+  console.log(String((error && error.stack) || error));
+  process.exit(1);
+});
+"#,
+        )],
+        capabilities: &["assert", "buffer", "vm"],
         error: None,
     },
     PackedTest {
@@ -4621,6 +5550,233 @@ console.log('node scheme only builtins ok');
         error: None,
     },
     PackedTest {
+        name: "packed::worker-uncloneable",
+        directory: "worker-uncloneable",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const {
+  MessageChannel,
+  Worker,
+  markAsUncloneable,
+  markAsUntransferable,
+} = require('node:worker_threads');
+
+const dataCloneError = { name: 'DataCloneError', code: 25 };
+assert.equal(markAsUncloneable(null), undefined);
+assert.equal(markAsUncloneable(1), undefined);
+const marked = {};
+markAsUncloneable(marked);
+assert.throws(() => structuredClone(marked), dataCloneError);
+const { port1, port2 } = new MessageChannel();
+assert.throws(() => port1.postMessage(marked), dataCloneError);
+assert.throws(() => port1.postMessage({ nested: [marked] }), dataCloneError);
+assert.throws(() => port1.postMessage({}, [marked]), dataCloneError);
+assert.throws(() => new Worker('1', { eval: true, workerData: marked }), dataCloneError);
+const untransferable = new ArrayBuffer(4);
+markAsUntransferable(untransferable);
+assert.throws(() => port1.postMessage(1, [untransferable]), dataCloneError);
+const markedArray = [1, 2];
+markAsUncloneable(markedArray);
+assert.deepEqual(structuredClone(markedArray), [1, 2]);
+
+const worker = new Worker(
+  `require('node:worker_threads').parentPort.on('message', () => {});`,
+  { eval: true },
+);
+assert.throws(() => worker.postMessage(marked), dataCloneError);
+worker.terminate().then(() => {
+  port1.close();
+  port2.close();
+  console.log('worker uncloneable ok');
+}, (error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::worker-environment-data",
+        directory: "worker-environment-data",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const {
+  Worker,
+  getEnvironmentData,
+  markAsUncloneable,
+  setEnvironmentData,
+} = require('node:worker_threads');
+
+setEnvironmentData('packed-env', { value: 3 });
+setEnvironmentData(42, 'number-key');
+setEnvironmentData('deleted', 'gone');
+setEnvironmentData('deleted', undefined);
+assert.equal(getEnvironmentData('missing'), undefined);
+
+const worker = new Worker(`
+  const assert = require('node:assert/strict');
+  const {
+    Worker,
+    getEnvironmentData,
+    parentPort,
+    setEnvironmentData,
+  } = require('node:worker_threads');
+  const first = getEnvironmentData('packed-env');
+  assert.deepEqual(first, { value: 3 });
+  assert.equal(getEnvironmentData(42), 'number-key');
+  assert.equal(getEnvironmentData('deleted'), undefined);
+  assert.equal(getEnvironmentData('packed-env'), first);
+  first.value = 9;
+  assert.equal(getEnvironmentData('packed-env').value, 9);
+  setEnvironmentData('from-worker', 'yes');
+  const nested = new Worker(\`
+    const { parentPort, getEnvironmentData } = require('node:worker_threads');
+    parentPort.postMessage([getEnvironmentData('packed-env'), getEnvironmentData('from-worker')]);
+  \`, { eval: true });
+  nested.once('error', (error) => { throw error; });
+  nested.once('message', (message) => parentPort.postMessage(message));
+`, { eval: true });
+setEnvironmentData('packed-env', { value: 4 });
+
+worker.once('error', (error) => {
+  console.error(error);
+  process.exit(1);
+});
+worker.once('message', (message) => {
+  assert.deepEqual(message, [{ value: 9 }, 'yes']);
+  assert.deepEqual(getEnvironmentData('packed-env'), { value: 4 });
+  const marked = {};
+  markAsUncloneable(marked);
+  setEnvironmentData('marked-env', marked);
+  assert.throws(() => new Worker('1', { eval: true }), { name: 'DataCloneError', code: 25 });
+  setEnvironmentData('marked-env', undefined);
+  console.log('worker environment data ok');
+});
+",
+        )],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::worker-esm-eval",
+        directory: "worker-esm-eval",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+const { Worker } = require('node:worker_threads');
+
+const collect = (worker) => new Promise((resolve) => {
+  const events = [];
+  worker.on('message', (message) => events.push(['message', message]));
+  worker.on('error', (error) => events.push(['error', error.name, error.code ?? null, error.message]));
+  worker.on('exit', (code) => {
+    events.push(['exit', code]);
+    resolve({ code, events });
+  });
+});
+
+(async () => {
+  const source = `
+    import { parentPort, workerData } from 'node:worker_threads';
+    import { helper } from '/app/helper.mjs';
+    const awaited = await Promise.resolve('tla');
+    parentPort.postMessage({
+      awaited,
+      helper,
+      workerData,
+      url: import.meta.url,
+      dirname: import.meta.dirname,
+      argv1: process.argv[1],
+      cjs: [typeof __filename, typeof __dirname, typeof require],
+    });
+  `;
+  const basic = await collect(new Worker(source, {
+    eval: true,
+    type: 'module',
+    workerData: { value: 7 },
+    argv: ['extra'],
+  }));
+  assert.equal(basic.code, 0);
+  assert.deepEqual(basic.events.map(([kind]) => kind), ['message', 'exit']);
+  const message = basic.events[0][1];
+  assert.equal(message.awaited, 'tla');
+  assert.equal(message.helper, 'from-helper');
+  assert.deepEqual(message.workerData, { value: 7 });
+  assert.equal(message.argv1, '[worker eval]');
+  assert.deepEqual(message.cjs, ['undefined', 'undefined', 'undefined']);
+  assert.equal(message.dirname, process.cwd());
+  assert.ok(message.url.startsWith('file://'));
+  assert.ok(message.url.endsWith('/[eval1]'));
+
+  const failure = await collect(new Worker(
+    `import { parentPort } from 'node:worker_threads'; throw new Error('module boom');`,
+    { eval: true, type: 'module' },
+  ));
+  assert.equal(failure.code, 1);
+  assert.equal(failure.events.length, 2);
+  assert.equal(failure.events[0][0], 'error');
+  assert.equal(failure.events[0][1], 'Error');
+  assert.match(failure.events[0][3], /module boom/);
+  assert.deepEqual(failure.events[1], ['exit', 1]);
+
+  const syntax = await collect(new Worker('import {;', { eval: true, type: 'module' }));
+  assert.equal(syntax.code, 1);
+  assert.equal(syntax.events[0][0], 'error');
+  assert.equal(syntax.events[0][1], 'SyntaxError');
+  console.log('worker esm eval ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            (
+                "/app/helper.mjs",
+                "export const helper = 'from-helper';
+",
+            ),
+        ],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::worker-path-validation",
+        directory: "worker-path-validation",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const { Worker } = require('node:worker_threads');
+
+for (const filename of ['worker.js', '', '.', '..', 'data:text/javascript,1']) {
+  assert.throws(
+    () => new Worker(filename),
+    { name: 'TypeError', code: 'ERR_WORKER_PATH' },
+  );
+}
+assert.throws(
+  () => new Worker(new URL('https://example.com/worker.js')),
+  { name: 'TypeError', code: 'ERR_INVALID_URL_SCHEME' },
+);
+console.log('worker path validation ok');
+",
+        )],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::worker-message-terminate-lifecycle",
         directory: "worker-message-terminate-lifecycle",
         entry: "/app/main.js",
@@ -5143,6 +6299,1146 @@ console.log('perf hooks histogram ok');
         capabilities: &["assert", "perf_hooks"],
         error: None,
     },
+    PackedTest {
+        name: "packed::process-versions-undici-omitted",
+        directory: "process-versions-undici-omitted",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+// The packed test template has every capability compiled in; remove the fetch
+// builtin from the capability list to model a template built without fetch.
+const modules = globalThis.__thinpack_builtin_modules;
+const index = modules.indexOf('node:thinpack/internal/undici');
+assert.notEqual(index, -1);
+modules.splice(index, 1);
+assert.equal(process.versions.undici, undefined);
+assert.equal(Object.hasOwn(process.versions, 'undici'), false);
+assert.equal(process.versions.modules, '147');
+assert.equal(process.versions.napi, '10');
+assert.equal(process.versions.uv, '1.52.1');
+assert.equal(process.versions.v8, '14.6.202.34-node.40');
+console.log('undici version omitted ok');
+",
+        )],
+        capabilities: &["assert", "process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-versions-undici-present",
+        directory: "process-versions-undici-present",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const expected = {
+  node: '26.13.1',
+  thinpack: '0.8.1',
+  acorn: '8.19.0',
+  ada: '4.0.0',
+  amaro: '1.1.11',
+  ares: '1.34.9',
+  brotli: '1.2.1',
+  cldr: '48.0',
+  icu: '78.3',
+  libffi: '3.8.0',
+  lief: '1.0.0',
+  llhttp: '9.4.4',
+  merve: '1.2.2',
+  modules: '147',
+  napi: '10',
+  nbytes: '0.1.4',
+  ncrypto: '0.0.1',
+  nghttp2: '1.70.0',
+  nghttp3: '',
+  ngtcp2: '',
+  openssl: '3.5.9',
+  simdjson: '5.0.3',
+  simdutf: '7.7.0',
+  sqlite: '3.54.1',
+  tz: '2026e',
+  undici: '8.12.4',
+  unicode: '17.0',
+  uv: '1.52.1',
+  uvwasi: '0.0.23',
+  v8: '14.6.202.34-node.40',
+  zlib: '1.3.2.1-motley-456ae73',
+  zstd: '1.5.7',
+};
+for (const [name, value] of Object.entries(expected)) {
+  assert.equal(process.versions[name], value, name);
+}
+console.log('undici version present ok');
+",
+        )],
+        capabilities: &["assert", "fetch"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-versions-openssl-omitted",
+        directory: "process-versions-openssl-omitted",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+// Model a template compiled without the crypto capability.
+const modules = globalThis.__thinpack_builtin_modules;
+const index = modules.indexOf('node:crypto');
+assert.notEqual(index, -1);
+modules.splice(index, 1);
+assert.equal(process.versions.openssl, undefined);
+assert.equal(process.versions.ncrypto, undefined);
+assert.equal(Object.hasOwn(process.versions, 'openssl'), false);
+assert.equal(Object.hasOwn(process.versions, 'ncrypto'), false);
+// Capability-independent fields stay available.
+assert.equal(process.versions.modules, '147');
+assert.equal(process.versions.napi, '10');
+assert.equal(process.versions.uv, '1.52.1');
+assert.equal(process.versions.icu, '78.3');
+console.log('openssl version omitted ok');
+",
+        )],
+        capabilities: &["assert", "process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-versions-optional-libs-omitted",
+        directory: "process-versions-optional-libs-omitted",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const modules = globalThis.__thinpack_builtin_modules;
+for (const builtin of [
+  'node:crypto',
+  'node:ffi',
+  'node:sqlite',
+  'node:thinpack/internal/undici',
+]) {
+  const index = modules.indexOf(builtin);
+  assert.notEqual(index, -1, builtin);
+  modules.splice(index, 1);
+}
+for (const name of ['openssl', 'ncrypto', 'libffi', 'sqlite', 'undici']) {
+  assert.equal(process.versions[name], undefined, name);
+  assert.equal(Object.hasOwn(process.versions, name), false, name);
+}
+assert.equal(process.versions.modules, '147');
+assert.equal(process.versions.napi, '10');
+assert.equal(process.versions.uv, '1.52.1');
+assert.equal(process.versions.zlib, '1.3.2.1-motley-456ae73');
+console.log('optional library versions omitted ok');
+",
+        )],
+        capabilities: &["assert", "process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-versions-node-gyp-build-discovery",
+        directory: "process-versions-node-gyp-build-discovery",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+// Compute the target tags node-gyp-build@4 derives from process.versions and
+// select the matching N-API prebuild filename for usb@2.19.2.
+const abi = process.versions.modules;
+const uv = (process.versions.uv || '').split('.')[0];
+const platform = process.platform;
+const arch = process.arch;
+const libc = process.env.LIBC || 'glibc';
+const target = [
+  'platform=' + platform,
+  'arch=' + arch,
+  'runtime=node',
+  'abi=' + abi,
+  'uv=' + uv,
+  'libc=' + libc,
+  'node=' + process.versions.node,
+].join(' ');
+assert.match(target, /(?:^| )abi=147(?: |$)/);
+assert.match(target, /(?:^| )uv=1(?: |$)/);
+assert.doesNotMatch(target, /undefined/);
+const parseTags = (file) => {
+  const parts = file.split('.');
+  if (parts.pop() !== 'node') return null;
+  const tags = { file, specificity: 0 };
+  for (const tag of parts) {
+    if (tag === 'node' || tag === 'electron' || tag === 'node-webkit') tags.runtime = tag;
+    else if (tag === 'napi') tags.napi = true;
+    else if (tag.slice(0, 3) === 'abi') tags.abi = tag.slice(3);
+    else if (tag.slice(0, 2) === 'uv') tags.uv = tag.slice(2);
+    else if (tag.slice(0, 4) === 'armv') tags.armv = tag.slice(4);
+    else if (tag === 'glibc' || tag === 'musl') tags.libc = tag;
+    else continue;
+    tags.specificity++;
+  }
+  return tags;
+};
+const matches = (tags) => {
+  if (tags.runtime && tags.runtime !== 'node' && !(tags.runtime === 'node' && tags.napi)) {
+    return false;
+  }
+  if (tags.abi && tags.abi !== abi && !tags.napi) return false;
+  if (tags.uv && tags.uv !== uv) return false;
+  if (tags.libc && tags.libc !== libc) return false;
+  return true;
+};
+const files = ['node.napi.glibc.node', 'node.napi.musl.node'];
+const winner = files
+  .map(parseTags)
+  .filter((tags) => tags !== null && matches(tags))
+  .sort((left, right) => right.specificity - left.specificity)[0];
+assert.equal(
+  winner && winner.file,
+  libc === 'musl' ? 'node.napi.musl.node' : 'node.napi.glibc.node',
+  target,
+);
+console.log('node-gyp-build discovery ok');
+",
+        )],
+        capabilities: &["assert", "process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-memory-usage",
+        directory: "process-memory-usage",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const before = process.memoryUsage();
+for (const key of ['rss', 'heapTotal', 'heapUsed', 'external', 'arrayBuffers']) {
+  assert.equal(typeof before[key], 'number', key);
+  assert.ok(Number.isFinite(before[key]) && before[key] >= 0, key);
+}
+assert.ok(before.rss > 0);
+assert.ok(before.heapTotal > 0);
+assert.ok(before.heapUsed > 0);
+assert.ok(process.memoryUsage.rss() > 0);
+const arrayBuffer = new ArrayBuffer(1024 * 1024);
+const typed = new Uint8Array(1024 * 1024);
+const buffer = Buffer.alloc(1024 * 1024);
+const after = process.memoryUsage();
+assert.ok(after.arrayBuffers - before.arrayBuffers >= 3 * 1024 * 1024);
+assert.ok(after.external - before.external >= 3 * 1024 * 1024);
+assert.ok(after.heapUsed >= before.heapUsed);
+const shared = new SharedArrayBuffer(1024 * 1024);
+const withShared = process.memoryUsage();
+assert.ok(withShared.arrayBuffers - after.arrayBuffers >= 1024 * 1024);
+assert.equal(withShared.external, after.external);
+assert.ok(arrayBuffer.byteLength === 1024 * 1024 && typed.length === 1024 * 1024 &&
+  buffer.length === 1024 * 1024 && shared.byteLength === 1024 * 1024);
+console.log('memory usage ok');
+",
+        )],
+        capabilities: &["assert", "buffer"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::v8-heap-statistics",
+        directory: "v8-heap-statistics",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const v8 = require('node:v8');
+const stats = v8.getHeapStatistics();
+assert.deepEqual(Object.keys(stats), [
+  'total_heap_size',
+  'total_heap_size_executable',
+  'total_physical_size',
+  'total_available_size',
+  'used_heap_size',
+  'heap_size_limit',
+  'malloced_memory',
+  'peak_malloced_memory',
+  'does_zap_garbage',
+  'number_of_native_contexts',
+  'number_of_detached_contexts',
+  'total_global_handles_size',
+  'used_global_handles_size',
+  'external_memory',
+  'total_allocated_bytes',
+]);
+for (const value of Object.values(stats)) {
+  assert.equal(typeof value, 'number');
+  assert.ok(Number.isFinite(value) && value >= 0);
+}
+assert.ok(stats.total_heap_size > 0);
+assert.ok(stats.used_heap_size > 0);
+assert.ok(stats.heap_size_limit > 0);
+assert.ok(stats.heap_size_limit >= stats.used_heap_size);
+assert.ok(stats.total_available_size >= 0);
+assert.equal(stats.external_memory, process.memoryUsage().external);
+console.log('v8 heap statistics ok');
+",
+        )],
+        capabilities: &["assert", "v8"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::os-process-priority",
+        directory: "os-process-priority",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const os = require('node:os');
+assert.deepEqual(os.constants.priority, {
+  PRIORITY_LOW: 19,
+  PRIORITY_BELOW_NORMAL: 10,
+  PRIORITY_NORMAL: 0,
+  PRIORITY_ABOVE_NORMAL: -7,
+  PRIORITY_HIGH: -14,
+  PRIORITY_HIGHEST: -20,
+});
+const { PRIORITY_LOW } = os.constants.priority;
+const current = os.getPriority();
+assert.ok(Number.isInteger(current) && current >= -20 && current <= 19);
+assert.equal(os.getPriority(process.pid), current);
+assert.throws(() => os.getPriority(null), {
+  name: 'TypeError',
+  code: 'ERR_INVALID_ARG_TYPE',
+});
+assert.throws(() => os.getPriority(3.14), {
+  name: 'RangeError',
+  code: 'ERR_OUT_OF_RANGE',
+});
+assert.throws(() => os.setPriority(0, 'foo'), {
+  name: 'TypeError',
+  code: 'ERR_INVALID_ARG_TYPE',
+});
+assert.throws(() => os.setPriority(0, 20), {
+  name: 'RangeError',
+  code: 'ERR_OUT_OF_RANGE',
+});
+assert.throws(() => os.setPriority(0, -21), {
+  name: 'RangeError',
+  code: 'ERR_OUT_OF_RANGE',
+});
+try {
+  os.getPriority(-1);
+  assert.fail('expected getPriority(-1) to throw');
+} catch (error) {
+  assert.equal(error.name, 'SystemError');
+  assert.equal(error.code, 'ERR_SYSTEM_ERROR');
+  assert.equal(error.syscall, 'uv_os_getpriority');
+  assert.match(error.message, /A system error occurred: uv_os_getpriority returned /);
+}
+os.setPriority(PRIORITY_LOW);
+assert.equal(os.getPriority(), PRIORITY_LOW);
+os.setPriority(process.pid, PRIORITY_LOW);
+assert.equal(os.getPriority(process.pid), PRIORITY_LOW);
+console.log('os priority ok');
+",
+        )],
+        capabilities: &["assert", "os"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::domain-async",
+        directory: "domain-async",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const domain = require('node:domain');
+const d = domain.create();
+const errors = [];
+let timerSawDomain = false;
+let promiseSawDomain = false;
+let asyncSawDomain = false;
+d.on('error', (error) => {
+  errors.push(error.message);
+  assert.equal(error.domain, d);
+  assert.equal(error.domainThrown, true);
+  assert.equal(process.domain, null);
+});
+d.run(() => {
+  setTimeout(() => {
+    timerSawDomain = process.domain === d;
+    throw new Error('timer boom');
+  }, 1);
+});
+d.run(() => {
+  Promise.resolve().then(() => {
+    promiseSawDomain = process.domain === d;
+    throw new Error('promise boom');
+  });
+});
+d.run(() => {
+  Promise.reject(new Error('rejection boom'));
+});
+d.run(async () => {
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  asyncSawDomain = process.domain === d;
+  throw new Error('async boom');
+});
+setTimeout(() => {
+  assert.equal(timerSawDomain, true);
+  assert.equal(promiseSawDomain, true);
+  assert.equal(asyncSawDomain, true);
+  assert.ok(errors.includes('timer boom'));
+  assert.ok(errors.includes('promise boom'));
+  assert.ok(errors.includes('rejection boom'));
+  assert.ok(errors.includes('async boom'));
+  assert.equal(process.domain, null);
+  console.log('domain async ok');
+}, 60);
+",
+        )],
+        capabilities: &["assert", "domain"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::async-hooks-destroy-deferred",
+        directory: "async-hooks-destroy-deferred",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const { AsyncResource, createHook } = require('node:async_hooks');
+const order = [];
+let sync = true;
+let resourceDestroyed = false;
+let timerDestroyed = false;
+const timerIds = new WeakMap();
+let resource;
+const hook = createHook({
+  init(asyncId, type, _triggerAsyncId, handle) {
+    if (type === 'Timeout') timerIds.set(handle, asyncId);
+  },
+  destroy(asyncId) {
+    if (resource !== undefined && asyncId === resource.asyncId()) {
+      assert.equal(sync, false);
+      resourceDestroyed = true;
+      order.push('resource');
+    }
+    if (asyncId === timerIds.get(timer)) {
+      assert.equal(sync, false);
+      timerDestroyed = true;
+      order.push('timer');
+    }
+  },
+}).enable();
+const timer = setTimeout(() => {}, 1000);
+const timerId = timerIds.get(timer);
+assert.equal(typeof timerId, 'number');
+resource = new AsyncResource('DeferredDestroy');
+resource.emitDestroy();
+clearTimeout(timer);
+assert.equal(resourceDestroyed, false);
+assert.equal(timerDestroyed, false);
+sync = false;
+queueMicrotask(() => order.push('microtask'));
+Promise.resolve().then(() => order.push('promise'));
+setImmediate(() => {
+  assert.equal(resourceDestroyed, true);
+  assert.equal(timerDestroyed, true);
+  assert.ok(order.indexOf('microtask') < order.indexOf('resource'));
+  assert.ok(order.indexOf('promise') < order.indexOf('resource'));
+  assert.ok(order.includes('timer'));
+  hook.disable();
+  console.log('async hooks destroy deferred ok');
+});
+",
+        )],
+        capabilities: &["assert", "async_hooks"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::crypto-cipher-streaming",
+        directory: "crypto-cipher-streaming",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const { Readable, Writable, pipeline } = require('node:stream');
+const { promisify } = require('node:util');
+const pipelineAsync = promisify(pipeline);
+
+function collect(stream) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+(async () => {
+  const key = Buffer.alloc(16, 0x11);
+  const iv = Buffer.alloc(16, 0x22);
+  const plaintext = Buffer.from(
+    Array.from({ length: 101 }, (_, index) => (index * 31) & 0xff),
+  );
+
+  // CBC encryption flushes complete blocks from update() and pads in final().
+  const oneShot = crypto.createCipheriv('aes-128-cbc', key, iv);
+  const expected = Buffer.concat([oneShot.update(plaintext), oneShot.final()]);
+  const cipher = crypto.createCipheriv('aes-128-cbc', key, iv);
+  assert.equal(cipher.update(plaintext.subarray(0, 5)).length, 0);
+  const second = cipher.update(plaintext.subarray(5, 25));
+  assert.equal(second.length, 16);
+  assert.equal(cipher.update(Buffer.alloc(0)).length, 0);
+  const remainder = Buffer.concat([
+    second,
+    cipher.update(plaintext.subarray(25)),
+    cipher.final(),
+  ]);
+  assert.ok(remainder.equals(expected));
+
+  // CBC decryption holds the last complete block for unpadding.
+  const short = Buffer.alloc(22, 7);
+  const shortCipher = crypto.createCipheriv('aes-128-cbc', key, iv);
+  const shortCiphertext = Buffer.concat([shortCipher.update(short), shortCipher.final()]);
+  assert.equal(shortCiphertext.length, 32);
+  const decipher = crypto.createDecipheriv('aes-128-cbc', key, iv);
+  assert.equal(decipher.update(shortCiphertext.subarray(0, 16)).length, 0);
+  const decryptedFirst = decipher.update(shortCiphertext.subarray(16));
+  assert.equal(decryptedFirst.length, 16);
+  const decryptedLast = decipher.final();
+  assert.equal(decryptedLast.length, 6);
+  assert.ok(Buffer.concat([decryptedFirst, decryptedLast]).equals(short));
+
+  // Disabled padding emits aligned blocks immediately and rejects leftovers.
+  const aligned = Buffer.alloc(32, 9);
+  const noPadEnc = crypto.createCipheriv('aes-128-cbc', key, iv);
+  noPadEnc.setAutoPadding(false);
+  const alignedFirst = noPadEnc.update(aligned.subarray(0, 17));
+  assert.equal(alignedFirst.length, 16);
+  const alignedRest = Buffer.concat([
+    alignedFirst,
+    noPadEnc.update(aligned.subarray(17)),
+    noPadEnc.final(),
+  ]);
+  assert.equal(alignedRest.length, 32);
+  const noPadDec = crypto.createDecipheriv('aes-128-cbc', key, iv);
+  noPadDec.setAutoPadding(false);
+  const noPadPlain = Buffer.concat([
+    noPadDec.update(alignedRest.subarray(0, 16)),
+    noPadDec.update(alignedRest.subarray(16)),
+    noPadDec.final(),
+  ]);
+  assert.ok(noPadPlain.equals(aligned));
+  const badNoPad = crypto.createDecipheriv('aes-128-cbc', key, iv);
+  badNoPad.setAutoPadding(false);
+  badNoPad.update(alignedRest.subarray(0, 31));
+  assert.throws(() => badNoPad.final(), { code: 'ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH' });
+
+  // CTR is a stream cipher and emits output for every update().
+  const ctr = crypto.createCipheriv('aes-128-ctr', key, iv);
+  assert.equal(ctr.update(plaintext.subarray(0, 5)).length, 5);
+  assert.equal(ctr.update(plaintext.subarray(5, 25)).length, 20);
+  const ctrCiphertext = Buffer.concat([
+    ctr.update(plaintext.subarray(25)),
+    ctr.final(),
+  ]);
+  const ctrFull = crypto.createCipheriv('aes-128-ctr', key, iv);
+  const ctrExpected = Buffer.concat([ctrFull.update(plaintext), ctrFull.final()]);
+  assert.equal(ctrCiphertext.length, 101 - 25);
+  assert.equal(ctrExpected.length, 101);
+
+  // GCM streams ciphertext per update and authenticates at final().
+  const gcmKey = Buffer.alloc(16, 0x33);
+  const gcmIv = Buffer.alloc(12, 0x44);
+  const gcm = crypto.createCipheriv('aes-128-gcm', gcmKey, gcmIv);
+  gcm.setAAD(Buffer.from('header'));
+  const gcmPart1 = gcm.update(plaintext.subarray(0, 37));
+  const gcmPart2 = gcm.update(plaintext.subarray(37));
+  assert.equal(gcmPart1.length, 37);
+  assert.equal(gcmPart2.length, plaintext.length - 37);
+  assert.equal(gcm.final().length, 0);
+  const tag = gcm.getAuthTag();
+  assert.equal(tag.length, 16);
+  const gcmOne = crypto.createCipheriv('aes-128-gcm', gcmKey, gcmIv);
+  gcmOne.setAAD(Buffer.from('header'));
+  const gcmExpected = Buffer.concat([gcmOne.update(plaintext), gcmOne.final()]);
+  assert.ok(gcmExpected.equals(Buffer.concat([gcmPart1, gcmPart2])));
+  assert.ok(gcmOne.getAuthTag().equals(tag));
+
+  const gcmDec = crypto.createDecipheriv('aes-128-gcm', gcmKey, gcmIv);
+  gcmDec.setAAD(Buffer.from('header'));
+  const gcmDecPart = gcmDec.update(Buffer.concat([gcmPart1, gcmPart2]));
+  assert.ok(gcmDecPart.equals(plaintext));
+  gcmDec.setAuthTag(tag);
+  assert.equal(gcmDec.final().length, 0);
+
+  const gcmDec2 = crypto.createDecipheriv('aes-128-gcm', gcmKey, gcmIv);
+  gcmDec2.setAAD(Buffer.from('header'));
+  gcmDec2.setAuthTag(tag);
+  const gcmDecOut = Buffer.concat([
+    gcmDec2.update(gcmPart1),
+    gcmDec2.update(gcmPart2),
+  ]);
+  assert.ok(gcmDecOut.equals(plaintext));
+  assert.equal(gcmDec2.final().length, 0);
+
+  const tamperedTag = Buffer.from(tag);
+  tamperedTag[0] ^= 1;
+  const badGcm = crypto.createDecipheriv('aes-128-gcm', gcmKey, gcmIv);
+  badGcm.setAAD(Buffer.from('header'));
+  badGcm.update(Buffer.concat([gcmPart1, gcmPart2]));
+  badGcm.setAuthTag(tamperedTag);
+  assert.throws(() => badGcm.final(), { code: 'ERR_CRYPTO_INVALID_AUTH_TAG' });
+
+  const missingTag = crypto.createDecipheriv('aes-128-gcm', gcmKey, gcmIv);
+  missingTag.setAAD(Buffer.from('header'));
+  missingTag.update(Buffer.concat([gcmPart1, gcmPart2]));
+  assert.throws(() => missingTag.final(), { code: 'ERR_CRYPTO_INVALID_AUTH_TAG' });
+
+  // State errors and padding failures.
+  let finalized = crypto.createCipheriv('aes-128-cbc', key, iv);
+  finalized.update(Buffer.alloc(16));
+  finalized.final();
+  assert.throws(() => finalized.update(Buffer.alloc(1)), /Trying to add data in unsupported state/);
+  assert.throws(() => finalized.final(), { code: 'ERR_CRYPTO_INVALID_STATE' });
+  assert.throws(() => finalized.getAuthTag(), { code: 'ERR_CRYPTO_INVALID_STATE' });
+
+  const wrongPadding = Buffer.from(shortCiphertext);
+  wrongPadding[wrongPadding.length - 1] ^= 1;
+  const badPadding = crypto.createDecipheriv('aes-128-cbc', key, iv);
+  badPadding.update(wrongPadding);
+  assert.throws(() => badPadding.final());
+
+  // Transform streams encrypt/decrypt incrementally with empty writes.
+  const streamPlain = Buffer.alloc(128 * 1024);
+  for (let index = 0; index < streamPlain.length; index += 1) streamPlain[index] = index & 0xff;
+  const encryptStream = crypto.createCipheriv('aes-256-ctr', Buffer.alloc(32, 5), iv);
+  const encryptOutput = collect(encryptStream);
+  encryptStream.write(streamPlain.subarray(0, 32 * 1024));
+  await tick();
+  assert.ok(encryptStream.readableLength > 0 || encryptStream.readableFlowing);
+  encryptStream.write(Buffer.alloc(0));
+  for (let offset = 32 * 1024; offset < streamPlain.length; offset += 4096) {
+    encryptStream.write(streamPlain.subarray(offset, offset + 4096));
+  }
+  encryptStream.end();
+  const encrypted = await encryptOutput;
+  assert.equal(encrypted.length, streamPlain.length);
+
+  const decryptStream = crypto.createDecipheriv('aes-256-ctr', Buffer.alloc(32, 5), iv);
+  const decryptOutput = collect(decryptStream);
+  decryptStream.write(encrypted.subarray(0, 1000));
+  await tick();
+  decryptStream.write(Buffer.alloc(0));
+  for (let offset = 1000; offset < encrypted.length; offset += 2048) {
+    decryptStream.write(encrypted.subarray(offset, offset + 2048));
+  }
+  decryptStream.end();
+  const decrypted = await decryptOutput;
+  assert.ok(decrypted.equals(streamPlain));
+
+  // Empty plaintext through CBC encrypts and decrypts as one padding block.
+  const emptyEnc = crypto.createCipheriv('aes-128-cbc', key, iv);
+  const emptyEncOut = collect(emptyEnc);
+  emptyEnc.write(Buffer.alloc(0));
+  emptyEnc.end();
+  const paddingBlock = await emptyEncOut;
+  assert.equal(paddingBlock.length, 16);
+  const emptyDec = crypto.createDecipheriv('aes-128-cbc', key, iv);
+  const emptyDecOut = collect(emptyDec);
+  emptyDec.end(paddingBlock);
+  assert.equal((await emptyDecOut).length, 0);
+
+  // Large gzip-style streaming pipeline over cipher streams preserves data.
+  const large = Buffer.alloc(512 * 1024);
+  for (let index = 0; index < large.length; index += 1) large[index] = (index * 17) & 0xff;
+  const chunks = [];
+  for (let offset = 0; offset < large.length; offset += 8192) {
+    chunks.push(large.subarray(offset, offset + 8192));
+  }
+  const encryptedLarge = await new Promise((resolve, reject) => {
+    const out = [];
+    const source = Readable.from(chunks);
+    const c = crypto.createCipheriv('aes-256-gcm', Buffer.alloc(32, 9), gcmIv);
+    c.on('data', (chunk) => out.push(Buffer.from(chunk)));
+    c.on('error', reject);
+    c.on('end', () => resolve({ body: Buffer.concat(out), tag: c.getAuthTag() }));
+    source.pipe(c);
+  });
+  assert.equal(encryptedLarge.body.length, large.length);
+  const decryptedLarge = await new Promise((resolve, reject) => {
+    const out = [];
+    const d = crypto.createDecipheriv('aes-256-gcm', Buffer.alloc(32, 9), gcmIv);
+    d.setAuthTag(encryptedLarge.tag);
+    d.on('data', (chunk) => out.push(Buffer.from(chunk)));
+    d.on('error', reject);
+    d.on('end', () => resolve(Buffer.concat(out)));
+    Readable.from([
+      encryptedLarge.body.subarray(0, 10000),
+      encryptedLarge.body.subarray(10000),
+    ]).pipe(d);
+  });
+  assert.ok(decryptedLarge.equals(large));
+
+  // Stream final errors are surfaced on the error event.
+  const authError = await new Promise((resolve) => {
+    const d = crypto.createDecipheriv('aes-128-gcm', gcmKey, gcmIv);
+    d.setAAD(Buffer.from('header'));
+    d.on('error', (error) => resolve(error));
+    d.end(Buffer.concat([gcmPart1, gcmPart2]));
+  });
+  assert.equal(authError.code, 'ERR_CRYPTO_INVALID_AUTH_TAG');
+
+  console.log('crypto cipher streaming ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+        )],
+        capabilities: &["assert", "crypto", "stream", "util"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::crypto-format-support",
+        directory: "crypto-format-support",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+
+const PSS_PRIVATE_PEM = `-----BEGIN PRIVATE KEY-----
+MIICpgIBADA8BgkqhkiG9w0BAQowL6APMA0GCWCGSAFlAwQCAgUAoRwwGgYJKoZI
+hvcNAQEIMA0GCWCGSAFlAwQCAgUABIICYTCCAl0CAQACgYEAzfIKAVjsji8/qQ4i
+Rgce99sgFK4b3aGQUiCBVVr6HPqmqJndl2zSqlRc4fgqEGPNmFe2mt2/hwcl7iOs
+ahGyZ4kRnDRKzBO2rE3OvbJLrBPJCr6Y3+NMAvkYBIhaTZ2ZvtmK0UGvB3mVMdom
+7G73sLcsd3WhbsugAkWHGKm/RfMCAwEAAQKBgDpJ+CT7ezCfFOCPXIn/d/dk8MaJ
+pN9s3AEyrAhxkHrlQohTzFEQfuuwpv1aFOXAqa8lnExm2M+p6UVmmWUIDzsWoAxb
+7/vPp8WyspjBgnv+p7Q/U2TdRsuWrmaQL1icHhiQOkj8tz6ZTEROJ+5FKtW+aoLC
+Ka/uMsT0pTaLleOBAkEA6x37g8cpb/7FJqSUG0AJSQVn3h/oUfOANcaOgnBJeAXv
+QokYRPa+Qn9fM4WPHw0nbsXlFQqcAJFfHq6eXqIQwQJBAOA8wsrs1QhyJXkc1oTE
+7MroCBTMUv3z5rueA2xHjOItDQriZ49CObj/osg/O0NXfBzoyNPvIvPfKKVVAQnC
+T7MCQAacoj0Tdbvbi0nJ6QxXIau3BjO96/eaBGn+unU6mSZR7GePmWofEjymflPh
+lqPF5+z6jbWoxbhSXj1rpbJ9lkECQQCbVnw6x0Xsy+ZZuDiDUUgYaBTxE3qKomO8
+pQIKCKb4J+1ZFO5Yt6/1EGJcBjGvvPMls70r1AWKm5U0s2Y8tHcxAkEAn8OmBZ76
+JoB9Lyd8N8dYQFmTYpOmsTK/CmjUzoNdkGNm0ztNaYUeo72UIbriJIRsikk8E+UB
+o9BkCJ9Muv2PHw==
+-----END PRIVATE KEY-----
+`;
+const PSS_PUBLIC_PEM = `-----BEGIN PUBLIC KEY-----
+MIHOMDwGCSqGSIb3DQEBCjAvoA8wDQYJYIZIAWUDBAICBQChHDAaBgkqhkiG9w0B
+AQgwDQYJYIZIAWUDBAICBQADgY0AMIGJAoGBAM3yCgFY7I4vP6kOIkYHHvfbIBSu
+G92hkFIggVVa+hz6pqiZ3Zds0qpUXOH4KhBjzZhXtprdv4cHJe4jrGoRsmeJEZw0
+SswTtqxNzr2yS6wTyQq+mN/jTAL5GASIWk2dmb7ZitFBrwd5lTHaJuxu97C3LHd1
+oW7LoAJFhxipv0XzAgMBAAE=
+-----END PUBLIC KEY-----
+`;
+const pssPrivate = crypto.createPrivateKey(PSS_PRIVATE_PEM);
+assert.equal(pssPrivate.asymmetricKeyType, 'rsa-pss');
+assert.deepEqual(pssPrivate.asymmetricKeyDetails, {
+  modulusLength: 1024,
+  publicExponent: 65537n,
+  hashAlgorithm: 'sha384',
+  mgf1HashAlgorithm: 'sha384',
+  saltLength: 20,
+});
+assert.equal(pssPrivate.export({ format: 'pem', type: 'pkcs8' }), PSS_PRIVATE_PEM);
+const pssPublic = crypto.createPublicKey(PSS_PUBLIC_PEM);
+assert.equal(pssPublic.asymmetricKeyType, 'rsa-pss');
+assert.deepEqual(pssPublic.asymmetricKeyDetails, {
+  modulusLength: 1024,
+  publicExponent: 65537n,
+  hashAlgorithm: 'sha384',
+  mgf1HashAlgorithm: 'sha384',
+  saltLength: 20,
+});
+assert.equal(pssPublic.export({ format: 'pem', type: 'spki' }), PSS_PUBLIC_PEM);
+const pssPrivateDer = pssPrivate.export({ format: 'der', type: 'pkcs8' });
+const pssPublicDer = pssPublic.export({ format: 'der', type: 'spki' });
+assert.ok(pssPrivateDer.includes(Buffer.from('06092a864886f70d01010a', 'hex')));
+assert.ok(pssPublicDer.includes(Buffer.from('06092a864886f70d01010a', 'hex')));
+assert.ok(crypto.createPrivateKey({
+  key: pssPrivateDer, format: 'der', type: 'pkcs8',
+}).export({ format: 'der', type: 'pkcs8' }).equals(pssPrivateDer));
+assert.ok(crypto.createPublicKey({
+  key: pssPublicDer, format: 'der', type: 'spki',
+}).export({ format: 'der', type: 'spki' }).equals(pssPublicDer));
+const pssData = Buffer.from('preserve rsa pss parameters');
+const generatedPss = crypto.generateKeyPairSync('rsa-pss', { modulusLength: 2048 });
+assert.deepEqual(generatedPss.privateKey.asymmetricKeyDetails, {
+  modulusLength: 2048,
+  publicExponent: 65537n,
+});
+for (const type of ['pkcs8', 'spki']) {
+  const key = type === 'pkcs8' ? generatedPss.privateKey : generatedPss.publicKey;
+  const der = key.export({ format: 'der', type });
+  assert.ok(der.includes(Buffer.from('06092a864886f70d01010a', 'hex')));
+  const imported = type === 'pkcs8'
+    ? crypto.createPrivateKey({ key: der, format: 'der', type: 'pkcs8' })
+    : crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+  assert.equal(imported.asymmetricKeyType, 'rsa-pss');
+  assert.ok(imported.export({ format: 'der', type }).equals(der));
+}
+const generatedPssSig = crypto.sign('sha256', pssData, generatedPss.privateKey);
+assert.equal(crypto.verify('sha256', pssData, generatedPss.publicKey, generatedPssSig), true);
+
+const ENCRYPTED_RSA_PKCS1 = `-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-256-CBC,836C05783564529CFFA5F957CD1F45AE
+
+O1jip6KhfHYZ6y50mdwTsbQsQ+2ePBAETj/c5LvrhoyOmtI75IQuYBbw5IXLi5rS
+CDagejO70oUIaOxW4OoozldxyO3QnS2m1QEzJB6RWIGY6qEXc8NgN032+DROcn6j
+Uj20pF7Oe/zyT33wMR+yJdVM8PkoPwBrnslCFPLUGJpwakzCQfCW8EgX3J90C2ZN
+xY+i+M3ODyNqRj25XK8Jy5xOUdU0/KWv7661fv+tiB4uNYqVGNjyOjWEEidVL9cn
+5uSUiIF7+DY7tV97LMOI4Wn3R8gHcNLOEm/R1cdnQwNnmhM+vAbzPKUMJJj22Tq0
+FTr/wJvhDNVYVZECSxVw9uPtIVuSqIvn8rIrQfzcbZxVbgS147AdBBIJhA2XEUpM
+T54nAU913JrrzOyl0Nv5rhnbIlahe4yce0rm8/YSVbWICZpEI2Y03nj5GzpKhuJy
+2BoX1++JuytYxFGjKyy4XBOmURbAAT+TJohSM/P9e8apZLLe5D67EKlm/J33tM5f
+rfZP+ziwHUCVM5slSuusDp5eUHrKxAkkFB/jl3ijBWb9xvwuoN/gHGRJHFbkFuWF
+1quI60mSxOiU4oPP2oViGDLlmhiCab5PlNKdNkcamsiw/Y1YIutwqr+qaGiBHtb5
+2tJR3QLEWd+Vh4CfnUzcAYuqWpgK3wliSwcqXFY2E+RwpZlnd7GMvaKXRDgO33LZ
+7AgIPBaqHJCJuGLX3jSI2Z/lTZ92i62066vsN0Yfrm38qdSdEgChYJdAH87z7/9C
+/+CFLgn3V1lUFa2RmkWlnWHb3kR+wNMqgs8CeygcG9o=
+-----END RSA PRIVATE KEY-----
+`;
+const ENCRYPTED_EC_SEC1 = `-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,9914C60D8C9B5ACBB5DFB9FFE0F4D0F4
+
+hjYfDpk5BbZ7I89RTxjPCrzajdZF8ipETcUxPaPAHow1JAHM5ZSITZInfzVjJe2R
+TLTds8rFigh4ltvZuPGNuKnlVhAU/91WLitN2XJEkw8zuOIjzx+0W+Urz5AixDmp
+yNriv/iTBasR4dTW1TGCSCDcLgn2xb+W6vbJqZI6Tc0=
+-----END EC PRIVATE KEY-----
+`;
+const legacyRsa = crypto.createPrivateKey({ key: ENCRYPTED_RSA_PKCS1, format: 'pem', passphrase: 'secret' });
+assert.equal(legacyRsa.asymmetricKeyType, 'rsa');
+assert.equal(legacyRsa.asymmetricKeyDetails.modulusLength, 1024);
+assert.throws(() => crypto.createPrivateKey({
+  key: ENCRYPTED_RSA_PKCS1, format: 'pem', passphrase: 'wrong',
+}));
+const legacyEc = crypto.createPrivateKey({ key: ENCRYPTED_EC_SEC1, format: 'pem', passphrase: 'secret' });
+assert.equal(legacyEc.asymmetricKeyType, 'ec');
+assert.equal(legacyEc.asymmetricKeyDetails.namedCurve, 'prime256v1');
+assert.throws(() => crypto.createPrivateKey({
+  key: ENCRYPTED_EC_SEC1, format: 'pem', passphrase: 'wrong',
+}));
+
+const rsaPair = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 });
+const rsaPkcs8 = rsaPair.privateKey.export({ format: 'der', type: 'pkcs8' });
+for (const [cipherName, type, key, label] of [
+  ['aes-128-cbc', 'pkcs1', rsaPair.privateKey, 'RSA PRIVATE KEY'],
+  ['aes-192-cbc', 'pkcs1', rsaPair.privateKey, 'RSA PRIVATE KEY'],
+  ['aes-256-cbc', 'pkcs1', rsaPair.privateKey, 'RSA PRIVATE KEY'],
+]) {
+  const pem = key.export({ format: 'pem', type, cipher: cipherName, passphrase: 'pass' });
+  assert.ok(pem.startsWith(`-----BEGIN ${label}-----\n`));
+  assert.ok(pem.includes('Proc-Type: 4,ENCRYPTED'));
+  assert.ok(pem.includes(`DEK-Info: ${cipherName.toUpperCase()},`));
+  const roundTrip = crypto.createPrivateKey({ key: pem, format: 'pem', passphrase: 'pass' });
+  assert.ok(roundTrip.export({ format: 'der', type: 'pkcs8' }).equals(rsaPkcs8));
+  assert.throws(() => crypto.createPrivateKey({ key: pem, format: 'pem', passphrase: 'nope' }));
+}
+assert.throws(() => rsaPair.privateKey.export({
+  format: 'pem', type: 'pkcs1', cipher: 'aes-256-ctr', passphrase: 'pass',
+}), { code: 'ERR_CRYPTO_UNKNOWN_CIPHER' });
+
+const ecPair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const ecPkcs8 = ecPair.privateKey.export({ format: 'der', type: 'pkcs8' });
+const encryptedSec1 = ecPair.privateKey.export({
+  format: 'pem', type: 'sec1', cipher: 'aes-256-cbc', passphrase: 'pass',
+});
+assert.ok(encryptedSec1.includes('DEK-Info: AES-256-CBC,'));
+const ecRoundTrip = crypto.createPrivateKey({ key: encryptedSec1, format: 'pem', passphrase: 'pass' });
+assert.ok(ecRoundTrip.export({ format: 'der', type: 'pkcs8' }).equals(ecPkcs8));
+assert.throws(() => crypto.createPrivateKey({
+  key: encryptedSec1, format: 'pem', passphrase: 'nope',
+}));
+
+for (const [curve, keyName] of [
+  ['prime256v1', 'prime256v1'],
+  ['secp384r1', 'secp384r1'],
+  ['secp521r1', 'secp521r1'],
+  ['secp256k1', 'secp256k1'],
+]) {
+  const pair = crypto.generateKeyPairSync('ec', { namedCurve: curve, paramEncoding: 'explicit' });
+  assert.equal(pair.privateKey.asymmetricKeyDetails.namedCurve, keyName);
+  assert.equal(pair.publicKey.asymmetricKeyDetails.namedCurve, keyName);
+  const pkcs8Der = pair.privateKey.export({ format: 'der', type: 'pkcs8' });
+  const spkiDer = pair.publicKey.export({ format: 'der', type: 'spki' });
+  const sec1Der = pair.privateKey.export({ format: 'der', type: 'sec1' });
+  for (const der of [pkcs8Der, spkiDer, sec1Der]) {
+    assert.ok(der.includes(Buffer.from('2a8648ce3d0101', 'hex')));
+  }
+  const importedPrivate = crypto.createPrivateKey({ key: pkcs8Der, format: 'der', type: 'pkcs8' });
+  const importedPublic = crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
+  assert.equal(importedPrivate.asymmetricKeyDetails.namedCurve, keyName);
+  assert.equal(importedPublic.asymmetricKeyDetails.namedCurve, keyName);
+  assert.ok(importedPrivate.export({ format: 'der', type: 'pkcs8' }).equals(pkcs8Der));
+  assert.ok(importedPublic.export({ format: 'der', type: 'spki' }).equals(spkiDer));
+  const importedSec1 = crypto.createPrivateKey({ key: sec1Der, format: 'der', type: 'sec1' });
+  assert.equal(importedSec1.asymmetricKeyDetails.namedCurve, keyName);
+  assert.equal(importedSec1.export({ format: 'pem', type: 'sec1' }).includes('BEGIN EC PRIVATE KEY'), true);
+  const jwk = importedPrivate.export({ format: 'jwk' });
+  assert.equal(jwk.kty, 'EC');
+  if (curve === 'prime256v1' || curve === 'secp384r1') {
+    const digest = curve === 'prime256v1' ? 'sha256' : 'sha384';
+    const message = Buffer.from('explicit parameter signing');
+    const signature = crypto.sign(digest, message, importedPrivate);
+    assert.equal(crypto.verify(digest, message, importedPublic, signature), true);
+  }
+}
+assert.throws(
+  () => crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1', paramEncoding: 'custom' }),
+  { code: 'ERR_INVALID_ARG_VALUE' },
+);
+assert.throws(
+  () => crypto.generateKeyPairSync('ec', { namedCurve: 'not-a-curve', paramEncoding: 'explicit' }),
+  { code: 'ERR_CRYPTO_INVALID_CURVE' },
+);
+
+console.log('crypto format support ok');
+",
+        )],
+        capabilities: &["assert", "crypto"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::zlib-streaming",
+        directory: "zlib-streaming",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const zlib = require('node:zlib');
+const { Readable, Writable, pipeline } = require('node:stream');
+const { promisify } = require('node:util');
+const pipelineAsync = promisify(pipeline);
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+function collect(stream) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+async function streamRoundTrip(compressFactory, decompressFactory, input, chunkSize = 4096) {
+  const compressor = compressFactory();
+  const compressedPromise = collect(compressor);
+  for (let offset = 0; offset < input.length; offset += chunkSize) {
+    compressor.write(input.subarray(offset, offset + chunkSize));
+    if (offset % (chunkSize * 8) === 0) await tick();
+  }
+  compressor.write(Buffer.alloc(0));
+  compressor.end();
+  const compressed = await compressedPromise;
+  assert.ok(compressed.length > 0);
+
+  const decompressor = decompressFactory();
+  const decompressedPromise = collect(decompressor);
+  for (let offset = 0; offset < compressed.length; offset += 7) {
+    decompressor.write(compressed.subarray(offset, offset + 7));
+  }
+  decompressor.end();
+  const decompressed = await decompressedPromise;
+  assert.ok(decompressed.equals(input));
+  return { compressed, decompressed };
+}
+
+(async () => {
+  // Incremental compression with an explicit sync flush emits before end.
+  const payload = Buffer.alloc(96 * 1024);
+  for (let index = 0; index < payload.length; index += 1) {
+    payload[index] = (index * 13 + (index >> 7)) & 0xff;
+  }
+  const gzip = zlib.createGzip({ flush: zlib.constants.Z_SYNC_FLUSH });
+  const gzipChunks = [];
+  let firstGzipChunk;
+  const firstGzipData = new Promise((resolve) => { firstGzipChunk = resolve; });
+  gzip.on('data', (chunk) => {
+    gzipChunks.push(Buffer.from(chunk));
+    firstGzipChunk();
+  });
+  gzip.write(payload.subarray(0, 32 * 1024));
+  await firstGzipData;
+  assert.ok(gzipChunks.length > 0, 'gzip should emit output before end');
+  gzip.end(Buffer.concat([payload.subarray(32 * 1024, 64 * 1024), payload.subarray(64 * 1024)]));
+  const compressed = await new Promise((resolve, reject) => {
+    gzip.on('end', () => resolve(Buffer.concat(gzipChunks)));
+    gzip.on('error', reject);
+  });
+  assert.ok(zlib.gunzipSync(compressed).equals(payload));
+
+  // Large single-write decompression streams 16 KiB chunks before end.
+  const decompressor = zlib.createGunzip();
+  const outChunks = [];
+  let secondChunk;
+  const secondChunkSeen = new Promise((resolve) => { secondChunk = resolve; });
+  decompressor.on('data', (chunk) => {
+    outChunks.push(Buffer.from(chunk));
+    if (outChunks.length >= 2) secondChunk();
+  });
+  decompressor.write(compressed);
+  await secondChunkSeen;
+  assert.ok(outChunks.length > 1, 'gunzip should chunk large output incrementally');
+  assert.ok(Buffer.concat(outChunks).length > 0);
+  decompressor.end();
+  const restored = await new Promise((resolve, reject) => {
+    decompressor.on('end', () => resolve(Buffer.concat(outChunks)));
+    decompressor.on('error', reject);
+  });
+  assert.ok(restored.equals(payload));
+
+  // Empty writes and empty streams still produce valid compressed data.
+  const emptyGzip = zlib.createGzip();
+  const emptyPromise = collect(emptyGzip);
+  emptyGzip.write(Buffer.alloc(0));
+  emptyGzip.write(Buffer.alloc(0));
+  emptyGzip.end();
+  const emptyCompressed = await emptyPromise;
+  assert.equal(zlib.gunzipSync(emptyCompressed).length, 0);
+
+  // Public flush() drives a flush through the transform pipeline.
+  const flushing = zlib.createGzip();
+  const flushChunks = [];
+  flushing.on('data', (chunk) => flushChunks.push(Buffer.from(chunk)));
+  flushing.write(Buffer.from('flushed streaming payload '.repeat(1000)));
+  await new Promise((resolve, reject) => {
+    flushing.on('error', reject);
+    flushing.flush(resolve);
+  });
+  assert.ok(flushChunks.length > 0, 'flush() should emit compressed output');
+  await new Promise((resolve, reject) => {
+    flushing.on('end', resolve);
+    flushing.on('error', reject);
+    flushing.end();
+  });
+  assert.equal(
+    zlib.gunzipSync(Buffer.concat(flushChunks)).toString(),
+    'flushed streaming payload '.repeat(1000),
+  );
+
+  // Output backpressure keeps the readable buffer bounded while paused.
+  const paused = zlib.createGunzip();
+  const pauseInput = zlib.gzipSync(Buffer.alloc(512 * 1024, 65));
+  paused.pause();
+  paused.write(pauseInput);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(paused.readableLength <= 128 * 1024, 'paused readable buffer should be bounded');
+  const pausedOutput = collect(paused);
+  paused.resume();
+  paused.end();
+  assert.equal((await pausedOutput).length, 512 * 1024);
+
+  const emptyPayload = Buffer.alloc(0);
+  await streamRoundTrip(() => zlib.createDeflate(), () => zlib.createInflate(), emptyPayload);
+  await streamRoundTrip(
+    () => zlib.createDeflateRaw(),
+    () => zlib.createInflateRaw(),
+    Buffer.from('deflate raw streaming payload '.repeat(1000)),
+  );
+  await streamRoundTrip(
+    () => zlib.createGzip(),
+    () => zlib.createGunzip(),
+    Buffer.from('gzip streaming payload '.repeat(2000)),
+  );
+  await streamRoundTrip(
+    () => zlib.createDeflate(),
+    () => zlib.createInflate(),
+    Buffer.from('deflate streaming payload '.repeat(2000)),
+  );
+  await streamRoundTrip(
+    () => zlib.createGzip(),
+    () => zlib.createUnzip(),
+    Buffer.from('unzip streaming payload '.repeat(2000)),
+  );
+  await streamRoundTrip(
+    () => zlib.createBrotliCompress({ params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } }),
+    () => zlib.createBrotliDecompress(),
+    Buffer.from('brotli streaming payload '.repeat(1000)),
+  );
+  await streamRoundTrip(
+    () => zlib.createZstdCompress(),
+    () => zlib.createZstdDecompress(),
+    Buffer.from('zstd streaming payload '.repeat(1000)),
+  );
+
+  // Backpressure with a slow consumer preserves every byte.
+  const large = Buffer.alloc(256 * 1024);
+  for (let index = 0; index < large.length; index += 1) large[index] = (index * 7) & 0xff;
+  const largeCompressed = zlib.gzipSync(large);
+  const slowInput = new Readable({
+    read() {},
+  });
+  const gunzip = zlib.createGunzip();
+  const received = [];
+  const slowSink = new Writable({
+    highWaterMark: 1024,
+    write(chunk, _encoding, callback) {
+      received.push(Buffer.from(chunk));
+      setImmediate(callback);
+    },
+  });
+  const pipelineDone = pipelineAsync(slowInput, gunzip, slowSink);
+  for (let offset = 0; offset < largeCompressed.length; offset += 64) {
+    slowInput.push(largeCompressed.subarray(offset, offset + 64));
+    if (offset % (64 * 8) === 0) await tick();
+  }
+  slowInput.push(null);
+  await pipelineDone;
+  assert.ok(Buffer.concat(received).equals(large));
+
+  // Errors are delivered as stream errors.
+  const badDataError = await new Promise((resolve) => {
+    const bad = zlib.createGunzip();
+    bad.on('error', (error) => resolve(error));
+    bad.on('data', () => {});
+    bad.end(Buffer.from('this is not a gzip stream'));
+  });
+  assert.ok(badDataError instanceof Error);
+
+  const truncatedError = await new Promise((resolve) => {
+    const truncated = zlib.createGunzip();
+    truncated.on('error', (error) => resolve(error));
+    truncated.on('data', () => {});
+    truncated.end(largeCompressed.subarray(0, largeCompressed.length - 8));
+  });
+  assert.ok(truncatedError instanceof Error);
+
+  // Sync _processChunk keeps working incrementally across small chunks.
+  const handle = new zlib.Gunzip();
+  const syncChunks = [];
+  for (let offset = 0; offset < largeCompressed.length; offset += 13) {
+    syncChunks.push(handle._processChunk(
+      largeCompressed.subarray(offset, offset + 13),
+      zlib.constants.Z_SYNC_FLUSH,
+    ));
+  }
+  assert.ok(Buffer.concat(syncChunks).equals(large));
+  handle.close();
+
+  console.log('zlib streaming ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+        )],
+        capabilities: &["assert", "stream", "util", "zlib"],
+        error: None,
+    },
 ];
 /// Packed startup cases whose source is generated because the payload is large.
 struct StartupTest {
@@ -5169,7 +7465,7 @@ const STARTUP_TESTS: &[StartupTest] = &[
         name: "packed::minified-cold-startup",
         directory: "minified-cold-startup",
         source: minified_source,
-        limit: Some(STARTUP_LIMIT),
+        limit: Some(MINIFIED_STARTUP_LIMIT),
     },
 ];
 
@@ -5191,6 +7487,7 @@ pub(super) fn print_list(cli: &super::Cli) {
     stdin::print_list(cli);
     warm_cache::print_list(cli);
     require_extensions::print_list(cli);
+    intl::print_list(cli);
 }
 
 pub(super) fn execute(cli: &super::Cli) -> bool {
@@ -5219,7 +7516,8 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         + signal_count
         + tty_count
         + warm_count
-        + delegate_count;
+        + delegate_count
+        + intl::selected(cli).len();
     if test_count == 0 {
         return true;
     }
@@ -5287,8 +7585,16 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
             &mut failed,
         );
     }
+    run_intl_tests(cli, &mut passed, &mut failed);
     println!("packed test result: {passed} passed; {failed} failed");
     failed == 0
+}
+
+fn run_intl_tests(cli: &super::Cli, passed: &mut usize, failed: &mut usize) {
+    for test in intl::selected(cli) {
+        let started = Instant::now();
+        report(test.name, intl::run_test(test), started, passed, failed);
+    }
 }
 
 #[cfg(unix)]

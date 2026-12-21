@@ -8,6 +8,7 @@ use thinpack_caps::Module;
 use thinpack_link::{KitManifest, Linker, Platform, Target};
 use thinpack_pack::{Backend, TEMPLATE_API};
 
+use crate::secure_cache;
 use crate::templates::{
     ResolvedTemplate, TemplateInfo, TemplateMetadata, inspect, inspect_cached, runtime_binary,
 };
@@ -175,7 +176,7 @@ impl Selection {
     }
 
     fn cached_runtime(&self, runtime: &Path) -> Option<ResolvedTemplate> {
-        if !runtime.is_file() {
+        if !secure_cache::is_private_cache_file(runtime) {
             return None;
         }
         let info = inspect_cached(runtime, Some(&self.info)).ok()?;
@@ -185,20 +186,38 @@ impl Selection {
         })
     }
 
-    pub(crate) fn resolve(&self, root: &Path) -> Result<ResolvedTemplate> {
+    fn prepare_cache_dir(&self, root: &Path) -> Result<PathBuf> {
+        let link_kits = cache_root(root);
+        let kit = link_kits.join(&self.kit_id);
         let cache = self.cache_dir(root);
+        for directory in [root, link_kits.as_path(), kit.as_path(), cache.as_path()] {
+            secure_cache::prepare_private_directory(directory, true).with_context(|| {
+                format!("{}: unsafe runtime cache directory", directory.display())
+            })?;
+        }
+        Ok(cache)
+    }
+
+    pub(crate) fn resolve(&self, root: &Path) -> Result<ResolvedTemplate> {
+        let cache = self.prepare_cache_dir(root)?;
         let runtime = cache.join(runtime_binary());
         if let Some(cached) = self.cached_runtime(&runtime) {
             return Ok(cached);
         }
 
-        fs::create_dir_all(&cache)?;
-        let lock = fs::File::options()
+        let mut lock_options = fs::File::options();
+        lock_options
             .read(true)
             .write(true)
             .create(true)
-            .truncate(false)
-            .open(cache.join("runtime.lock"))?;
+            .truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            lock_options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let lock = lock_options.open(cache.join("runtime.lock"))?;
         lock.lock()?;
         if let Some(cached) = self.cached_runtime(&runtime) {
             return Ok(cached);
@@ -242,9 +261,14 @@ fn cache_root(root: &Path) -> PathBuf {
 }
 
 pub(crate) fn cached_runtimes(root: &Path, hash: Option<u64>) -> impl Iterator<Item = PathBuf> {
-    cached_selections(root, hash)
-        .map(|path| path.join(runtime_binary()))
-        .filter(|path| path.is_file())
+    let owned_root = root.to_path_buf();
+    cached_selections(root, hash).filter_map(move |selection| {
+        if !secure_cache::is_private_cache_descendant(&owned_root, &selection) {
+            return None;
+        }
+        let runtime = selection.join(runtime_binary());
+        secure_cache::is_private_cache_file(&runtime).then_some(runtime)
+    })
 }
 
 pub(crate) fn resolve_artifact(

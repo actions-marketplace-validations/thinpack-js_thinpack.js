@@ -4,7 +4,9 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+#[cfg(unix)]
+use anyhow::anyhow;
+use anyhow::{Context as _, Result, bail};
 use rayon::prelude::*;
 use thinpack_analyze::{Analysis, PayloadFile, PayloadSource, virtual_path};
 use thinpack_caps::Module;
@@ -55,25 +57,6 @@ impl Runtime {
 pub(crate) struct Bundle {
     pub manifest: Manifest,
     pub blob: Vec<u8>,
-}
-
-pub(crate) fn project_root(entry: &Path) -> Result<PathBuf> {
-    let directory = entry
-        .parent()
-        .ok_or_else(|| anyhow!("entry has no parent directory"))?
-        .to_path_buf();
-    let mut node_modules_root = None;
-    for ancestor in directory.ancestors() {
-        if ancestor.join("package.json").is_file() {
-            if !thinpack_resolve::is_under_node_modules(ancestor) {
-                return Ok(ancestor.to_path_buf());
-            }
-            // Keep the nearest package manifest under node_modules as a fallback
-            // for packing an installed package bin without an outer project manifest.
-            node_modules_root.get_or_insert_with(|| ancestor.to_path_buf());
-        }
-    }
-    Ok(node_modules_root.unwrap_or(directory))
 }
 
 pub(crate) fn build(
@@ -380,22 +363,6 @@ mod tests {
             capabilities_hash: 0,
             capabilities: Vec::new(),
         }
-    }
-
-    #[test]
-    fn project_root_prefers_an_outer_manifest_and_falls_back_to_a_node_modules_package() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        let package = root.join("node_modules/tool");
-        fs::create_dir_all(package.join("bin")).unwrap();
-        let entry = package.join("bin/tool.js");
-        fs::write(&entry, "module.exports = 1;\n").unwrap();
-
-        assert_eq!(project_root(&entry).unwrap(), entry.parent().unwrap());
-        fs::write(package.join("package.json"), "{}").unwrap();
-        assert_eq!(project_root(&entry).unwrap(), package);
-        fs::write(root.join("package.json"), "{}").unwrap();
-        assert_eq!(project_root(&entry).unwrap(), root);
     }
 
     #[test]

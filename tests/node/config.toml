@@ -320,6 +320,9 @@ ignore = "the ESM harness imports named exports from node:assert, which the runt
 [tests."parallel/test-node-test.mjs"]
 module = "test"
 
+[tests."parallel/test-thinpack-node-test-runner.js"]
+module = "test"
+
 [tests."parallel/test-events-customevent.js"]
 module = "events"
 ignore = "requires Node's internal event_target module"
@@ -352,7 +355,7 @@ module = "events"
 
 [tests."parallel/test-eventsource.js"]
 module = "events"
-ignore = "the EventSource global is not implemented"
+ignore = "the EventSource SSE client is not implemented; the experimental flag only installs an ERR_NOT_IMPLEMENTED placeholder"
 
 [tests."parallel/test-eventtarget-brandcheck.js"]
 module = "events"
@@ -394,7 +397,6 @@ module = "os"
 
 [tests."parallel/test-os-process-priority.js"]
 module = "os"
-ignore = "os.constants.priority, os.getPriority and os.setPriority are not implemented"
 
 [tests."parallel/test-os-userinfo-handles-getter-errors.js"]
 module = "os"
@@ -1332,6 +1334,18 @@ module = "tty"
 
 # --- thinpack runtime regressions ---
 
+[tests."parallel/test-thinpack-fs-rm-retries.js"]
+module = "fs"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-fs-watch.js"]
+module = "fs"
+timeout_ms = 15000
+
+[tests."parallel/test-thinpack-fs-open-as-blob.js"]
+module = "fs"
+timeout_ms = 10000
+
 [tests."parallel/test-thinpack-async-local-storage.js"]
 module = "async_hooks"
 
@@ -1352,6 +1366,22 @@ timeout_ms = 5000
 module = "worker_threads"
 timeout_ms = 10000
 
+[tests."parallel/test-thinpack-worker-uncloneable.js"]
+module = "worker_threads"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-worker-environment-data.js"]
+module = "worker_threads"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-worker-esm-eval.js"]
+module = "worker_threads"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-worker-path.js"]
+module = "worker_threads"
+timeout_ms = 5000
+
 [tests."parallel/test-thinpack-messageport-peer-close.js"]
 module = "worker_threads"
 timeout_ms = 5000
@@ -1363,6 +1393,18 @@ timeout_ms = 5000
 [tests."parallel/test-thinpack-http2-typed-events.js"]
 module = "http2"
 timeout_ms = 5000
+
+[tests."parallel/test-thinpack-http2-unix.js"]
+module = "http2"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-tls-certificates.js"]
+module = "tls"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-tls-unix-duplex.js"]
+module = "tls"
+timeout_ms = 10000
 
 [tests."parallel/test-thinpack-http-empty-response.js"]
 module = "http"
@@ -1379,6 +1421,10 @@ timeout_ms = 5000
 [tests."parallel/test-thinpack-http-response-timeouts.js"]
 module = "http"
 timeout_ms = 5000
+
+[tests."parallel/test-thinpack-http-server-timeouts.js"]
+module = "http"
+timeout_ms = 10000
 
 [tests."parallel/test-thinpack-net-unix-stdio-pipe-destroy.js"]
 module = "net"
@@ -1421,6 +1467,25 @@ module = "util"
 
 [tests."parallel/test-thinpack-event-target.js"]
 module = "events"
+
+[tests."parallel/test-thinpack-event-target-dispatch.js"]
+module = "events"
+
+[tests."parallel/test-thinpack-event-target-warnings.js"]
+module = "events"
+
+[tests."parallel/test-thinpack-web-event-globals.js"]
+module = "events"
+
+[tests."parallel/test-thinpack-report-error.js"]
+module = "events"
+
+[tests."parallel/test-thinpack-eventsource-gate.js"]
+module = "events"
+env = { NODE_OPTIONS = "--experimental-eventsource" }
+
+[tests."parallel/test-thinpack-blob-wakeup.js"]
+module = "buffer"
 
 [tests."parallel/test-thinpack-sqlite-resource-lifecycle.mjs"]
 module = "sqlite"
@@ -1496,6 +1561,9 @@ module = "dgram"
 module = "dgram"
 
 [tests."parallel/test-thinpack-intl-fallback.js"]
+module = "intl"
+
+[tests."parallel/test-thinpack-intl-datetimeformat.js"]
 module = "intl"
 
 [tests."parallel/test-thinpack-atomics-wait-async.js"]

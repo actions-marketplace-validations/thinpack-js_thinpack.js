@@ -273,14 +273,17 @@
   };
   hrtime.bigint = monotonicNanoseconds;
 
+  // Node's `lib/internal/process/per_thread.js` `memoryUsage` shape: rss,
+  // heapTotal, heapUsed, external and arrayBuffers. The engine supplies the
+  // heap/array-buffer figures and the process layer keeps rss from the OS.
   const memoryUsage = () => {
-    const { heapTotal, heapUsed, external } = core.memoryUsage();
+    const { heapTotal, heapUsed, external, arrayBuffers } = core.memoryUsage();
     return {
       rss: ops.op_process_rss(),
       heapTotal,
       heapUsed,
       external,
-      arrayBuffers: external,
+      arrayBuffers,
     };
   };
   memoryUsage.rss = () => ops.op_process_rss();
@@ -545,9 +548,32 @@
     version: "v26.13.1",
     versions: {
       node: "26.13.1",
-      thinpack: "0.8.0",
-      undici: "8.12.4",
-      v8: "14.9.0",
+      thinpack: "0.8.1",
+      acorn: "8.19.0",
+      ada: "4.0.0",
+      amaro: "1.1.11",
+      ares: "1.34.9",
+      brotli: "1.2.1",
+      cldr: "48.0",
+      icu: "78.3",
+      lief: "1.0.0",
+      llhttp: "9.4.4",
+      merve: "1.2.2",
+      modules: "147",
+      napi: "10",
+      nbytes: "0.1.4",
+      nghttp2: "1.70.0",
+      nghttp3: "",
+      ngtcp2: "",
+      simdjson: "5.0.3",
+      simdutf: "7.7.0",
+      tz: "2026e",
+      unicode: "17.0",
+      uv: "1.52.1",
+      uvwasi: "0.0.23",
+      v8: "14.6.202.34-node.40",
+      zlib: "1.3.2.1-motley-456ae73",
+      zstd: "1.5.7",
     },
     release: { name: "node" },
     config: { variables: {}, target_defaults: {} },
@@ -1074,9 +1100,18 @@
   // `uncaughtExceptionMonitor` first, then `uncaughtException`. A listener
   // handles it; otherwise the `exit` event runs and the runtime's fatal report
   // follows.
+  const handleActiveDomainError = (error) => {
+    const handler = process._handleDomainError;
+    return typeof handler === "function" && handler(error) === true;
+  };
+  const handleDomainError = (error, domain) => {
+    const handler = process._handleDomainError;
+    return typeof handler === "function" && handler(error, domain) === true;
+  };
   process._fatalException = (error, fromPromise) => {
     const origin = fromPromise ? "unhandledRejection" : "uncaughtException";
     process.emit("uncaughtExceptionMonitor", error, origin);
+    if (handleActiveDomainError(error)) return true;
     if (process.emit("uncaughtException", error, origin)) return true;
     try {
       if (!exiting) {
@@ -1095,6 +1130,9 @@
   // `UnhandledPromiseRejection` with an engine-side rendering that runs no user code.
   // That wrapper is out of reach here, so such a reason keeps the runtime's report.
   core.setUnhandledPromiseRejectionHandler((promise, reason) => {
+    const domain = promise?.domain ??
+      (reason !== null && typeof reason === "object" ? reason.domain : undefined);
+    if (domain !== undefined && handleDomainError(reason, domain)) return true;
     let handled;
     try {
       handled = process.emit("unhandledRejection", reason, promise);
@@ -1122,26 +1160,53 @@
       core.reportUnhandledException(error);
     }
   });
-  // Compat marker, only present when the build includes `node:crypto`: the value
-  // is the OpenSSL version bundled with Node 26.13.1. This runtime's crypto is
-  // Rust crates (ring/aes), not OpenSSL, but consumers such as
-  // `util.isKeyObject` gate on the field being set. The builtin list is read
-  // lazily because this startup script runs before the loader's op state
-  // carries it.
-  Object.defineProperty(process.versions, "openssl", {
-    enumerable: true,
-    configurable: true,
-    get() {
-      const value = globalThis.__thinpack_builtin_modules.includes("node:crypto")
-        ? "3.5.9"
-        : undefined;
-      Object.defineProperty(process.versions, "openssl", {
-        value,
-        enumerable: true,
-      });
-      return value;
-    },
-  });
+  // Node reports toolchain/library versions from its build configuration and
+  // omits features that were compiled out (`NODE_VERSIONS_KEYS` in
+  // src/node_metadata.h). Mirror that for Thinpack's capability-selected
+  // builtins: the metadata stays lazy because this startup script can run
+  // before the loader's op state carries the selected builtin list.
+  const defineGatedVersion = (name, builtin, value) => {
+    let availableBuiltins;
+    try {
+      availableBuiltins = globalThis.__thinpack_builtin_modules;
+    } catch {
+      // The loader installs the builtin list after some custom extension orders.
+    }
+    if (Array.isArray(availableBuiltins) && !availableBuiltins.includes(builtin)) {
+      return;
+    }
+    Object.defineProperty(process.versions, name, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!(globalThis.__thinpack_builtin_modules ?? []).includes(builtin)) {
+          delete process.versions[name];
+          return undefined;
+        }
+        Object.defineProperty(process.versions, name, {
+          value,
+          enumerable: true,
+        });
+        return value;
+      },
+    });
+  };
+  // Compat markers only present when the build includes `node:crypto`: values
+  // are the OpenSSL and ncrypto versions bundled with Node 26.13.1. This
+  // runtime's crypto is Rust crates (ring/aes), not OpenSSL, but consumers such
+  // as `util.isKeyObject` gate on the field being set.
+  defineGatedVersion("openssl", "node:crypto", "3.5.9");
+  defineGatedVersion("ncrypto", "node:crypto", "0.0.1");
+  // The vendored undici bundle belongs to the fetch capability.
+  defineGatedVersion(
+    "undici",
+    "node:thinpack/internal/undici",
+    "8.12.4",
+  );
+  // Optional native-backed capabilities advertise their bundled library only
+  // when the corresponding builtin is part of this template.
+  defineGatedVersion("libffi", "node:ffi", "3.8.0");
+  defineGatedVersion("sqlite", "node:sqlite", "3.54.1");
   // Node's process is an EventEmitter instance. When the events builtin is in
   // the template, put EventEmitter.prototype in the prototype chain so
   // `instanceof` and constructor identity match Node. Keep the listener methods

@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use libloading::Library;
 
@@ -452,7 +451,7 @@ fn load_candidate(candidate: &Candidate) -> Result<Runtime, String> {
         CandidateLocation::Embedded(bytes) => {
             let path = materialize_embedded_library(bytes)
                 .map_err(|error| format!("failed to materialize embedded library: {error}"))?;
-            open_embedded_library(&path)?
+            open_embedded_library(&path, bytes)?
         }
     };
     let api = WamrApi::resolve(&library)?;
@@ -463,7 +462,7 @@ fn load_candidate(candidate: &Candidate) -> Result<Runtime, String> {
 }
 
 #[cfg(unix)]
-fn open_embedded_library(path: &Path) -> Result<Library, String> {
+fn open_embedded_library(path: &Path, bytes: &[u8]) -> Result<Library, String> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
     let file = OpenOptions::new()
@@ -474,7 +473,12 @@ fn open_embedded_library(path: &Path) -> Result<Library, String> {
     let metadata = file
         .metadata()
         .map_err(|error| format!("failed to inspect embedded library: {error}"))?;
-    if !metadata.is_file() || metadata.uid() != effective_uid() || metadata.mode() & 0o777 != 0o600
+    let expected_len = u64::try_from(bytes.len())
+        .map_err(|_| "failed to open embedded library: embedded library is too large".to_owned())?;
+    if !metadata.is_file()
+        || metadata.uid() != effective_uid()
+        || metadata.mode() & 0o777 != 0o600
+        || metadata.len() != expected_len
     {
         return Err("failed to open embedded library: unsafe cache file metadata".to_owned());
     }
@@ -507,15 +511,77 @@ fn open_embedded_library(path: &Path) -> Result<Library, String> {
 }
 
 #[cfg(not(unix))]
-fn open_embedded_library(path: &Path) -> Result<Library, String> {
-    // SAFETY: the path is a freshly materialized copy of the embedded library
-    // bytes and stays loaded for the process lifetime.
-    unsafe { Library::new(path.as_os_str()) }.map_err(|error| {
+fn open_embedded_library(path: &Path, bytes: &[u8]) -> Result<Library, String> {
+    use std::io::Read as _;
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.share_mode(FILE_SHARE_READ);
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("failed to open embedded library: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("failed to inspect embedded library: {error}"))?;
+    if !metadata.is_file() {
+        return Err("failed to open embedded library: unsafe cache file metadata".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("failed to open embedded library: unsafe cache file metadata".to_owned());
+        }
+    }
+    let expected_len = u64::try_from(bytes.len())
+        .map_err(|_| "failed to open embedded library: embedded library is too large".to_owned())?;
+    if metadata.len() != expected_len {
+        return Err("failed to open embedded library: unsafe cache file metadata".to_owned());
+    }
+    let mut offset = 0_usize;
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("failed to verify embedded library: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        let end = offset.checked_add(read).ok_or_else(|| {
+            "failed to open embedded library: unsafe cache file metadata".to_owned()
+        })?;
+        if end > bytes.len() || buffer[..read] != bytes[offset..end] {
+            return Err(
+                "failed to open embedded library: cache file contents do not match".to_owned(),
+            );
+        }
+        offset = end;
+    }
+    if offset != bytes.len() {
+        return Err("failed to open embedded library: cache file contents do not match".to_owned());
+    }
+    // Keep the read-only shared handle open while the loader maps the file so
+    // another process cannot replace or modify it during `Library::new`.
+    // SAFETY: the file contains the expected embedded library bytes and stays
+    // loaded for the process lifetime.
+    let library = unsafe { Library::new(path.as_os_str()) }.map_err(|error| {
         format!(
             "failed to open embedded library: {}",
             describe_load_error(&error)
         )
-    })
+    });
+    drop(file);
+    library
 }
 
 fn library_candidates() -> Vec<Candidate> {
@@ -687,19 +753,24 @@ fn create_private_file(path: &Path) -> io::Result<fs::File> {
 }
 
 fn write_embedded_library(bytes: &[u8], directory: &Path, path: &Path) -> io::Result<PathBuf> {
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let (temporary, mut file) = loop {
-        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let temporary = directory.join(format!(
-            ".thinpack-wamr-{}-{serial}.{}",
-            std::process::id(),
-            library_extension()
-        ));
+    let mut temporary_file = None;
+    for _ in 0..16 {
+        let suffix = random_suffix()?;
+        let temporary = directory.join(format!(".thinpack-wamr-{suffix}.{}", library_extension()));
         match create_private_file(&temporary) {
-            Ok(file) => break (temporary, file),
+            Ok(file) => {
+                temporary_file = Some((temporary, file));
+                break;
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
+    }
+    let Some((temporary, mut file)) = temporary_file else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "cannot allocate a temporary embedded library path",
+        ));
     };
     let write_result = (|| {
         #[cfg(unix)]
@@ -773,8 +844,38 @@ fn fallback_library_directory_in(temp_dir: &Path) -> PathBuf {
     }
     #[cfg(not(unix))]
     {
-        temp_dir.join("thinpack-wasm")
+        static NONCE: OnceLock<String> = OnceLock::new();
+        let nonce = NONCE.get_or_init(|| {
+            random_suffix().unwrap_or_else(|_| {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                use std::time::{SystemTime, UNIX_EPOCH};
+
+                static FALLBACK_SERIAL: AtomicU64 = AtomicU64::new(0);
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_nanos());
+                format!(
+                    "{}-{nanos}-{}",
+                    std::process::id(),
+                    FALLBACK_SERIAL.fetch_add(1, Ordering::Relaxed)
+                )
+            })
+        });
+        temp_dir.join(format!("thinpack-wasm-{nonce}"))
     }
+}
+
+fn random_suffix() -> io::Result<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    let mut suffix = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        suffix.push(char::from(HEX[usize::from(byte >> 4)]));
+        suffix.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    Ok(suffix)
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {

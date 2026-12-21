@@ -39,7 +39,11 @@ impl TemplateMetadata {
     }
 
     fn read(binary: &Path) -> Option<TemplateInfo> {
-        let bytes = fs::read(binary.with_file_name("meta.json")).ok()?;
+        let metadata_path = binary.with_file_name("meta.json");
+        if !crate::secure_cache::is_private_cache_file(&metadata_path) {
+            return None;
+        }
+        let bytes = fs::read(metadata_path).ok()?;
         let meta: Self = serde_json::from_slice(&bytes).ok()?;
         if meta.template_api != thinpack_pack::TEMPLATE_API
             || (meta.len, meta.modified) != Self::stamp(binary).ok()?
@@ -70,6 +74,9 @@ pub(crate) fn inspect_cached(
     binary: &Path,
     expected: Option<&TemplateInfo>,
 ) -> Result<TemplateInfo> {
+    if !crate::secure_cache::is_private_cache_file(binary) {
+        bail!("{}: unsafe cached runtime file", binary.display());
+    }
     if let Some(info) = TemplateMetadata::read(binary)
         && expected.is_none_or(|expected| info == *expected)
     {
