@@ -16,13 +16,13 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::io::Write as _;
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use libloading::Library;
 use rquickjs::{Ctx, Exception, Value, qjs};
+
+use crate::secure_fs;
 
 mod async_work;
 mod buffers;
@@ -46,7 +46,7 @@ pub(crate) struct NativeAddonState {
     )]
     envs: Vec<Box<NapiEnv>>,
     libraries: Vec<Library>,
-    temp_files: Vec<PathBuf>,
+    temp_files: Vec<StagedAddon>,
 }
 
 impl fmt::Debug for NativeAddonState {
@@ -62,32 +62,33 @@ impl fmt::Debug for NativeAddonState {
 
 type RegisterFn = unsafe extern "C" fn(*mut NapiEnv, *mut HandleSlot) -> *mut HandleSlot;
 
-#[cfg(unix)]
-fn random_suffix() -> Result<String, getrandom::Error> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes)?;
-    let mut suffix = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        suffix.push(char::from(HEX[usize::from(byte >> 4)]));
-        suffix.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    Ok(suffix)
-}
-
-#[cfg(unix)]
 struct StagedAddon {
     path: PathBuf,
     directory: PathBuf,
+    #[cfg(windows)]
+    file: Option<std::fs::File>,
 }
 
-#[cfg(unix)]
 impl Drop for StagedAddon {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        drop(self.file.take());
         let _ = std::fs::remove_file(&self.path);
         let _ = std::fs::remove_dir(&self.directory);
     }
+}
+
+#[cfg(unix)]
+fn write_staged_file(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)
+}
+
+#[cfg(not(unix))]
+fn write_staged_file(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    file.write_all(bytes)
 }
 
 impl NativeAddonState {
@@ -98,21 +99,7 @@ impl NativeAddonState {
         // Keep the shared objects mapped until every addon environment has run
         // its cleanup hooks and finalizers.
         self.libraries.clear();
-        for path in self.temp_files.drain(..) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn next_temp_path() -> PathBuf {
-        use std::sync::atomic::{AtomicU32, Ordering};
-
-        static NEXT_TEMP: AtomicU32 = AtomicU32::new(1);
-        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "thinpack-napi-{}-{serial}.node",
-            std::process::id()
-        ))
+        self.temp_files.clear();
     }
 
     pub(crate) fn load<'js>(
@@ -124,7 +111,7 @@ impl NativeAddonState {
         let failed = |message: String| -> rquickjs::Error {
             Exception::throw_message(ctx, &format!("{filename}: {message}"))
         };
-        let (library, temp_path) = Self::open_library(bytes).map_err(failed)?;
+        let (library, staged) = Self::open_library(bytes).map_err(failed)?;
         let register_result = unsafe {
             library
                 .get::<RegisterFn>(b"napi_register_module_v1\0")
@@ -134,13 +121,11 @@ impl NativeAddonState {
             Ok(register) => register,
             Err(error) => {
                 drop(library);
-                if let Some(path) = temp_path {
-                    let _ = std::fs::remove_file(path);
-                }
+                drop(staged);
                 return Err(failed(format!("not a Node-API addon: {error}")));
             }
         };
-        let env_ptr = Self::prepare_env(state, ctx, library, temp_path, filename)?;
+        let env_ptr = Self::prepare_env(state, ctx, library, staged, filename)?;
         // `RefCell<NativeAddonState>` is NOT borrowed during addon registration so
         // an addon's `napi_register_module_v1` may re-entrantly load another addon.
         Self::invoke_register(ctx, env_ptr, register)
@@ -150,7 +135,7 @@ impl NativeAddonState {
         state: &RefCell<Self>,
         ctx: &Ctx<'_>,
         library: Library,
-        temp_path: Option<PathBuf>,
+        staged: Option<StagedAddon>,
         filename: &str,
     ) -> rquickjs::Result<*mut NapiEnv> {
         let mut guard = state.borrow_mut();
@@ -159,17 +144,15 @@ impl NativeAddonState {
             Err(error) => {
                 drop(guard);
                 drop(library);
-                if let Some(path) = temp_path {
-                    let _ = std::fs::remove_file(path);
-                }
+                drop(staged);
                 return Err(error);
             }
         };
         // Retain the shared library before running addon initialization so any wraps,
         // finalizers, or cleanup hooks installed before a throw stay backed by mapped
         // code until `clear()` runs teardown.
-        if let Some(path) = temp_path {
-            guard.temp_files.push(path);
+        if let Some(staged) = staged {
+            guard.temp_files.push(staged);
         }
         guard.libraries.push(library);
         Ok(env_ptr)
@@ -215,84 +198,84 @@ impl NativeAddonState {
         Ok(value)
     }
 
-    #[cfg(unix)]
-    fn stage_unix_library_in(parent: &Path, bytes: &[u8]) -> Result<StagedAddon, String> {
-        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
-
+    fn stage_library_in(parent: &Path, bytes: &[u8]) -> Result<StagedAddon, String> {
         for _ in 0..16 {
-            let suffix =
-                random_suffix().map_err(|error| format!("cannot stage native addon: {error}"))?;
+            let suffix = secure_fs::random_suffix()
+                .map_err(|error| format!("cannot stage native addon: {error}"))?;
             let directory = parent.join(format!("thinpack-napi-{suffix}"));
-            match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+
+                match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(format!("cannot stage native addon: {error}")),
+                }
+            }
+            #[cfg(not(unix))]
+            match std::fs::create_dir(&directory) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(format!("cannot stage native addon: {error}")),
             }
             let path = directory.join("addon.node");
-            let mut file = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt as _;
+
+                options.mode(0o600);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+
+                const FILE_SHARE_READ: u32 = 0x0000_0001;
+                options.share_mode(FILE_SHARE_READ);
+            }
+            let mut file = match options.open(&path) {
                 Ok(file) => file,
                 Err(error) => {
                     let _ = std::fs::remove_dir(&directory);
                     return Err(format!("cannot stage native addon: {error}"));
                 }
             };
-            let staged = StagedAddon { path, directory };
-            if let Err(error) = file
-                .set_permissions(std::fs::Permissions::from_mode(0o600))
-                .and_then(|()| file.write_all(bytes))
-            {
+            if let Err(error) = write_staged_file(&mut file, bytes) {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_dir(&directory);
                 return Err(format!("cannot write native addon: {error}"));
             }
-            drop(file);
-            return Ok(staged);
+            #[cfg(windows)]
+            return Ok(StagedAddon {
+                path,
+                directory,
+                file: Some(file),
+            });
+            #[cfg(not(windows))]
+            {
+                drop(file);
+                return Ok(StagedAddon { path, directory });
+            }
         }
         Err("cannot stage native addon: exhausted temporary directory names".to_owned())
     }
 
-    #[cfg(unix)]
-    fn open_library(bytes: &[u8]) -> Result<(Library, Option<PathBuf>), String> {
-        let staged = Self::stage_unix_library_in(&std::env::temp_dir(), bytes)?;
+    fn open_library(bytes: &[u8]) -> Result<(Library, Option<StagedAddon>), String> {
+        let staged = Self::stage_library_in(&std::env::temp_dir(), bytes)?;
         // SAFETY: the file contains the caller-provided addon bytes and lives in
         // a private temporary directory owned by this process.
         let library = unsafe { Library::new(&staged.path) }
             .map_err(|error| format!("cannot load native addon: {error}"))?;
-        drop(staged);
-        Ok((library, None))
-    }
-
-    #[cfg(not(unix))]
-    fn open_library(bytes: &[u8]) -> Result<(Library, Option<PathBuf>), String> {
-        let (path, mut file) = loop {
-            let path = Self::next_temp_path();
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            match options.open(&path) {
-                Ok(file) => break (path, file),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(format!("cannot stage native addon: {error}")),
-            }
-        };
-        if let Err(error) = file.write_all(bytes) {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-            return Err(format!("cannot write native addon: {error}"));
+        #[cfg(unix)]
+        {
+            drop(staged);
+            Ok((library, None))
         }
-        drop(file);
-        // SAFETY: the file contains the caller-provided addon bytes and the
-        // path is a fresh temporary file owned by this runtime.
-        let library = match unsafe { Library::new(&path) } {
-            Ok(library) => library,
-            Err(error) => {
-                let _ = std::fs::remove_file(&path);
-                return Err(format!("cannot load native addon: {error}"));
-            }
-        };
-        Ok((library, Some(path)))
+        #[cfg(not(unix))]
+        Ok((library, Some(staged)))
     }
 
     fn create_env(&mut self, ctx: &Ctx<'_>, filename: &str) -> rquickjs::Result<*mut NapiEnv> {
@@ -2018,7 +2001,7 @@ mod tests {
         ));
         std::fs::create_dir(&parent).expect("create test parent");
 
-        let staged = NativeAddonState::stage_unix_library_in(&parent, b"addon-bytes")
+        let staged = NativeAddonState::stage_library_in(&parent, b"addon-bytes")
             .expect("stage native addon");
         let directory_metadata =
             std::fs::symlink_metadata(&staged.directory).expect("staged directory metadata");

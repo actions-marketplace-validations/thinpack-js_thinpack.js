@@ -4,6 +4,7 @@ mod commands;
 mod link_kit;
 mod options;
 mod root;
+mod secure_cache;
 mod templates;
 
 use std::process::ExitCode;

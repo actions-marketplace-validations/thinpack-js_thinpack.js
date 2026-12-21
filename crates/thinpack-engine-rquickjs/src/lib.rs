@@ -205,6 +205,7 @@ mod modules;
 mod napi;
 mod ops;
 mod sab;
+mod secure_fs;
 mod structured_clone;
 #[cfg(test)]
 mod tests;

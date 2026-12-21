@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -24,6 +25,7 @@ use crate::modules::{
     CompileImportRoute, ModuleStore, RegisteredModules, nul_terminated_source,
     rewrite_link_error_value,
 };
+use crate::secure_fs;
 
 const CORE_FACADE: ExtensionFileSource = ExtensionFileSource::new_compressed(
     "thinpack:engine/core-facade",
@@ -386,7 +388,29 @@ fn serialize_bytecode_function(
 }
 
 fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JSValue> {
-    let bytes = std::fs::read(path).ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if metadata.uid() != secure_fs::effective_uid() || metadata.mode() & 0o777 != 0o600 {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
     deserialize_bytecode_function(ctx, &bytes)
 }
 
@@ -394,13 +418,71 @@ fn write_cached_bytecode(ctx_ptr: *mut qjs::JSContext, path: &Path, compiled: qj
     let Some(bytes) = serialize_bytecode_function(ctx_ptr, compiled) else {
         return;
     };
-    if let Err(error) = std::fs::write(path, &bytes)
-        && error.kind() == std::io::ErrorKind::NotFound
-        && let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_ok()
-    {
-        let _ = std::fs::write(path, &bytes);
+    let Some(directory) = path.parent() else {
+        return;
+    };
+    if secure_fs::prepare_private_directory(directory, true).is_err() {
+        return;
     }
+    let _ = write_private_cache_file(directory, path, &bytes);
+}
+
+#[cfg(unix)]
+fn write_private_cache_file_contents(
+    file: &mut std::fs::File,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)
+}
+
+#[cfg(not(unix))]
+fn write_private_cache_file_contents(
+    file: &mut std::fs::File,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    file.write_all(bytes)
+}
+
+fn write_private_cache_file(directory: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    for _ in 0..16 {
+        let suffix = secure_fs::random_suffix().map_err(std::io::Error::other)?;
+        let temporary = directory.join(format!(".bytecode-{suffix}.tmp"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&temporary) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let result = write_private_cache_file_contents(&mut file, bytes);
+        drop(file);
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Err(error) = std::fs::rename(&temporary, path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "cannot allocate a bytecode cache file",
+    ))
 }
 
 fn compile_global_source(

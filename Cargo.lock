@@ -3775,6 +3775,7 @@ dependencies = [
  "anyhow",
  "clap",
  "glob",
+ "libc",
  "rayon",
  "same-file",
  "serde",
@@ -3830,6 +3831,7 @@ name = "thinpack-engine-rquickjs"
 version = "0.8.0"
 dependencies = [
  "getrandom 0.4.4",
+ "libc",
  "libloading",
  "percent-encoding",
  "rquickjs",
@@ -4274,6 +4276,7 @@ dependencies = [
 name = "thinpack-wasm"
 version = "0.8.0"
 dependencies = [
+ "getrandom 0.4.4",
  "libc",
  "libloading",
  "rustc-hash",

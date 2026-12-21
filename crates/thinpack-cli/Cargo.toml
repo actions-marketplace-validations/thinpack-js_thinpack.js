@@ -26,5 +26,8 @@ thinpack-pack = { workspace = true, features = ["encode"] }
 thinpack-resolve.workspace = true
 walkdir.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true
