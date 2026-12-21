@@ -3787,6 +3787,7 @@ name = "thinpack-analyze"
 version = "0.8.0"
 dependencies = [
  "aho-corasick",
+ "object 0.41.1",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
@@ -3837,6 +3838,7 @@ dependencies = [
  "clap",
  "glob",
  "libc",
+ "object 0.41.1",
  "rayon",
  "same-file",
  "serde",
