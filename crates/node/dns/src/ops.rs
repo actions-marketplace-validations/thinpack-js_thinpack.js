@@ -656,6 +656,16 @@ mod tests {
         let mapped = super::getaddrinfo_addresses("127.0.0.1", 6, v4mapped)
             .expect("V4MAPPED lookup for an IPv4 literal");
         assert_eq!(mapped, expected);
+        // Darwin treats a zero ai_flags value as AI_DEFAULT, which includes
+        // AI_V4MAPPED_CFG and therefore maps IPv4 literals for AF_INET6 even
+        // when AI_V4MAPPED was not requested.
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            super::getaddrinfo_addresses("127.0.0.1", 6, 0)
+                .expect("macOS AI_DEFAULT lookup for an IPv4 literal"),
+            expected
+        );
+        #[cfg(not(target_os = "macos"))]
         assert!(super::getaddrinfo_addresses("127.0.0.1", 6, 0).is_err());
 
         let all = super::getaddrinfo_addresses("127.0.0.1", 6, v4mapped | all)
