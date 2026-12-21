@@ -42,7 +42,7 @@ Windows x64 用户，请下载并解压[对应的发布包](https://github.com/t
 .\hello.exe
 ```
 
-两种方式都会输出 `Hello from Thinpack!`。把 `hello.js` 换成程序入口，在目标操作系统和 CPU 架构上打包。打包时保留已安装的运行时文件，分发时只需提供生成的可执行文件。
+两种方式都会输出 `Hello from Thinpack!`。把 `hello.js` 换成程序入口。默认针对当前宿主机打包；传入 `--target <triple>` 并提供目标平台的链接套件即可交叉打包到其他受支持平台（参见[交叉编译（英文）](docs/reference.md#cross-compiling)）。保留已安装的宿主链接器与链接套件，分发时只需提供生成的可执行文件。
 
 发布包包含与目标平台和 JavaScript 引擎匹配的[链接套件（英文）](docs/link-kit.md)。直接运行 `thinpack pack` 即可链接程序所需的内置模块。Linux GNU 发布包标明最低 glibc 版本。版本不足时，安装脚本会选择静态 QuickJS 发布包。
 
@@ -65,12 +65,11 @@ Thinpack 体积数据来自当前体积基线；Bun/Node SEA 体积以及启动�
 | Node.js 兼容性 | 覆盖广泛但仍有差距；已记录 | 较高；部分 API 有差异 | 完整 Node.js 运行时 | 完整 Node.js（标准模式或 SEA 模式） |
 | ESM、`import.meta`、TypeScript | 保留逐文件边界；仅 strip-only `.ts`/`.mts`/`.cts` | 打包合并；部分 CLI 需调整入口 | 本次测量的 CJS blob 方案受限 | ESM 会转译并 polyfill `import.meta`；SEA 模式支持现代 ESM |
 | 原生扩展 | Node-API 桥接（Linux 已验证）；不支持旧版 V8/NAN | 部分 N-API | 支持 Node.js 运行时扩展 | 支持 |
-| 交叉编译 | 不支持；需在各目标平台打包（CI 矩阵） | 支持（`--target`） | 按目标平台构建 | 支持（`--targets`） |
+| 交叉编译 | 支持：`--target` 加目标链接套件 | 支持（`--target`） | 按目标平台构建 | 支持（`--targets`） |
 
 适合 Thinpack 的场景：分发的纯 JS/TS 命令行工具、linter、格式化器和代码生成器，体积
 2–10 MiB 比 JIT 速度更重要。若依赖旧版 V8/NAN 原生扩展或非 Linux 原生扩展，请选
-`@yao-pkg/pkg`；若计算密集、追求最快冷启动，请选 Bun `--compile` 或 Node.js SEA；若需要从
-单一主机交叉编译，请选 Bun `--compile` 或 `@yao-pkg/pkg`。
+`@yao-pkg/pkg`；若计算密集或追求最快冷启动，请选 Bun `--compile` 或 Node.js SEA。
 
 <p align="center">
   <a href="https://thinpack.dev/zh">
@@ -82,7 +81,7 @@ Thinpack 体积数据来自当前体积基线；Bun/Node SEA 体积以及启动�
 
 使用 Linux x64 GNU QuickJS 发布包中的链接套件，单行 hello 示例打包后为 **2.45 MiB**（2,572,993 字节），包含运行时。固定版本、纯 JavaScript 实现的 TypeScript 5.9.3 命令行工具（`tsc`）打包后为 **4.92 MiB**；依赖外部平台二进制（例如 `typescript@7.x` 的原生包装器）的 npm 命令行工具无法作为自包含 JavaScript 可执行文件打包。在 15 项工作负载测试中，Thinpack 的中位峰值内存比 Node.js 低约 6 倍，启动速度比 Node.js 26 快 2.7 倍；但计算密集型工作负载更慢（`tsc` 耗时 3.34 秒，Node.js 为 0.44 秒；进程内工作几何平均慢 1.35 倍）。[基准测试与测量方法（英文）](docs/benchmarks.md)
 
-Thinpack 支持许多 Node.js API，但不能完全替代 Node.js。它支持从宿主机路径或打包载荷加载 Node-API（N-API）原生扩展（Linux 运行时加载已验证，macOS/Windows 链接套件会导出桥接符号）；不支持旧版 V8/NAN 扩展，也不会自动发现原生库。额外资源文件、目录或运行时才确定路径的本地导入，可以用 `--include <path>` 加入包内，路径相对于项目根目录（例如 `--include node_modules/some-package`）。在工作区项目中，项目根目录是工作区根目录，因此提升到根目录的依赖也会被打包；也可以用 `--root <path>` 显式指定。打包已安装软件包的命令行入口时，可以直接传入其 bin 脚本：`thinpack pack node_modules/<pkg>/bin/<cli> -o <out>`。选择包的配置文件（例如 Babel 的 `.babelrc`）也需要一并加入包内；包内副本位于 `/app` 下，而不是当前目录。参见 [Babel 示例（英文）](docs/reference.md#commands)。分发前，请在每个目标平台上验证常用命令。
+Thinpack 支持许多 Node.js API，但不能完全替代 Node.js。它支持从宿主机路径或打包载荷加载 Node-API（N-API）原生扩展（Linux 运行时加载已验证，macOS/Windows 链接套件会导出桥接符号）；不支持旧版 V8/NAN 扩展，也不会自动发现 node-gyp-build 构建与 prebuild 布局之外的原生库。额外资源文件、目录或运行时才确定路径的本地导入，可以用 `--include <path>` 加入包内，路径相对于项目根目录（例如 `--include node_modules/some-package`）。在工作区项目中，项目根目录是工作区根目录，因此提升到根目录的依赖也会被打包；也可以用 `--root <path>` 显式指定。打包已安装软件包的命令行入口时，可以直接传入其 bin 脚本：`thinpack pack node_modules/<pkg>/bin/<cli> -o <out>`。选择包的配置文件（例如 Babel 的 `.babelrc`）也需要一并加入包内；包内副本位于 `/app` 下，而不是当前目录。参见 [Babel 示例（英文）](docs/reference.md#commands)。分发前，请在每个目标平台上验证常用命令。
 
 - [官网、交互式基准对比与架构说明](https://thinpack.dev/zh)
 - [用 GitHub Actions 发布你的应用（英文）](docs/github-actions.md)

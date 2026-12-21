@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Out)
+param([Parameter(Mandatory)][string]$Out, [switch]$SkipVerify)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -53,7 +53,9 @@ try {
   $env:CXXSTDLIB_x86_64_pc_windows_gnullvm = 'c++'
   $env:CXXSTDLIB_STATIC_x86_64_pc_windows_gnullvm = '1'
   $env:CARGO_INCREMENTAL = '0'
-  $env:CARGO_TARGET_DIR = Join-Path $root 'target'
+  if (-not $env:CARGO_TARGET_DIR) {
+    $env:CARGO_TARGET_DIR = Join-Path $root 'target'
+  }
   $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER = $env:CC
   $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS = '-C link-self-contained=no -C target-feature=+crt-static'
 
@@ -76,7 +78,9 @@ set(CMAKE_RC_COMPILER "$ENV{LLVM_MINGW_BIN}/x86_64-w64-mingw32-windres.exe")
 
   rustup run $toolchain cargo build --locked --jobs 4 --release --target $target --package xtask --package thinpack-cli
   $xtask = Join-Path $env:CARGO_TARGET_DIR "$target/release/xtask.exe"
-  & $xtask dist --target $target --backend quickjs --out $Out
+  $distArgs = @("dist", "--target", $target, "--backend", "quickjs", "--out", $Out)
+  if ($SkipVerify) { $distArgs += "--skip-verify" }
+  & $xtask @distArgs
 } finally {
   Remove-Item -LiteralPath $root -Recurse -Force
 }

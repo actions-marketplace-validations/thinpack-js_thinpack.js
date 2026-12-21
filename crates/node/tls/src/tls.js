@@ -316,7 +316,7 @@
   // expose an OpenSSL-style SSL_SESSION, so the Buffer encodes the destination
   // it was issued for.
   const sessionKey = (options) =>
-    `${options?.servername ?? options?.host ?? ""}:${options?.port ?? ""}`;
+    `${options?.servername || options?.host || ""}:${options?.port ?? ""}`;
 
   const tlsError = (error, syscall, path) => {
     const [code, detail] = opErrorParts(error);
@@ -341,6 +341,7 @@
     #released = false;
     #releaseWaiters = [];
     #timeout = null;
+    #timeoutDuration = 0;
     #pendingWrite = null;
     #pendingFinal = null;
     #tlsOptions = {};
@@ -380,9 +381,11 @@
       this.servername = undefined;
       this.connecting = false;
       this.secureConnecting = false;
+      this.timeout = 0;
       this.server = options.server;
       this.#isServer = options.isServer === true;
       this.#tlsOptions = options;
+      if (options.timeout !== undefined) this.setTimeout(options.timeout);
       if (options.session !== undefined) this.setSession(options.session);
       if (socket !== undefined) {
         this.#attach(socket);
@@ -469,6 +472,7 @@
       this.connecting = false;
       this.secureConnecting = false;
       this.#secureEstablished = true;
+      this.#refreshTimeout();
       const failure = this.#identityFailure();
       if (failure !== undefined) {
         this.destroy(failure);
@@ -497,6 +501,7 @@
     }
 
     #writeNow(chunk, callback) {
+      this.#refreshTimeout();
       ops
         .op_tls_write(this.#id, chunk)
         .then(() => callback())
@@ -547,7 +552,8 @@
         return;
       }
       const context = options.secureContext ?? {};
-      const servername = options.servername ?? options.host ?? options.hostname ?? "localhost";
+      const servername = options.servername || options.host ||
+        options.hostname || "localhost";
       this.servername = servername;
       this.connecting = true;
       this.secureConnecting = true;
@@ -582,6 +588,7 @@
 
     #onStreamData(chunk) {
       if (this.destroyed || this.#streamId === 0) return;
+      if (chunk.length > 0) this.#refreshTimeout();
       try {
         ops.op_tls_stream_feed(this.#streamId, chunk);
       } catch (error) {
@@ -643,6 +650,7 @@
             return false;
           }
           if (chunk.length === 0) break;
+          this.#refreshTimeout();
           // The handshake can complete in the same feed as the peer's first
           // application data. Publish authorized/secureConnect before that
           // plaintext reaches user data handlers, and stop if one destroys us.
@@ -697,9 +705,11 @@
       this.#secureEstablished = true;
       this.connecting = false;
       this.secureConnecting = false;
+      this.#refreshTimeout();
       this.#setupSyntheticSession();
       this.emit("secureConnect");
       if (!Array.isArray(this.#pendingSession)) this.#emitPendingSession();
+      this.emit("connect");
       this.emit("secure");
     }
 
@@ -886,14 +896,15 @@
         return this;
       }
       this.#tlsOptions = { ...this.#tlsOptions, ...options };
+      if (options.timeout !== undefined) this.setTimeout(options.timeout);
       if (options.session !== undefined) this.setSession(options.session);
       const connectionOptions = this.#tlsOptions;
-      const path = connectionOptions.path !== undefined
-        ? String(connectionOptions.path)
+      const path = typeof connectionOptions.path === "string"
+        ? connectionOptions.path
         : undefined;
       const port = Number(connectionOptions.port ?? 443);
       const host = connectionOptions.host ?? connectionOptions.hostname ?? "localhost";
-      const servername = connectionOptions.servername ?? host;
+      const servername = connectionOptions.servername || host;
       this.servername = servername;
       this.#configureIdentity(connectionOptions);
       const verifyHostname = this.#customCheck === null;
@@ -1026,6 +1037,7 @@
               this.push(null);
               return;
             }
+            this.#refreshTimeout();
             const wantsMore = this.push(chunk);
             if (this.#released) {
               this.#reading = false;
@@ -1068,6 +1080,7 @@
     }
 
     _write(chunk, encoding, callback) {
+      this.#refreshTimeout();
       if (this.#transport !== null) {
         if (!this.#secureEstablished || this.#streamId === 0) {
           this.#pendingWrite = { chunk, callback };
@@ -1137,15 +1150,35 @@
       callback(error);
     }
 
-    setTimeout(milliseconds, callback) {
-      if (this.#timeout) clearTimeout(this.#timeout);
+    #refreshTimeout() {
+      if (this.#timeoutDuration === 0) return;
+      if (this.#timeout !== null) {
+        this.#timeout.refresh();
+        return;
+      }
       this.#timeout = setTimeout(() => {
         this.#timeout = null;
         this.emit("timeout");
-        if (callback) callback();
-        else this.destroy(new Error("Timeout"));
-      }, milliseconds);
+      }, this.#timeoutDuration);
       this.#timeout.unref?.();
+    }
+
+    setTimeout(milliseconds, callback) {
+      if (milliseconds !== this.#timeoutDuration) {
+        if (this.#timeout) clearTimeout(this.#timeout);
+        this.#timeout = null;
+        this.#timeoutDuration = milliseconds;
+      }
+      this.timeout = milliseconds;
+      if (callback) {
+        if (milliseconds > 0) this.once("timeout", callback);
+        else this.removeListener("timeout", callback);
+      }
+      if (milliseconds > 0) this.#refreshTimeout();
+      else if (this.#timeout) {
+        clearTimeout(this.#timeout);
+        this.#timeout = null;
+      }
       return this;
     }
 

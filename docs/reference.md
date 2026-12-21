@@ -29,6 +29,8 @@ under `dist/`. [Build and verify a release archive](link-kit.md#build-and-verify
 | `pack <entry> [-o <out>]` | analyze the module graph and write a single-file artifact |
 | `run <entry> [-- <args>...]` | run the entry with a linked runtime |
 | `--root <path>` | set the project root explicitly; it must be a directory containing the entry |
+| `--target <triple>` | pack for another supported target using that target's link kit |
+| `--link-kit <path>` | use an explicit target link kit directory for `pack` |
 | `warm-cache <packed-executable>` | pre-compile the artifact's modules into the bytecode cache without running app code |
 | `templates` | list cached linked runtimes |
 | `capabilities` | list the module names accepted by this CLI |
@@ -54,15 +56,45 @@ the root explicitly, for example in a nonstandard layout or to pack a subdirecto
 of a workspace. The path must be a directory containing the entry; the payload,
 `--include` paths, and discovered directory scans stay confined to it.
 
-The installed kit sits beside the CLI executable and determines the engine.
-Thinpack follows installer symlinks to find it. The CLI checks the kit's
-version, target and runtime API, and reuses a runtime linked for the
-same kit ID and capability set. The packed runtime verifies the payload's
-version, backend and capability-set hash at startup.
+The installed target kit (`link-kit/`) and host linker tool (`host/`) sit beside the CLI
+executable and determine the engine. Thinpack follows installer symlinks to find them. The
+CLI checks the kit's version, target and runtime API, and reuses a runtime linked for the
+same kit ID and capability set. The packed runtime verifies the payload's version, backend
+and capability-set hash at startup.
 
 `$THINPACK_CACHE` and `$XDG_CACHE_HOME/thinpack` override the default cache directory.
 The default is `~/.cache/thinpack` on Unix and `%LOCALAPPDATA%\thinpack\cache` on
-Windows. Linked runtimes are under `link-kits/<kit-id>/<caps-hash>`.
+Windows. Linked runtimes are under `link-kits/<kit-id>/<caps-hash>` and their metadata
+records the target triple.
+
+## Cross-compiling
+
+`thinpack pack --target <triple>` builds an executable for another supported target. The
+host CLI uses its bundled `host/bin/lld` (or `host/bin/lld.exe` on Windows) to link the
+relocatable runtime inputs from a target kit; it never executes target binaries. Pass the
+target kit with `--link-kit <dir>`, or place it at `<exe-dir>/link-kits/<triple>/`. Without
+`--target`, `--link-kit` infers the target from `kit.json`. The adjacent `link-kit/` remains
+the default for the host target.
+
+```sh
+thinpack pack app.js --target aarch64-apple-darwin \
+  --link-kit /path/to/thinpack-aarch64-apple-darwin/link-kit \
+  -o app-macos
+```
+
+The bundled host LLD supports the GNU, Darwin, and COFF link formats, so a Linux GNU host
+distribution that ships `host/bin/lld` can cross-pack every target kit. Static musl
+distributions ship only the static `host/bin/ld` linker: they link musl apps natively and
+cannot cross-pack. On hosts with `host/bin/lld`, musl kits use their GNU-compatible link
+arguments with that host LLD (GNU flavor); on a native musl host they use `host/bin/ld`.
+Only `pack` accepts `--target` and `--link-kit`; `run` and `warm-cache` resolve host
+runtimes. Cross-packing uses the same payload analysis as native
+packing, and the target runtime provides its own `process.platform`, architecture and
+built-in modules. Platform-specific native addons and optional dependencies must be
+installed for the target in the project's `node_modules` tree (for example with npm's
+`--os`/`--cpu` or pnpm's `supportedArchitectures`); the analyzer packs files from that
+tree as-is. The release workflow cross-packs a smoke executable for every target on Linux
+and runs those artifacts on their native platforms.
 
 The analyzer follows conditional `require` calls when both branches name modules. For module names
 supplied at runtime, use `--with` to include the required built-ins explicitly. `--strict` makes
@@ -91,8 +123,15 @@ is packed only when it is below the project root and not `node_modules`; a packa
 when `path.dirname(require.resolve("<package>"))` is assigned to an object property, because
 Node-RED scans its `@node-red/nodes` package tree that way. Other project package roots and
 arbitrary directories still need `--include`. `path.join`, `path.resolve`, string concatenation, and
-single-assignment bindings of them are evaluated. A `require` of one constant path built that way
-packs the named file. A computed `require`/`import` whose loaded binding has a
+single-assignment bindings of them are evaluated. A literal
+`new URL('./asset', import.meta.url)` is packed as data when it is held in a stable plain binding or
+an object property, even if a later runtime key selects which property is used; the `URL`
+constructor and `import.meta.url` must be unmodified. TypeScript-compiled
+`(0, path_1.join)(...)` and `(0, path_1.resolve)(...)` call forms are evaluated like direct path
+calls, including `const path_1 = require('path')` aliases. A `require` of one constant path built
+that way packs the named file. A chained `createRequire(import.meta.url).resolve('pkg/subpath')`
+follows the literal target like `require.resolve`, with the same `import.meta.url` stability
+requirement. A computed `require`/`import` whose loaded binding has a
 `path.join`/`path.resolve` call with a literal `__dirname` directory and one final computed
 segment, whose argument is a concatenation such as `'./plugins/' + name`, or whose argument is a
 template literal naming ``./commands/${command}.js``, makes that directory's matching files module
@@ -130,6 +169,19 @@ adding files the analyzer cannot see. Every loaded dependency package also carri
 `package.json`, so packages that locate their own manifest at run time work without `--include`.
 An optional module that cannot be parsed stays in the payload as raw data with a warning; if a
 required edge later reaches it, the parse error still fails the pack.
+
+Directories selected at run time by common package loaders are followed without `--include`:
+yargs `commandDir(...)` calls on a `yargs` value (including a command `builder(yargs)` parameter)
+and direct `require-directory(...)` calls pack the referenced command directory, resolving a
+relative directory against the calling module. yargs' default direct `.js` files, and
+`require-directory`'s recursive `.js`/`.json` defaults, are matched case-insensitively; literal
+`recurse` and `extensions` options are honored. For `node-gyp-build` calls, packing selects the
+addon the pack target's runtime would load: the first compatible `.node` in `build/Release`
+(or `build/Debug`), otherwise the winning `.node` from the matching
+`prebuilds/<platform>-<arch>` tuple and tag set for the target platform, architecture and libc.
+Other platform binaries and non-`.node` build artifacts stay out. A statically named directory
+or the expected prebuild path with no usable addon produces a warning; dynamically computed
+directories stay unanalyzed.
 
 Use the narrowest include paths that cover the files the app loads. An included file appears
 under `/app` at its path relative to the project root. A directory include also packs its other
@@ -331,7 +383,7 @@ thinpack pack dist/cli.js -o my-cli
 
 ### Native addons
 
-A `.node` file resolved by `require` or `import` is packed as data without parsing.
+A Node-API `.node` file resolved by `require` or `import` is packed as data without parsing.
 The runtime loads the host file when it exists outside `/app`, or the payload bytes
 (staged in a private temporary file for `dlopen`), and bridges Node-API calls onto
 QuickJS. No extra flag is needed for a project or dependency `.node` file:
@@ -345,7 +397,9 @@ read its bytes with `node:sea.getRawAsset('addon')`, write them to a temporary `
 file, and `require` that file. Both symbol-based (`napi_register_module_v1`) and legacy
 `napi_module_register` registration are supported. Packing inspects `.node` symbol tables
 for ELF/Mach-O/PE: required legacy V8/NAN addons fail with a path-specific diagnostic, and
-optional/guarded references warn while remaining packed as data. Legacy V8/NAN addons,
+optional/guarded references warn and are omitted from the payload so `require()` throws a
+catchable error and the package can use its fallback. Explicit `--include` entries are
+required and follow the same rejection. Legacy V8/NAN addons,
 automatic native-library discovery, `napi_get_uv_event_loop` and experimental Node-API
 entry points are unsupported; see [Compatibility gaps](gaps.md#native-addons).
 Linux ELF, macOS and Windows QuickJS link kits export the canonical `napi_*` and
@@ -528,6 +582,9 @@ limits are:
   `package.json` config is not interpreted; assets must be statically traceable
   from code (including `||`/`??` fallbacks rooted at `__dirname`) or added with
   `--include`/`--asset`.
+- Cross-target packing (`--target`) requires a compatible target link kit; `run` and
+  `warm-cache` are host-only, and target-specific native addons or optional dependencies
+  must already be present in the host project tree.
 - The artifact's `process.argv` is `[execPath, entryPath, ...args]`, matching
   Node's `[execPath, scriptPath, ...args]` shape; every argument goes to the
   app. Node CLI options (`--require`, `--import`, `--loader`) are not runtime

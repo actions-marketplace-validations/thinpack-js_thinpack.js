@@ -6,6 +6,13 @@ This page lists observable differences from Node.js and the platform or
 implementation limits behind them. Fixed gaps are removed; API coverage and
 usage are documented in the [runtime reference](reference.md).
 
+## Packaging
+
+- A packed payload is limited to 256 MiB (268,435,456 bytes) of uncompressed
+  file and asset data. `thinpack pack` and the direct pack APIs reject larger
+  payloads before compression or output creation instead of emitting an
+  artifact the runtime cannot load (`crates/thinpack-pack/src/lib.rs`).
+
 ## Engine
 
 - Thinpack uses unmodified QuickJS-NG 0.18 as an interpreter: there is no JIT
@@ -159,6 +166,15 @@ usage are documented in the [runtime reference](reference.md).
   (`aes-128-cbc`, `aes-192-cbc`, `aes-256-cbc`); other legacy PEM ciphers fail
   with `ERR_CRYPTO_UNKNOWN_CIPHER`
   (`crates/node/crypto/src/ops/keys.rs`, `keypair.js`, `ec.rs`, `pem.rs`).
+- `X509Certificate` exposes Node's certificate properties (`subject`, `issuer`,
+  `validFrom`/`validTo`, `validFromDate`/`validToDate`, `serialNumber`,
+  `fingerprint*`, `publicKey`, `raw`, `ca`, `subjectAltName`, `infoAccess`,
+  `keyUsage`, `signatureAlgorithm*`, `toString`/`toJSON`), `toLegacyObject`,
+  `checkHost`/`checkEmail`/`checkIP`, `checkIssued`, `checkPrivateKey` and
+  `verify`, parsing PEM or DER through a shared `thinpack-node-x509` crate used
+  by TLS as well. DSA/Ed448 public keys and uncommon ECDSA hash/curve
+  combinations (such as P-256/P-384 with SHA-1) are not verified
+  (`crates/node/x509/src/lib.rs`, `crates/node/crypto/src/ops/x509.rs`).
 
 ## File system
 
@@ -172,10 +188,11 @@ usage are documented in the [runtime reference](reference.md).
 ## Native addons
 
 - Node-API addons (`.node`) load from a host path or from the packed payload.
-  Packing carries a `.node` file as data after inspecting its ELF/Mach-O/PE
-  symbols: a required legacy V8/NAN addon fails the pack with a path-specific
-  diagnostic, while optional/guarded legacy references warn and remain packed as
-  data (and still fail if loaded at runtime). At run time the loader extracts
+  Packing inspects a `.node` file's ELF/Mach-O/PE symbols before carrying it as
+  data: a required legacy V8/NAN addon fails the pack with a path-specific
+  diagnostic, while optional/guarded legacy references warn and are omitted from
+  the payload so loading one throws a catchable module error and the package can
+  use its fallback. At run time the loader extracts
   `.node` bytes to a private temporary file and calls the addon's registration
   entry (`napi_register_module_v1` or the legacy `napi_module_register`
   constructor flow) while the runtime's exported `napi_*` and `node_api_*`
@@ -193,15 +210,22 @@ usage are documented in the [runtime reference](reference.md).
 - Real Linux runtime checks cover `better-sqlite3` 13.2.0 (BigInt,
   `Uint8Array`, type tags, finalizers), the `@swc/core` 1.16.32 carrier,
   `unrs-resolver` 1.13.0 and prebuilt addons using either registration path,
-  including `usb` prebuilds discovered through node-gyp-build.
+  including `usb` prebuilds discovered through node-gyp-build. Packing selects
+  the compatible `build/Release`/`build/Debug` addon or the winning
+  `prebuilds/<platform>-<arch>` tag for the pack target, so cross-target packs
+  carry the addon the target runtime selects rather than every platform binary.
 - Still unsupported at runtime: legacy V8/NAN addons (required ones are
-  rejected at pack time; guarded ones warn and fail if loaded), automatic
-  native-library discovery, `napi_get_uv_event_loop` (there is no libuv loop to
-  return), and experimental N-API entry points such as
-  `node_api_post_finalizer`, shared ArrayBuffer helpers,
-  `node_api_create_object_with_properties` and `node_api_set_prototype`.
-  Explicit `--asset` entries are not symbol-inspected. A missing imported symbol
-  fails the shared-library load loudly instead of returning a stub.
+  rejected at pack time; guarded ones are omitted from the payload and fail
+  with a catchable module-load error if loaded), `node-pre-gyp`-style downloads
+  and custom native-loading paths outside node-gyp-build's build/prebuilds
+  layout (include them with `--include` or `--asset`), automatic native-library
+  discovery, `napi_get_uv_event_loop` (there is no libuv loop to return), and
+  experimental N-API entry points such as `node_api_post_finalizer`, shared
+  ArrayBuffer helpers, `node_api_create_object_with_properties` and
+  `node_api_set_prototype`. Explicit `--include` entries are required and follow
+  the same pack-time rejection; explicit `--asset` entries are not
+  symbol-inspected. A missing imported symbol fails the shared-library load
+  loudly instead of returning a stub.
 - Every QuickJS link kind exports the canonical symbol list in
   `crates/thinpack-engine-rquickjs/napi-symbols.txt`: Linux ELF link kits pass
   `--export-dynamic-symbol`, macOS kits pass `-exported_symbol`, and Windows GNU
@@ -246,6 +270,17 @@ usage are documented in the [runtime reference](reference.md).
   Assets are packed when static analysis can trace their paths (including
   `||`/`??` fallbacks rooted at `__dirname`) or when passed explicitly with
   `--include`/`--asset`.
+- Cross-target packing (`thinpack pack --target <triple> --link-kit <dir>`) uses
+  target kit data with the host linker (`host/bin/lld`); native musl distributions
+  ship only `host/bin/ld` and cannot cross-pack. `run`/`warm-cache` are host-only,
+  and target-specific `.node` addons and optional dependencies must already be
+  installed for the target in `node_modules`; the analyzer does not filter packages
+  by target `os`/`cpu` fields.
+- Built-in `require('...')` calls inside browserify-style module table wrappers
+  are followed only when the wrapper keeps its local `require` parameter and
+  the inline dependency map marks the literal as `undefined`. Minified wrappers
+  with renamed parameters or computed specifiers still need `--with` or
+  `--include`.
 
 ## Networking
 

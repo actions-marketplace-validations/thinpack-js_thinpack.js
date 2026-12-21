@@ -21,7 +21,7 @@ use thinpack_resolve::{Conditions, Resolver, normalize};
 
 use crate::path_util::{self, PathValue};
 use crate::require;
-use crate::static_path::PathContext;
+use crate::static_path::{self, PathContext};
 
 /// A value the path-helper evaluator can prove.
 #[derive(Clone, Debug)]
@@ -81,7 +81,7 @@ pub(crate) fn imported_call(
     if !call.arguments.is_empty() {
         return None;
     }
-    let Expression::Identifier(identifier) = call.callee.without_parentheses() else {
+    let Expression::Identifier(identifier) = static_path::call_callee(&call.callee) else {
         return None;
     };
     let symbol = require::referenced_symbol(identifier, semantic.scoping())?;
@@ -163,6 +163,29 @@ fn exported_function<'a>(
         }
     }
     None
+}
+
+fn is_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "existsSync" | "fileURLToPath" | "join" | "resolve" | "dirname" | "basename"
+    )
+}
+
+fn builtin_modules(name: &str) -> &'static [&'static str] {
+    match name {
+        "existsSync" => &["fs", "node:fs"],
+        "fileURLToPath" => &["url", "node:url"],
+        "join" | "resolve" | "dirname" | "basename" => &[
+            "path",
+            "node:path",
+            "path/posix",
+            "node:path/posix",
+            "path/win32",
+            "node:path/win32",
+        ],
+        _ => &[],
+    }
 }
 
 struct Evaluator<'a, 'r> {
@@ -407,20 +430,34 @@ impl<'a> Evaluator<'a, '_> {
     }
 
     fn call(&mut self, call: &CallExpression<'a>) -> Value {
-        if let Expression::StaticMemberExpression(member) = call.callee.without_parentheses() {
-            if member.property.name == "includes" {
-                return self.includes_call(member, call);
+        let callee = static_path::call_callee(&call.callee);
+        match callee {
+            Expression::Identifier(identifier) => {
+                let name = identifier.name.as_str();
+                if is_builtin_name(name)
+                    && require::named_import(callee, self.semantic, name, builtin_modules(name))
+                    && let Some(value) = self.builtin_call(name, call)
+                {
+                    return value;
+                }
+                self.local_call(identifier, call)
             }
-            return Value::Unknown;
+            Expression::StaticMemberExpression(member) if member.property.name == "includes" => {
+                self.includes_call(member, call)
+            }
+            Expression::StaticMemberExpression(member) => {
+                let name = member.property.name.as_str();
+                if is_builtin_name(name)
+                    && require::module_source(&member.object, self.semantic)
+                        .is_some_and(|source| builtin_modules(name).contains(&source))
+                    && let Some(value) = self.builtin_call(name, call)
+                {
+                    return value;
+                }
+                Value::Unknown
+            }
+            _ => Value::Unknown,
         }
-        let Expression::Identifier(identifier) = call.callee.without_parentheses() else {
-            return Value::Unknown;
-        };
-        let name = identifier.name.as_str();
-        if let Some(value) = self.builtin_call(name, call) {
-            return value;
-        }
-        self.local_call(identifier, call)
     }
 
     fn includes_call(

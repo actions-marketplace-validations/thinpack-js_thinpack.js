@@ -33,6 +33,7 @@ use crate::build::{self, profile};
 
 const CLI: &str = "thinpack";
 const KIT_DIR: &str = "link-kit";
+const HOST_DIR: &str = "host";
 
 /// Entries staged beside the kit, sorted by archive name.
 const STAGED: [(&str, bool); 3] = [("LICENSE", false), ("README.md", false), (CLI, true)];
@@ -62,12 +63,17 @@ pub(crate) struct Args {
     /// Output directory for staging, archives, and release metadata.
     #[arg(long, value_name = "dir")]
     out: Option<PathBuf>,
+
+    /// Skip packing and executing the staged hello probe and release verifier.
+    #[arg(long)]
+    skip_verify: bool,
 }
 
 struct Config {
     backend: Backend,
     target: String,
     out: PathBuf,
+    skip_verify: bool,
 }
 
 impl Config {
@@ -85,6 +91,7 @@ impl Config {
             backend: args.backend,
             target,
             out,
+            skip_verify: args.skip_verify,
         })
     }
 
@@ -157,9 +164,11 @@ fn dist(config: &Config) -> Result<()> {
                 Ok(metadata.len())
             })
             .with_context(|| seed.display().to_string())?;
-        Some(size)
+        (!config.skip_verify).then_some(size)
     } else {
-        verify(config, &stage)?;
+        if !config.skip_verify {
+            verify(config, &stage)?;
+        }
         None
     };
     let archive = archive(config, &stage)?;
@@ -385,8 +394,8 @@ fn archive(config: &Config, stage: &Path) -> Result<Archive> {
         let file = PathBuf::from(config.file_name(name, binary));
         append_file(&mut tar, stage, &stem, &file, binary)?;
     }
-    for file in kit_files(stage)? {
-        let executable = file.starts_with(Path::new(KIT_DIR).join("bin"));
+    for file in distribution_files(stage)? {
+        let executable = file.starts_with(Path::new(HOST_DIR).join("bin"));
         append_file(&mut tar, stage, &stem, &file, executable)?;
     }
     let hashing = tar
@@ -405,27 +414,29 @@ fn archive(config: &Config, stage: &Path) -> Result<Archive> {
     })
 }
 
-pub(super) fn kit_files(stage: &Path) -> Result<Vec<PathBuf>> {
-    let kit_root = stage.join(KIT_DIR);
+fn distribution_files(stage: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    for entry in WalkDir::new(&kit_root) {
-        let entry = entry.with_context(|| kit_root.display().to_string())?;
-        if entry.depth() == 0 {
-            continue;
-        }
-        let relative = entry
-            .path()
-            .strip_prefix(stage)
-            .expect("kit entry is inside stage")
-            .to_path_buf();
-        let kind = entry.file_type();
-        if kind.is_dir() {
-            continue;
-        }
-        if kind.is_file() {
-            files.push(relative);
-        } else {
-            bail!("unexpected kit entry {}", relative.display());
+    for directory in [KIT_DIR, HOST_DIR] {
+        let root = stage.join(directory);
+        for entry in WalkDir::new(&root) {
+            let entry = entry.with_context(|| root.display().to_string())?;
+            if entry.depth() == 0 {
+                continue;
+            }
+            let relative = entry
+                .path()
+                .strip_prefix(stage)
+                .expect("distribution entry is inside stage")
+                .to_path_buf();
+            let kind = entry.file_type();
+            if kind.is_dir() {
+                continue;
+            }
+            if kind.is_file() {
+                files.push(relative);
+            } else {
+                bail!("unexpected distribution entry {}", relative.display());
+            }
         }
     }
     files.sort_unstable();

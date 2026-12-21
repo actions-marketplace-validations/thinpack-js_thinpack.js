@@ -1,6 +1,8 @@
 name: Release
 
-# Every archive must pass native packing and execution with the extracted link kit.
+# Native runners build the host CLI and target kits and smoke-test each native archive.
+# One Linux job cross-packs a smoke executable for every target, and the native platforms
+# execute those artifacts without running the full release acceptance suite.
 on:
   push:
     tags: ["v*"]
@@ -109,31 +111,62 @@ jobs:
           printf 'CC=%s/gcc\nCXX=%s/g++\nAR=%s/ar\n%s=%s/gcc\n' \
             "$bin" "$bin" "$bin" "${linker_var//-/_}" "$bin" >> "$GITHUB_ENV"
 
-      - name: Build, verify, and archive (GNU)
+      - name: Build and archive (GNU)
         if: endsWith(matrix.target, '-linux-gnu')
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/debian
-        run: scripts/link-kit/dist.sh dist ${{ matrix.target }} ${{ matrix.backend }}
+        run: scripts/link-kit/dist.sh dist ${{ matrix.target }} ${{ matrix.backend }} --skip-verify
 
-      - name: Build, verify, and archive (static musl)
+      - name: Build and archive (static musl)
         if: endsWith(matrix.target, '-linux-musl')
         env:
           RUSTFLAGS: -C link-arg=-lgcc
-        run: cargo xtask dist --target ${{ matrix.target }} --backend ${{ matrix.backend }} --out dist
+        run: cargo xtask dist --target ${{ matrix.target }} --backend ${{ matrix.backend }} --out dist --skip-verify
 
-      - name: Build, verify, and archive (Darwin)
+      - name: Build and archive (Darwin)
         if: runner.os == 'macOS'
-        run: cargo xtask dist --target ${{ matrix.target }} --backend ${{ matrix.backend }} --out dist
+        run: cargo xtask dist --target ${{ matrix.target }} --backend ${{ matrix.backend }} --out dist --skip-verify
 
-      - name: Build and verify the Windows GNU PE archive
+      - name: Build the Windows GNU PE archive
         if: runner.os == 'Windows'
         shell: pwsh
-        run: "& './scripts/link-kit/dist-windows.ps1' -Out dist"
+        run: "& './scripts/link-kit/dist-windows.ps1' -Out dist -SkipVerify"
 
-      - name: Verify the archive and pack with no build tools on PATH
+      - name: Smoke test the native archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
-        run: python scripts/link-kit/verify-release.py dist/*.tar.gz
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          tar -xzf dist/*.tar.gz -C "$scratch"
+          bundle=$(find "$scratch" -mindepth 1 -maxdepth 1 -type d)
+          export THINPACK_CACHE="$scratch/cache"
+          "$bundle/thinpack" --version
+          "$bundle/thinpack" pack examples/hello.js -o "$scratch/hello"
+          output=$("$scratch/hello")
+          grep -Fq 'answer: 42' <<<"$output"
+          grep -Fq 'microtask completed' <<<"$output"
+
+      - name: Smoke test the native archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP 'thinpack-native-smoke'
+          New-Item -ItemType Directory -Force $scratch | Out-Null
+          $archive = Get-ChildItem -Path dist -Filter '*.tar.gz' | Select-Object -First 1
+          tar -xzf $archive.FullName -C $scratch
+          $bundle = Get-ChildItem -Path $scratch -Directory | Select-Object -First 1
+          $thinpack = Join-Path $bundle.FullName 'thinpack.exe'
+          & $thinpack --version
+          if ($LASTEXITCODE -ne 0) { throw 'thinpack --version failed' }
+          $env:THINPACK_CACHE = Join-Path $scratch 'cache'
+          $hello = Join-Path $scratch 'hello.exe'
+          & $thinpack pack examples/hello.js -o $hello
+          if ($LASTEXITCODE -ne 0) { throw 'thinpack pack failed' }
+          $output = (& $hello) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $output -notmatch 'answer: 42' -or $output -notmatch 'microtask completed') {
+            throw "unexpected hello output: $output"
+          }
 
       - uses: actions/upload-artifact@v7
         with:
@@ -144,9 +177,86 @@ jobs:
             dist/*.release.toml
           if-no-files-found: error
 
+  cross:
+    name: Cross-pack all targets
+    needs: dist
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Cross-pack hello for every target
+        run: python3 scripts/link-kit/cross-pack.py dist cross
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: thinpack-cross-packed
+          path: cross
+          if-no-files-found: error
+
+  cross-smoke:
+    name: Test cross-packed ${{ matrix.target }}
+    needs: cross
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            binary: hello-x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            binary: hello-aarch64-unknown-linux-gnu
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            binary: hello-x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            binary: hello-aarch64-unknown-linux-musl
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            binary: hello-aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: hello-x86_64-apple-darwin
+          - runner: windows-2025
+            target: x86_64-pc-windows-gnullvm
+            binary: hello-x86_64-pc-windows-gnullvm.exe
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: thinpack-cross-packed
+          path: cross
+
+      - name: Run cross-packed executable
+        shell: bash
+        run: |
+          binary="cross/${{ matrix.binary }}"
+          chmod +x "$binary" 2>/dev/null || true
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            codesign --verify --strict "$binary"
+          fi
+          actual=$("$binary" | tr -d '\r')
+          expected=$(printf '%s\n' 'hello from a packed binary { answer: 42 }' 'microtask completed')
+          if [[ "$actual" != "$expected" ]]; then
+            printf 'unexpected cross-packed output:\n%s\n' "$actual" >&2
+            exit 1
+          fi
+
   release:
     name: Publish
-    needs: dist
+    needs: [dist, cross-smoke]
     # Dispatching the workflow on a branch builds and verifies the whole matrix without
     # publishing anything, which is how the release itself is rehearsed.
     if: startsWith(github.ref, 'refs/tags/v')

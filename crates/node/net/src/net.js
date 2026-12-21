@@ -24,7 +24,7 @@
   const { Duplex } = require("node:stream");
   const { EventEmitter } = require("node:events");
   const { codes, opErrorParts } = require("node:thinpack/internal/errors");
-  const { BlockList } = require("node:thinpack/internal/blocklist");
+  const { BlockList, SocketAddress } = require("node:thinpack/internal/blocklist");
   const { isIP, isIPv4, isIPv6 } = require("node:thinpack/internal/net");
   const { UVException } = require("node:thinpack/internal/errors");
   const { parseAddress } = require("node:thinpack/internal/net/address");
@@ -139,6 +139,7 @@
       super({ ...options, allowHalfOpen: options.allowHalfOpen ?? false });
       this.connecting = false;
       this.encrypted = false;
+      this.timeout = 0;
       this.remoteAddress = undefined;
       this.remotePort = undefined;
       this.remoteFamily = undefined;
@@ -231,7 +232,7 @@
       this.#attempt = (Socket.nextAttempt = (Socket.nextAttempt ?? 0) + 1);
       if (callback) this.once("connect", callback);
       if (options.timeout) {
-        this.setTimeout(options.timeout, () => this.destroy(new Error("Connect timeout")));
+        this.setTimeout(options.timeout);
       }
 
       const connecting = path === undefined
@@ -450,6 +451,7 @@
         this.#timeout = null;
         this.#timeoutDuration = milliseconds;
       }
+      this.timeout = milliseconds;
       if (callback) {
         if (milliseconds > 0) this.once("timeout", callback);
         else this.removeListener("timeout", callback);
@@ -740,6 +742,7 @@
     Stream: Socket,
     Server: ServerExport,
     BlockList,
+    SocketAddress,
     createServer: (options, connectionListener) => new Server(options, connectionListener),
     connect,
     createConnection: connect,

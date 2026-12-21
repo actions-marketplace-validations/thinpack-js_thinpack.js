@@ -76,6 +76,24 @@ mod unix {
         (entry, root.to_path_buf())
     }
 
+    #[cfg(target_os = "linux")]
+    fn quickjs_runtime() -> PathBuf {
+        let current_exe = std::env::current_exe().expect("test executable path");
+        let test_target = current_exe
+            .ancestors()
+            .find(|dir| dir.file_name().is_some_and(|name| name == "debug"))
+            .map(|dir| dir.join("thinpack-rt"));
+        let env_target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(|dir| PathBuf::from(dir).join("debug/thinpack-rt"));
+        let workspace_target =
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/thinpack-rt"));
+        [test_target, env_target, workspace_target]
+            .into_iter()
+            .flatten()
+            .find(|path| path.is_file())
+            .expect("QuickJS runtime built by `cargo xtask lint`")
+    }
+
     #[test]
     fn required_legacy_v8_addon_fails_pack_with_its_path() {
         let directory = TempDir::new("legacy-v8-addon");
@@ -113,7 +131,7 @@ mod unix {
     }
 
     #[test]
-    fn guarded_legacy_addon_warns_but_packs_as_data() {
+    fn guarded_legacy_addon_warns_and_is_omitted_from_payload() {
         let directory = TempDir::new("guarded-legacy-addon");
         let (entry, root) =
             write_native_addon_fixture(&directory, "try { require('./legacy.node'); } catch {}\n");
@@ -138,17 +156,172 @@ mod unix {
         assert!(stderr.contains("legacy V8/NAN"), "{stderr}");
         assert!(stderr.contains("node_module_register"), "{stderr}");
         assert!(stderr.contains("optional or guarded"), "{stderr}");
+        assert!(stderr.contains("omitted from the payload"), "{stderr}");
+        assert!(stderr.contains("catchable"), "{stderr}");
 
         let pack = thinpack_pack::read_from_executable(&output)
             .expect("read packed executable")
             .expect("packed payload");
-        let record = pack
-            .manifest
-            .files
-            .iter()
-            .find(|file| file.path == "/app/legacy.node")
-            .expect("guarded addon is packed as data");
-        assert_eq!(pack.slice_of(record).as_deref(), Some(addon.as_slice()));
+        assert!(
+            !pack
+                .manifest
+                .files
+                .iter()
+                .any(|file| file.path == "/app/legacy.node"),
+            "guarded legacy addon must not be packed: {:?}",
+            pack.manifest
+                .files
+                .iter()
+                .map(|file| &file.path)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn explicitly_included_legacy_addon_fails_pack() {
+        let directory = TempDir::new("included-legacy-addon");
+        let (entry, root) = write_native_addon_fixture(&directory, "console.log('app');\n");
+        fs::write(
+            root.join("legacy.node"),
+            native_addon_object(&["addon_init"], &["node_module_register"]),
+        )
+        .expect("write legacy addon");
+        let output = root.join("packed-app");
+
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &root,
+            &entry,
+            &[
+                "--include",
+                "legacy.node",
+                "--output",
+                output.to_str().expect("output path is UTF-8"),
+            ],
+        );
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success(),
+            "packed an explicitly included legacy addon: {error}"
+        );
+        assert!(error.contains("legacy.node"), "{error}");
+        assert!(error.contains("legacy V8/NAN"), "{error}");
+        assert!(error.contains("node_module_register"), "{error}");
+        assert!(!output.exists(), "pack wrote an unsupported artifact");
+    }
+
+    #[test]
+    fn required_edge_promoted_legacy_addon_fails_pack() {
+        let directory = TempDir::new("promoted-legacy-addon");
+        let (entry, root) = write_native_addon_fixture(
+            &directory,
+            "try { require('./legacy.node'); } catch {}\nrequire('./other.cjs');\n",
+        );
+        fs::write(root.join("other.cjs"), "require('./legacy.node');\n").expect("write other");
+        fs::write(
+            root.join("legacy.node"),
+            native_addon_object(&["addon_init"], &["node_module_register"]),
+        )
+        .expect("write legacy addon");
+        let output = root.join("packed-app");
+
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &root,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success(),
+            "packed a legacy addon promoted by a required edge: {error}"
+        );
+        assert!(error.replace('\\', "/").contains("legacy.node"), "{error}");
+        assert!(error.contains("legacy V8/NAN"), "{error}");
+        assert!(!output.exists(), "pack wrote an unsupported artifact");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guarded_legacy_addon_omission_allows_catchable_fallback_in_packed_app() {
+        let directory = TempDir::new("guarded-legacy-addon-runtime");
+        let root = directory.path();
+        let entry = root.join("main.cjs");
+        fs::write(
+            root.join("package.json"),
+            r#"{ "name": "app", "type": "commonjs" }"#,
+        )
+        .expect("write package manifest");
+        fs::write(
+            &entry,
+            "let addon = 'fallback';\n\
+             try {\n\
+               addon = require('./legacy.node');\n\
+             } catch (error) {\n\
+               if (error.code !== 'MODULE_NOT_FOUND') throw error;\n\
+             }\n\
+             console.log(addon);\n",
+        )
+        .expect("write entry");
+        fs::write(
+            root.join("legacy.node"),
+            native_addon_object(&["addon_init"], &["node_module_register"]),
+        )
+        .expect("write legacy addon");
+        let quickjs = quickjs_runtime();
+        let cli = copy_cli(&directory);
+        let kit = root.join("link-kit");
+        fake_link_kit(&kit, env!("CARGO_PKG_VERSION"));
+        fs::create_dir_all(kit.join("lib")).expect("create fake kit library directory");
+        fs::write(kit.join("lib/libiwasm.so"), b"fake WAMR library")
+            .expect("write fake WAMR library");
+        let runtime_template = kit.join("runtime-template");
+        fs::copy(&quickjs, &runtime_template).expect("install QuickJS runtime template");
+        fs::set_permissions(
+            &runtime_template,
+            fs::metadata(&quickjs)
+                .expect("QuickJS runtime metadata")
+                .permissions(),
+        )
+        .expect("preserve QuickJS runtime permissions");
+        let output = root.join("packed-app");
+        let output_arg = output.to_str().expect("output path is UTF-8");
+        let mut args = vec!["--output", output_arg];
+        for module in all_capability_names() {
+            args.push("--with");
+            args.push(module);
+        }
+
+        let packed = run_pack_raw(&cli, root, &entry, &args);
+        assert!(
+            packed.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&packed.stderr)
+        );
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert!(
+            !pack
+                .manifest
+                .files
+                .iter()
+                .any(|file| file.path == "/app/legacy.node")
+        );
+
+        let mut command = Command::new(&output);
+        command.current_dir(root);
+        let result = run_with_timeout(&mut command);
+        assert!(
+            result.status.success(),
+            "packed app failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout),
+            "fallback\n",
+            "require() must throw a catchable missing-module error"
+        );
     }
 
     #[test]
@@ -367,20 +540,7 @@ mod unix {
         let root = directory.path();
         let (entry, expected_assets) = write_parallel_host_asset_project(root, ASSET_COUNT);
 
-        let current_exe = std::env::current_exe().expect("test executable path");
-        let test_target = current_exe
-            .ancestors()
-            .find(|dir| dir.file_name().is_some_and(|name| name == "debug"))
-            .map(|dir| dir.join("thinpack-rt"));
-        let env_target = std::env::var_os("CARGO_TARGET_DIR")
-            .map(|dir| PathBuf::from(dir).join("debug/thinpack-rt"));
-        let workspace_target =
-            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/thinpack-rt"));
-        let quickjs = [test_target, env_target, workspace_target]
-            .into_iter()
-            .flatten()
-            .find(|path| path.is_file())
-            .expect("QuickJS runtime built by `cargo xtask lint`");
+        let quickjs = quickjs_runtime();
         let cli = copy_cli(&directory);
         let kit = root.join("link-kit");
         fake_link_kit(&kit, env!("CARGO_PKG_VERSION"));
@@ -2106,11 +2266,18 @@ import fs, { readFileSync as read } from 'node:fs';
 fs.readFileSync(new URL('./direct.json', import.meta.url), 'utf8');
 const aliased = new URL('./aliased.json', import.meta.url);
 read(aliased, 'utf8');
+const stored = {
+  direct: new URL('./stored.json', import.meta.url),
+};
+const plain = new URL('./plain.json', import.meta.url);
+console.log(stored.direct, plain);
 ",
         )
         .expect("write entry reading module URL assets");
         fs::write(cases.join("direct.json"), "{\"direct\":true}\n").expect("write direct asset");
         fs::write(cases.join("aliased.json"), "{\"aliased\":true}\n").expect("write aliased asset");
+        fs::write(cases.join("stored.json"), "{\"stored\":true}\n").expect("write stored asset");
+        fs::write(cases.join("plain.json"), "{\"plain\":true}\n").expect("write plain asset");
 
         fake_link_kit(
             &directory.path().join("link-kit"),
@@ -2138,7 +2305,95 @@ read(aliased, 'utf8');
             .iter()
             .map(|file| file.path.as_str())
             .collect::<Vec<_>>();
-        for expected in ["/app/cases/direct.json", "/app/cases/aliased.json"] {
+        for expected in [
+            "/app/cases/direct.json",
+            "/app/cases/aliased.json",
+            "/app/cases/stored.json",
+            "/app/cases/plain.json",
+        ] {
+            assert!(files.contains(&expected), "{expected} missing: {files:?}");
+        }
+    }
+
+    #[test]
+    fn chained_create_require_resolve_and_typescript_comma_paths_are_packed() {
+        let directory = TempDir::new("chained-resolve-ts-paths");
+        fs::write(
+            directory.path().join("package.json"),
+            r#"{ "name": "chained-resolve-ts-paths", "type": "module" }"#,
+        )
+        .expect("write package manifest");
+        let entry = directory.path().join("main.mjs");
+        fs::write(
+            &entry,
+            r"
+import { createRequire } from 'node:module';
+import 'pkg/lib/load.js';
+console.log(createRequire(import.meta.url).resolve('skills/bin/cli.mjs'));
+",
+        )
+        .expect("write entry");
+        fs::create_dir_all(directory.path().join("node_modules/pkg/lib"))
+            .expect("create package lib");
+        fs::write(
+            directory.path().join("node_modules/pkg/package.json"),
+            r#"{ "name": "pkg", "type": "commonjs" }"#,
+        )
+        .expect("write pkg manifest");
+        fs::write(
+            directory.path().join("node_modules/pkg/lib/load.js"),
+            r#""use strict";
+const fs_1 = __importDefault(require("fs"));
+const path_1 = require("path");
+function __importDefault(mod) { return mod && mod.__esModule ? mod : { default: mod }; }
+const FN = 'data.json';
+console.log(fs_1.default.readFileSync((0, path_1.join)(__dirname, '..', FN), 'utf8').trim());
+"#,
+        )
+        .expect("write TypeScript-compiled loader");
+        fs::write(directory.path().join("node_modules/pkg/data.json"), "{}\n")
+            .expect("write joined asset");
+        fs::create_dir_all(directory.path().join("node_modules/skills/bin"))
+            .expect("create skills bin");
+        fs::write(
+            directory.path().join("node_modules/skills/package.json"),
+            r#"{ "name": "skills" }"#,
+        )
+        .expect("write skills manifest");
+        fs::write(
+            directory.path().join("node_modules/skills/bin/cli.mjs"),
+            "export const cli = 1;\n",
+        )
+        .expect("write resolved cli target");
+        fake_link_kit(
+            &directory.path().join("link-kit"),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            directory.path(),
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let files = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>();
+        for expected in [
+            "/app/node_modules/pkg/data.json",
+            "/app/node_modules/skills/bin/cli.mjs",
+        ] {
             assert!(files.contains(&expected), "{expected} missing: {files:?}");
         }
     }
@@ -2702,6 +2957,167 @@ new Worker(new URL('./not-used.mjs', import.meta.url));
                 .files
                 .iter()
                 .any(|file| file.path == "/app/node_modules/widget/unused.cjs")
+        );
+    }
+
+    #[test]
+    fn yargs_command_dir_is_packed_without_include() {
+        let directory = TempDir::new("yargs-command-dir");
+        let project = directory.path().join("project");
+        let package = project.join("node_modules/tool");
+        fs::create_dir_all(package.join("commands")).expect("create tool commands directory");
+        fs::create_dir_all(project.join("node_modules/yargs")).expect("create yargs directory");
+        fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write project manifest");
+        let entry = project.join("main.cjs");
+        fs::write(&entry, "require('tool');\n").expect("write entry");
+        fs::write(
+            project.join("node_modules/yargs/package.json"),
+            r#"{ "name": "yargs", "main": "index.js" }"#,
+        )
+        .expect("write yargs manifest");
+        fs::write(
+            project.join("node_modules/yargs/index.js"),
+            "module.exports = { commandDir() {} };\n",
+        )
+        .expect("write yargs stub");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "tool", "main": "cli.js" }"#,
+        )
+        .expect("write tool manifest");
+        fs::write(
+            package.join("cli.js"),
+            "const yargs = require('yargs');\nyargs.commandDir('commands');\n",
+        )
+        .expect("write tool entry");
+        fs::write(
+            package.join("commands/list.js"),
+            "module.exports = { command: 'list' };\n",
+        )
+        .expect("write command module");
+        fs::write(package.join("commands/NOTES.md"), "docs\n").expect("write command notes");
+
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &project,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "pack failed:\n{stderr}");
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let paths: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"/app/node_modules/tool/commands/list.js"),
+            "{paths:?}"
+        );
+        assert!(
+            !paths.contains(&"/app/node_modules/tool/commands/NOTES.md"),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn node_gyp_build_packs_only_the_matching_prebuild_tuple() {
+        let directory = TempDir::new("node-gyp-build-prebuild");
+        let project = directory.path().join("project");
+        let package = project.join("node_modules/widget");
+        let platform = if cfg!(target_os = "macos") {
+            "darwin"
+        } else if cfg!(target_os = "windows") {
+            "win32"
+        } else {
+            "linux"
+        };
+        let arch = if cfg!(target_arch = "x86_64") {
+            "x64"
+        } else if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            panic!("unsupported test architecture");
+        };
+        let matching = package.join(format!("prebuilds/{platform}-{arch}"));
+        let other = package.join(format!(
+            "prebuilds/{}-{arch}",
+            if platform == "win32" {
+                "linux"
+            } else {
+                "win32"
+            }
+        ));
+        fs::create_dir_all(&matching).expect("create matching prebuild directory");
+        fs::create_dir_all(&other).expect("create other prebuild directory");
+        fs::create_dir_all(project.join("node_modules/node-gyp-build"))
+            .expect("create node-gyp-build directory");
+        fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+            .expect("write project manifest");
+        let entry = project.join("main.cjs");
+        fs::write(&entry, "require('widget');\n").expect("write entry");
+        fs::write(
+            project.join("node_modules/node-gyp-build/package.json"),
+            r#"{ "name": "node-gyp-build", "main": "index.js" }"#,
+        )
+        .expect("write node-gyp-build manifest");
+        fs::write(
+            project.join("node_modules/node-gyp-build/index.js"),
+            "module.exports = (dir) => dir;\n",
+        )
+        .expect("write node-gyp-build stub");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "widget", "main": "index.cjs" }"#,
+        )
+        .expect("write widget manifest");
+        fs::write(
+            package.join("index.cjs"),
+            "module.exports = require('node-gyp-build')(__dirname);\n",
+        )
+        .expect("write widget entry");
+        fs::write(matching.join("node.napi.node"), b"matching prebuild")
+            .expect("write matching prebuild");
+        fs::write(other.join("node.napi.node"), b"other prebuild").expect("write other prebuild");
+
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &project,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "pack failed:\n{stderr}");
+        assert!(!stderr.contains("node-gyp-build"), "{stderr}");
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let paths: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        let expected =
+            format!("/app/node_modules/widget/prebuilds/{platform}-{arch}/node.napi.node");
+        assert!(paths.contains(&expected.as_str()), "{paths:?}");
+        assert!(
+            !paths
+                .iter()
+                .any(|path| path.contains("win32-") && platform != "win32")
+                && !paths
+                    .iter()
+                    .any(|path| path.contains("linux-") && platform != "linux"),
+            "{paths:?}"
         );
     }
 
@@ -3411,6 +3827,69 @@ module.exports = function loadSystemModule(networkEnabled) {
     }
 
     #[test]
+    fn events_and_stream_capabilities_omit_public_async_hooks() {
+        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+        for (name, source) in [
+            (
+                "events",
+                "const { EventEmitterAsyncResource } = require('events');\n\
+                 new EventEmitterAsyncResource('test');\n",
+            ),
+            (
+                "stream",
+                "const { Readable, finished } = require('stream');\n\
+                 finished(Readable.from(['ok']), () => {});\n",
+            ),
+        ] {
+            let directory = TempDir::new(&format!("{name}-async-hooks-capability"));
+            let entry = directory.path().join("main.js");
+            fs::write(&entry, source).expect("write entry");
+
+            let listed = run_pack(cli, directory.path(), &entry, &["--list-capabilities"]);
+            assert!(
+                listed.status.success(),
+                "{name}: capability listing failed:\n{}",
+                String::from_utf8_lossy(&listed.stderr)
+            );
+            let output = String::from_utf8_lossy(&listed.stdout);
+            assert!(
+                !output.lines().any(|line| line.starts_with("async_hooks ")),
+                "{name}: closure pulled public async_hooks:\n{output}"
+            );
+
+            fake_link_kit(
+                &directory.path().join("link-kit"),
+                env!("CARGO_PKG_VERSION"),
+            );
+            let packed_output = directory.path().join("packed");
+            let packed_output_arg = packed_output.to_str().expect("output path is UTF-8");
+            let packed = run_pack(
+                cli,
+                directory.path(),
+                &entry,
+                &["--output", packed_output_arg],
+            );
+            assert!(
+                packed.status.success(),
+                "{name}: packing failed:\n{}",
+                String::from_utf8_lossy(&packed.stderr)
+            );
+            let pack = thinpack_pack::read_from_executable(&packed_output)
+                .expect("read packed executable")
+                .expect("packed payload");
+            assert!(
+                !pack
+                    .manifest
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "async_hooks"),
+                "{name}: manifest pulled public async_hooks: {:?}",
+                pack.manifest.capabilities
+            );
+        }
+    }
+
+    #[test]
     fn auto_detected_globals_are_listed_and_packed() {
         let directory = TempDir::new("auto-detected-globals");
         let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
@@ -3555,6 +4034,57 @@ module.exports = function loadSystemModule(networkEnabled) {
             "{error}"
         );
         assert!(!invalid_output.exists());
+    }
+
+    #[test]
+    fn oversized_payloads_are_rejected_before_compression_in_every_mode() {
+        let directory = TempDir::new("oversized-payload");
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write app entry");
+        let oversized_len = thinpack_pack::MAX_BLOB_LEN + 1;
+        let asset = root.join("oversized.bin");
+        let file = fs::File::create(&asset).expect("create sparse asset");
+        file.set_len(oversized_len).expect("size sparse asset");
+        drop(file);
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+        let output = root.join("packed-app");
+        let output_arg = output.to_str().expect("packed output path is UTF-8");
+
+        for mode in ["fast", "balanced", "max"] {
+            let packed = run_pack(
+                cli,
+                root,
+                &entry,
+                &[
+                    "--compression",
+                    mode,
+                    "--asset",
+                    "oversized=oversized.bin",
+                    "--output",
+                    output_arg,
+                ],
+            );
+            let stderr = String::from_utf8_lossy(&packed.stderr);
+            assert!(
+                !packed.status.success(),
+                "{mode}: packed oversized payload: {stderr}"
+            );
+            assert!(stderr.contains("payload blob length"), "{mode}: {stderr}");
+            assert!(
+                stderr.contains(&format!(
+                    "payload blob length {oversized_len} exceeds the {} byte (256 MiB) limit",
+                    thinpack_pack::MAX_BLOB_LEN
+                )),
+                "{mode}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("compressing"),
+                "{mode}: compressed before rejecting: {stderr}"
+            );
+            assert!(!output.exists(), "{mode}: wrote broken output");
+        }
     }
 
     #[test]
@@ -3890,6 +4420,347 @@ module.exports = function loadSystemModule(networkEnabled) {
     }
 
     #[test]
+    fn cross_pack_uses_an_explicit_target_kit_and_host_linker() {
+        let directory = TempDir::new("cross-pack-explicit-kit");
+        let cli = copy_cli(&directory);
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        write_fake_host_linker(root);
+        let kit = root.join("macos-kit");
+        write_fake_kit_manifest(
+            &kit,
+            &"c".repeat(64),
+            env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            true,
+            "aarch64-apple-darwin",
+        );
+        let output = root.join("packed-macos");
+        let result = run_pack(
+            &cli,
+            root,
+            &entry,
+            &[
+                "--target",
+                "aarch64-apple-darwin",
+                "--link-kit",
+                kit.to_str().expect("kit path is UTF-8"),
+                "--output",
+                output.to_str().expect("output path is UTF-8"),
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "cross pack failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(output.is_file(), "cross pack wrote no executable");
+        assert_eq!(
+            fs::read_to_string(kit.join("link.log")).expect("linker log"),
+            "payload\n"
+        );
+    }
+
+    #[test]
+    fn cross_pack_infers_the_target_from_an_explicit_kit() {
+        let directory = TempDir::new("cross-pack-inferred-target");
+        let cli = copy_cli(&directory);
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        write_fake_host_linker(root);
+        let kit = root.join("macos-kit");
+        write_fake_kit_manifest(
+            &kit,
+            &"d".repeat(64),
+            env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            true,
+            "aarch64-apple-darwin",
+        );
+        let result = run_pack(
+            &cli,
+            root,
+            &entry,
+            &[
+                "--link-kit",
+                kit.to_str().expect("kit path is UTF-8"),
+                "--output",
+                "packed-macos",
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "cross pack failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(kit.join("link.log")).expect("linker log"),
+            "payload\n"
+        );
+    }
+
+    #[test]
+    fn cross_pack_caches_a_target_runtime_without_executing_it() {
+        let directory = TempDir::new("cross-pack-cached-target");
+        let cli = copy_cli(&directory);
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        write_fake_host_linker(root);
+        let kit = root.join("arm-kit");
+        let kit_id = "2".repeat(64);
+        let (target, architecture) = cross_elf_target();
+        write_fake_kit_manifest(
+            &kit,
+            &kit_id,
+            env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            true,
+            target,
+        );
+        let runtime = elf_object(architecture);
+        fs::write(kit.join("runtime-template"), &runtime).expect("write synthetic runtime");
+        let args = [
+            "--target",
+            target,
+            "--link-kit",
+            kit.to_str().expect("kit path is UTF-8"),
+            "--output",
+            "packed-arm",
+        ];
+        let result = run_pack(&cli, root, &entry, &args);
+        assert!(
+            result.status.success(),
+            "cross pack failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = root.join("packed-arm");
+        let manifest = thinpack_pack::read_manifest_from_executable(&output)
+            .expect("read cross artifact")
+            .expect("cross artifact carries a payload");
+        assert_eq!(manifest.entry, "/app/main.js");
+        assert_eq!(
+            fs::read_to_string(kit.join("link.log")).expect("linker log"),
+            "bare\n"
+        );
+        let cache = root.join("cache");
+        let [cached] = fs::read_dir(cache.join("link-kits").join(&kit_id))
+            .expect("kit cache directory")
+            .map(|entry| entry.expect("cache entry").path().join("thinpack-rt"))
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("one cached target runtime");
+        assert!(cached.is_file(), "{}", cached.display());
+        let metadata: serde_json::Value = serde_json::from_slice(
+            &fs::read(cached.with_file_name("meta.json")).expect("read cache metadata"),
+        )
+        .expect("decode cache metadata");
+        assert_eq!(metadata["target"], target);
+
+        let second = run_pack(&cli, root, &entry, &args);
+        assert!(
+            second.status.success(),
+            "cached cross pack failed: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(kit.join("link.log")).expect("linker log"),
+            "bare\n",
+            "a cached cross runtime must not invoke the host linker again"
+        );
+    }
+
+    #[test]
+    fn cross_pack_musl_kit_falls_back_to_host_lld() {
+        let directory = TempDir::new("cross-pack-musl-fallback");
+        let cli = copy_cli(&directory);
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        write_fake_host_linker(root);
+        let kit = root.join("musl-kit");
+        let (target, architecture) = cross_musl_target();
+        write_fake_kit_manifest_with_linker(
+            &kit,
+            &"3".repeat(64),
+            env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            true,
+            target,
+            "gnu-ld",
+        );
+        fs::write(kit.join("runtime-template"), elf_object(architecture))
+            .expect("write synthetic runtime");
+        let result = run_pack(
+            &cli,
+            root,
+            &entry,
+            &[
+                "--target",
+                target,
+                "--link-kit",
+                kit.to_str().expect("kit path is UTF-8"),
+                "--output",
+                "packed-musl",
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "cross musl pack failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(kit.join("link.log")).expect("linker log"),
+            "bare\n"
+        );
+    }
+
+    #[test]
+    fn cross_pack_finds_a_target_kit_in_link_kits() {
+        let directory = TempDir::new("cross-pack-sibling-kits");
+        let cli = copy_cli(&directory);
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        write_fake_host_linker(root);
+        let kit = root.join("link-kits/aarch64-apple-darwin");
+        write_fake_kit_manifest(
+            &kit,
+            &"e".repeat(64),
+            env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            true,
+            "aarch64-apple-darwin",
+        );
+        let result = run_pack(
+            &cli,
+            root,
+            &entry,
+            &[
+                "--target",
+                "aarch64-apple-darwin",
+                "--output",
+                "packed-macos",
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "cross pack failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(kit.join("link.log")).expect("linker log"),
+            "payload\n"
+        );
+    }
+
+    #[test]
+    fn cross_pack_rejects_malformed_macho_output() {
+        let directory = TempDir::new("cross-pack-malformed-macho");
+        let cli = copy_cli(&directory);
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        write_fake_host_linker(root);
+        let kit = root.join("macos-kit");
+        write_fake_kit_manifest(
+            &kit,
+            &"7".repeat(64),
+            env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            true,
+            "aarch64-apple-darwin",
+        );
+        fs::remove_file(kit.join("macho-header")).expect("remove fake Mach-O header");
+        let output = root.join("packed-macos");
+        let result = run_pack(
+            &cli,
+            root,
+            &entry,
+            &[
+                "--target",
+                "aarch64-apple-darwin",
+                "--link-kit",
+                kit.to_str().expect("kit path is UTF-8"),
+                "--output",
+                output.to_str().expect("output path is UTF-8"),
+            ],
+        );
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("cannot parse linked binary"), "{stderr}");
+        assert!(!output.exists(), "wrote an unvalidated cross artifact");
+    }
+
+    #[test]
+    fn cross_pack_rejects_a_kit_for_another_target() {
+        let directory = TempDir::new("cross-pack-target-mismatch");
+        let cli = copy_cli(&directory);
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        write_fake_host_linker(root);
+        let kit = root.join("macos-kit");
+        write_fake_kit_manifest(
+            &kit,
+            &"f".repeat(64),
+            env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            true,
+            "aarch64-apple-darwin",
+        );
+        let result = run_pack(
+            &cli,
+            root,
+            &entry,
+            &[
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--link-kit",
+                kit.to_str().expect("kit path is UTF-8"),
+            ],
+        );
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("unsupported link kit target"), "{stderr}");
+        assert!(!kit.join("link.log").exists(), "linked with mismatched kit");
+    }
+
+    #[test]
+    fn cross_pack_explains_a_missing_host_linker() {
+        let directory = TempDir::new("cross-pack-missing-host-linker");
+        let cli = copy_cli(&directory);
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+        let kit = root.join("macos-kit");
+        write_fake_kit_manifest(
+            &kit,
+            &"1".repeat(64),
+            env!("CARGO_PKG_VERSION"),
+            "quickjs",
+            true,
+            "aarch64-apple-darwin",
+        );
+        let result = run_pack(
+            &cli,
+            root,
+            &entry,
+            &[
+                "--target",
+                "aarch64-apple-darwin",
+                "--link-kit",
+                kit.to_str().expect("kit path is UTF-8"),
+            ],
+        );
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("cannot open host linker tool"), "{stderr}");
+    }
+
+    #[test]
     fn removed_pack_overrides_are_rejected() {
         let directory = TempDir::new("pack-template-option-rejected");
         let cli = copy_cli(&directory);
@@ -3897,18 +4768,29 @@ module.exports = function loadSystemModule(networkEnabled) {
         fs::write(&entry, "module.exports = 1;\n").expect("write entry");
         let legacy_runtime = directory.path().join("thinpack-rt");
         fs::write(&legacy_runtime, "legacy runtime\n").expect("write legacy runtime");
-        for (option, value) in [
-            ("--template", legacy_runtime.to_str().unwrap()),
-            ("--link-kit", "link-kit"),
+        let result = run_pack(
+            &cli,
+            directory.path(),
+            &entry,
+            &["--template", legacy_runtime.to_str().unwrap()],
+        );
+        assert_eq!(result.status.code(), Some(2), "accepted --template");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("unexpected argument '--template'"),
+            "unexpected --template error: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let entry_arg = entry.to_str().unwrap();
+        for subcommand in [
+            vec!["run", entry_arg, "--link-kit", "unused"],
+            vec!["warm-cache", entry_arg, "--link-kit", "unused"],
+            vec!["run", entry_arg, "--target", "unused"],
+            vec!["warm-cache", entry_arg, "--target", "unused"],
         ] {
-            let result = run_pack(&cli, directory.path(), &entry, &[option, value]);
-            assert_eq!(result.status.code(), Some(2), "accepted {option}");
-            assert!(
-                String::from_utf8_lossy(&result.stderr)
-                    .contains(&format!("unexpected argument '{option}'")),
-                "unexpected {option} error: {}",
-                String::from_utf8_lossy(&result.stderr)
-            );
+            let result = run_cli(&cli, directory.path(), &subcommand);
+            assert_eq!(result.status.code(), Some(2), "accepted {subcommand:?}");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(stderr.contains("unexpected argument"), "{stderr}");
         }
     }
 
@@ -4493,25 +5375,7 @@ module.exports = function loadSystemModule(networkEnabled) {
         capabilities: &[&str],
         template_api: bool,
     ) {
-        fs::create_dir_all(path.join("bin")).expect("create fake linker directory");
-        fs::write(path.join("link.args"), "").expect("write fake link arguments");
-        let target = current_target();
-        let abi = current_abi();
-        let manifest_modules = all_capability_names()
-            .iter()
-            .map(|module| format!("\"{module}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let api = if template_api {
-            thinpack_pack::TEMPLATE_API
-        } else {
-            "legacy"
-        };
-        let manifest = format!(
-            "{{\n  \"format\": 2,\n  \"target\": \"{target}\",\n  \"abi\": \"{abi}\",\n  \"backend\": \"{backend}\",\n  \"version\": \"{version}\",\n  \"template_api\": \"{api}\",\n  \"id\": \"{id}\",\n  \"modules\": [{manifest_modules}],\n  \"linker\": \"lld\"\n}}\n"
-        );
-        fs::write(path.join("kit.json"), manifest).expect("write fake kit manifest");
-
+        write_fake_kit_manifest(path, id, version, backend, template_api, current_target());
         let mut modules = capabilities
             .iter()
             .map(|module| (*module).to_owned())
@@ -4523,6 +5387,11 @@ module.exports = function loadSystemModule(networkEnabled) {
         });
         let names = modules.iter().map(String::as_str).collect::<Vec<_>>();
         let hash = thinpack_caps::capabilities_hash(&names);
+        let api = if template_api {
+            thinpack_pack::TEMPLATE_API
+        } else {
+            "legacy"
+        };
         fake_runtime(
             &path.join("runtime-template"),
             version,
@@ -4531,7 +5400,63 @@ module.exports = function loadSystemModule(networkEnabled) {
             hash,
             api,
         );
-        write_executable_fixture(&path.join("bin/rust-lld"), &fake_linker_script());
+        write_fake_host_linker(path.parent().expect("kit has a parent directory"));
+    }
+
+    fn write_fake_kit_manifest(
+        path: &Path,
+        id: &str,
+        version: &str,
+        backend: &str,
+        template_api: bool,
+        target: &str,
+    ) {
+        write_fake_kit_manifest_with_linker(
+            path,
+            id,
+            version,
+            backend,
+            template_api,
+            target,
+            "lld",
+        );
+    }
+
+    fn write_fake_kit_manifest_with_linker(
+        path: &Path,
+        id: &str,
+        version: &str,
+        backend: &str,
+        template_api: bool,
+        target: &str,
+        linker: &str,
+    ) {
+        fs::create_dir_all(path).expect("create fake link kit directory");
+        fs::write(path.join("link.args"), "").expect("write fake link arguments");
+        let manifest_modules = all_capability_names()
+            .iter()
+            .map(|module| format!("\"{module}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let api = if template_api {
+            thinpack_pack::TEMPLATE_API
+        } else {
+            "legacy"
+        };
+        let abi = abi_for(target);
+        let manifest = format!(
+            "{{\n  \"format\": 3,\n  \"target\": \"{target}\",\n  \"abi\": \"{abi}\",\n  \"backend\": \"{backend}\",\n  \"version\": \"{version}\",\n  \"template_api\": \"{api}\",\n  \"id\": \"{id}\",\n  \"modules\": [{manifest_modules}],\n  \"linker\": \"{linker}\"\n}}\n"
+        );
+        fs::write(path.join("kit.json"), manifest).expect("write fake kit manifest");
+        if let Some(header) = macho_header(target) {
+            fs::write(path.join("macho-header"), header).expect("write fake Mach-O header");
+        }
+    }
+
+    fn write_fake_host_linker(cli_directory: &Path) {
+        let host = cli_directory.join("host");
+        fs::create_dir_all(host.join("bin")).expect("create fake host linker directory");
+        write_executable_fixture(&host.join("bin/lld"), &fake_linker_script());
     }
 
     fn fake_runtime(
@@ -4561,7 +5486,7 @@ module.exports = function loadSystemModule(networkEnabled) {
             // acceptance still checks the real Mach-O section payload.
             r#"#!/bin/sh
 set -eu
-kit=${0%/bin/rust-lld}
+kit=$PWD
 payload=
 output=
 codesign=false
@@ -4583,13 +5508,18 @@ while [ "$#" -gt 0 ]; do
     *) shift ;;
   esac
 done
-[ "$codesign" = true ] && [ -n "$output" ] || exit 4
+[ -n "$output" ] || exit 4
 if [ -n "$payload" ]; then
+  [ "$codesign" = true ] || exit 4
   printf 'payload\n' >> "$kit/link.log"
   /bin/cat "$payload" > "$kit/observed-payload"
   payload_size=$(/usr/bin/wc -c < "$payload")
   {
-    printf 'fake Mach-O image'
+    if [ -f "$kit/macho-header" ]; then
+      /bin/cat "$kit/macho-header"
+    else
+      printf 'fake Mach-O image'
+    fi
     /bin/cat "$payload"
     printf '%b' "$(printf '\\%03o\\%03o\\%03o\\%03o\\%03o\\%03o\\%03o\\%03o' \
       "$((payload_size & 255))" "$(((payload_size >> 8) & 255))" \
@@ -4609,7 +5539,7 @@ fi
         } else {
             r#"#!/bin/sh
 set -eu
-kit=${0%/bin/rust-lld}
+kit=$PWD
 payload=
 output=
 while [ "$#" -gt 0 ]; do
@@ -4628,7 +5558,11 @@ done
 [ -n "$output" ] || exit 4
 if [ -n "$payload" ]; then
   printf 'payload\n' >> "$kit/link.log"
-  /bin/cat "$payload" > "$output"
+  if [ -f "$kit/macho-header" ]; then
+    /bin/cat "$kit/macho-header" > "$output"
+  else
+    /bin/cat "$payload" > "$output"
+  fi
 else
   printf 'bare\n' >> "$kit/link.log"
   /bin/cp "$kit/runtime-template" "$output"
@@ -4639,21 +5573,66 @@ fi
         }
     }
 
+    fn elf_object(architecture: object::Architecture) -> Vec<u8> {
+        use object::write::{Object, StandardSection};
+        use object::{BinaryFormat, Endianness};
+
+        let mut object = Object::new(BinaryFormat::Elf, architecture, Endianness::Little);
+        let text = object.section_id(StandardSection::Text);
+        object.append_section_data(text, &[0xc3], 1);
+        object.write().expect("write synthetic ELF")
+    }
+
+    fn macho_header(target: &str) -> Option<Vec<u8>> {
+        let cputype: u32 = match target {
+            "x86_64-apple-darwin" => 0x0100_0007,
+            "aarch64-apple-darwin" => 0x0100_000C,
+            _ => return None,
+        };
+        let mut header = Vec::with_capacity(32);
+        header.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+        header.extend_from_slice(&cputype.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&2u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        Some(header)
+    }
+
+    fn cross_elf_target() -> (&'static str, object::Architecture) {
+        if thinpack_link::Target::current().map(|target| target.triple)
+            == Some("aarch64-unknown-linux-gnu")
+        {
+            ("x86_64-unknown-linux-gnu", object::Architecture::X86_64)
+        } else {
+            ("aarch64-unknown-linux-gnu", object::Architecture::Aarch64)
+        }
+    }
+
+    fn cross_musl_target() -> (&'static str, object::Architecture) {
+        if thinpack_link::Target::current().map(|target| target.triple)
+            == Some("x86_64-unknown-linux-musl")
+        {
+            ("aarch64-unknown-linux-musl", object::Architecture::Aarch64)
+        } else {
+            ("x86_64-unknown-linux-musl", object::Architecture::X86_64)
+        }
+    }
+
     fn current_target() -> &'static str {
         thinpack_link::Target::current()
             .expect("link-kit test target is supported")
             .triple
     }
 
-    fn current_abi() -> &'static str {
-        match thinpack_link::Target::current()
-            .expect("link-kit test target is supported")
-            .platform
-        {
-            thinpack_link::Platform::Gnu => "glibc-2.17",
-            thinpack_link::Platform::Musl => "musl-static",
-            thinpack_link::Platform::Darwin => "darwin",
-            thinpack_link::Platform::GnuPe => "gnu-pe-ucrt",
+    fn abi_for(target: &str) -> &'static str {
+        match thinpack_link::Target::parse(target).map(|target| target.platform) {
+            Some(thinpack_link::Platform::Musl) => "musl-static",
+            Some(thinpack_link::Platform::Darwin) => "darwin",
+            Some(thinpack_link::Platform::GnuPe) => "gnu-pe-ucrt",
+            _ => "glibc-2.17",
         }
     }
 
@@ -4775,7 +5754,7 @@ fi
         capabilities_hash: u64,
         target: &str,
     ) {
-        fs::create_dir_all(path.join("bin")).expect("create fake linker directory");
+        fs::create_dir_all(path).expect("create fake link kit directory");
         fs::write(path.join("link.args"), "").expect("write fake link arguments");
         let manifest_modules = all_capability_names()
             .iter()
@@ -4783,7 +5762,7 @@ fi
             .collect::<Vec<_>>()
             .join(", ");
         let manifest = format!(
-            "{{\n  \"format\": 2,\n  \"target\": \"{target}\",\n  \"abi\": \"darwin\",\n  \"backend\": \"quickjs\",\n  \"version\": \"{}\",\n  \"template_api\": \"{}\",\n  \"id\": \"{id}\",\n  \"modules\": [{manifest_modules}],\n  \"linker\": \"lld\"\n}}\n",
+            "{{\n  \"format\": 3,\n  \"target\": \"{target}\",\n  \"abi\": \"darwin\",\n  \"backend\": \"quickjs\",\n  \"version\": \"{}\",\n  \"template_api\": \"{}\",\n  \"id\": \"{id}\",\n  \"modules\": [{manifest_modules}],\n  \"linker\": \"lld\"\n}}\n",
             env!("CARGO_PKG_VERSION"),
             thinpack_pack::TEMPLATE_API
         );
@@ -4795,14 +5774,15 @@ fi
                 .expect("writing to a String cannot fail");
         }
         let runtime = format!(
-            "#!/bin/sh\ncase \"$1\" in\n  --template-info)\n    printf 'version {}\\nbackend quickjs\\ntemplate-api {}\\ncapabilities-hash 0x{capabilities_hash:016x}\\n'\n    ;;\n  --capabilities)\n{module_lines}    ;;\n  --warm-cache)\n    printf '%s\\n' \"$@\" > \"$THINPACK_TEST_WARM_LOG\"\n    printf 'warmed 0 modules\\n'\n    ;;\n  *) exit 2 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\n  --template-info)\n    printf 'version {}\nbackend quickjs\ntemplate-api {}\ncapabilities-hash 0x{capabilities_hash:016x}\n'\n    ;;\n  --capabilities)\n{module_lines}    ;;\n  --warm-cache)\n    printf '%s\\n' \"$@\" > \"$THINPACK_TEST_WARM_LOG\"\n    printf 'warmed 0 modules\\n'\n    ;;\n  *) exit 2 ;;\nesac\n",
             env!("CARGO_PKG_VERSION"),
             thinpack_pack::TEMPLATE_API,
         );
         write_executable_fixture(&path.join("runtime-template"), &runtime);
-
-        let linker = fake_linker_script();
-        write_executable_fixture(&path.join("bin/rust-lld"), &linker);
+        if let Some(header) = macho_header(target) {
+            fs::write(path.join("macho-header"), header).expect("write fake Mach-O header");
+        }
+        write_fake_host_linker(path.parent().expect("kit has a parent directory"));
     }
 
     fn all_capability_names() -> Vec<&'static str> {
@@ -4980,7 +5960,7 @@ fi
                     }
                 }
                 "--asset" | "--with" | "--without" | "--allow-missing" | "--conditions"
-                | "--include" | "--backend" | "--root" => {
+                | "--include" | "--backend" | "--root" | "--target" | "--link-kit" => {
                     arguments.push(arg.to_owned());
                     arguments.push((*args.next()?).to_owned());
                 }

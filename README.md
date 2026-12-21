@@ -43,9 +43,10 @@ On Windows x64, extract the [matching release archive](https://github.com/thinpa
 .\hello.exe
 ```
 
-Both print `Hello from Thinpack!`. Replace `hello.js` with your app's entry point. Pack on
-the target OS and architecture, keep Thinpack beside its link kit, and distribute the
-output executable.
+Both print `Hello from Thinpack!`. Replace `hello.js` with your app's entry point. By default
+Thinpack packs for the host; pass `--target <triple>` with a target link kit to cross-pack for
+another supported platform (see [Cross-compiling](docs/reference.md#cross-compiling)). Keep
+Thinpack beside its host linker tool and link kit, and distribute the output executable.
 
 A release includes a [link kit](docs/link-kit.md) for its target and JavaScript engine.
 Plain `thinpack pack` links the built-ins your app uses. Linux GNU releases specify a
@@ -71,13 +72,12 @@ in [`tests/apps/`](tests/apps). Lower is better for size, startup, memory, and `
 | Node.js compatibility | Broad subset; gaps documented | High; some APIs differ | Full Node.js runtime | Full Node.js (standard or SEA mode) |
 | ESM, `import.meta`, TypeScript | Per-file boundaries preserved; strip-only `.ts`/`.mts`/`.cts` | Bundled; some CLIs need entry tweaks | Restricted in the measured CJS-blob setup | ESM transformed with `import.meta` polyfills; SEA mode for modern ESM |
 | Native addons | Node-API bridge (Linux verified); no legacy V8/NAN | Partial N-API | Node.js runtime support | Supported |
-| Cross-compiling | No; pack on each target (CI matrix) | Yes (`--target`) | Per-target build | Yes (`--targets`) |
+| Cross-compiling | Yes (`--target` with a target link kit) | Yes (`--target`) | Per-target build | Yes (`--targets`) |
 
 Choose Thinpack for pure-JS/TS CLIs, linters, formatters, and code generators distributed
 as downloads where 2–10 MiB matters more than JIT speed. Choose another tool when your app
 needs legacy V8/NAN addons or native addons outside Linux (`@yao-pkg/pkg`), compute-heavy
-JavaScript or the fastest possible cold start (Bun `--compile` or Node.js SEA), or
-cross-compilation from a single host (Bun `--compile` or `@yao-pkg/pkg`).
+JavaScript or the fastest possible cold start (Bun `--compile` or Node.js SEA).
 
 <p align="center">
   <a href="https://thinpack.dev/benchmarks">
@@ -96,7 +96,7 @@ started 2.7× faster than Node.js 26; compute-heavy workloads are slower (`tsc` 
 versus 0.44 s, and in-process work was 1.35× slower by geometric mean).
 [Benchmark fixtures and methods](docs/benchmarks.md)
 
-Thinpack supports many Node.js APIs, but it is not a drop-in replacement for Node.js. It loads Node-API addons from a host path or packed payload (see [Native addons](docs/reference.md#native-addons)); Linux runtime loading is verified and macOS/Windows link kits export the bridge symbols, while legacy V8/NAN addons and auto-discovered native libraries are not supported. Use `--include <path>` to package extra files, directories, or computed local imports; paths are relative to the project root (for example, `--include node_modules/some-package`). In a workspace the project root is the workspace root, so hoisted dependencies pack; use `--root <path>` to choose a root explicitly. To pack an installed package's CLI entry, pass its bin script directly: `thinpack pack node_modules/<pkg>/bin/<cli> -o <out>`; without an enclosing project `package.json` or workspace declaration, the package's own directory is the project root. A config file that selects a package, such as Babel's `.babelrc`, must be included too; the packed copy lives under `/app`, not in the working directory. See the [Babel example](docs/reference.md#commands). Verify important commands on every platform you ship.
+Thinpack supports many Node.js APIs, but it is not a drop-in replacement for Node.js. It loads Node-API addons from a host path or packed payload (see [Native addons](docs/reference.md#native-addons)); Linux runtime loading is verified and macOS/Windows link kits export the bridge symbols, while legacy V8/NAN addons and native libraries discovered outside node-gyp-build's build/prebuild layout are not supported. Use `--include <path>` to package extra files, directories, or computed local imports; paths are relative to the project root (for example, `--include node_modules/some-package`). In a workspace the project root is the workspace root, so hoisted dependencies pack; use `--root <path>` to choose a root explicitly. To pack an installed package's CLI entry, pass its bin script directly: `thinpack pack node_modules/<pkg>/bin/<cli> -o <out>`; without an enclosing project `package.json` or workspace declaration, the package's own directory is the project root. A config file that selects a package, such as Babel's `.babelrc`, must be included too; the packed copy lives under `/app`, not in the working directory. See the [Babel example](docs/reference.md#commands). Verify important commands on every platform you ship.
 
 - [Website, interactive benchmarks, and architecture overview](https://thinpack.dev)
 - [Release your app with GitHub Actions](docs/github-actions.md)

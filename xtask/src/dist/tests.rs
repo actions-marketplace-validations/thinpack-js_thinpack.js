@@ -9,7 +9,7 @@ use crate::build;
 use super::elf::{
     glibc_requirement_from_bytes, parse_glibc_requirement, parse_version, version_text,
 };
-use super::{Config, HashingWriter, kit_files};
+use super::{Config, HashingWriter, distribution_files};
 
 #[test]
 fn windows_archive_keeps_the_published_asset_label() {
@@ -17,6 +17,7 @@ fn windows_archive_keeps_the_published_asset_label() {
         backend: Backend::QuickJs,
         target: "x86_64-pc-windows-gnullvm".to_owned(),
         out: PathBuf::new(),
+        skip_verify: false,
     };
     assert_eq!(
         config.stem(),
@@ -77,19 +78,19 @@ fn hashing_writer_matches_streaming_sha256_file() {
 }
 
 #[test]
-fn kit_files_lists_sorted_regular_files_and_rejects_symlinks() {
+fn distribution_files_lists_sorted_regular_files_and_rejects_symlinks() {
     let dir = tempfile::tempdir().unwrap();
     let stage = dir.path();
-    fs::create_dir_all(stage.join("link-kit/bin")).unwrap();
     fs::create_dir_all(stage.join("link-kit/lib")).unwrap();
+    fs::create_dir_all(stage.join("host/bin")).unwrap();
     fs::write(stage.join("link-kit/kit.json"), "{}").unwrap();
     fs::write(stage.join("link-kit/lib/a.a"), "lib").unwrap();
-    fs::write(stage.join("link-kit/bin/lld"), "bin").unwrap();
+    fs::write(stage.join("host/bin/lld"), "bin").unwrap();
 
     assert_eq!(
-        kit_files(stage).unwrap(),
+        distribution_files(stage).unwrap(),
         vec![
-            PathBuf::from("link-kit/bin/lld"),
+            PathBuf::from("host/bin/lld"),
             PathBuf::from("link-kit/kit.json"),
             PathBuf::from("link-kit/lib/a.a"),
         ]
@@ -102,10 +103,10 @@ fn kit_files_lists_sorted_regular_files_and_rejects_symlinks() {
             stage.join("link-kit/extra-link"),
         )
         .unwrap();
-        let error = kit_files(stage)
-            .expect_err("symlinks in link-kit must fail")
+        let error = distribution_files(stage)
+            .expect_err("symlinks in the distribution must fail")
             .to_string();
-        assert!(error.contains("unexpected kit entry"), "{error}");
+        assert!(error.contains("unexpected distribution entry"), "{error}");
     }
 }
 
@@ -206,11 +207,19 @@ mod installer {
         /// Publishes one archive per `(target, min_glibc)` with its checksums and the
         /// `[[asset]]` tables concatenated the way the release job merges the fragments.
         fn publish(&self, assets: &[(&str, Option<&str>)]) {
+            self.publish_layout(assets, false);
+        }
+
+        fn publish_legacy_layout(&self, assets: &[(&str, Option<&str>)]) {
+            self.publish_layout(assets, true);
+        }
+
+        fn publish_layout(&self, assets: &[(&str, Option<&str>)], legacy: bool) {
             let mut manifest = String::new();
             let mut sums = String::new();
             for (target, min_glibc) in assets {
                 let archive = format!("thinpack-{VERSION}-{target}.tar.gz");
-                self.archive(&archive, target);
+                self.archive(&archive, target, legacy);
                 let digest = build::sha256_file(&self.assets.join(&archive)).expect("digest");
                 let _ = writeln!(sums, "{digest}  {archive}");
                 manifest.push_str(
@@ -236,14 +245,19 @@ mod installer {
         }
 
         /// The CLI contains the target name so the installed file identifies the archive.
-        fn archive(&self, archive: &str, marker: &str) {
+        fn archive(&self, archive: &str, marker: &str, legacy: bool) {
             let stem = archive.strip_suffix(".tar.gz").expect("archive suffix");
             let encoder = GzEncoder::new(
                 File::create(self.assets.join(archive)).expect("create the archive"),
                 Compression::fast(),
             );
             let mut tar = Builder::new(encoder);
-            for file in ["thinpack", "link-kit/kit.json", "link-kit/bin/rust-lld"] {
+            let files: &[&str] = if legacy {
+                &["thinpack", "link-kit/kit.json", "link-kit/bin/rust-lld"]
+            } else {
+                &["thinpack", "link-kit/kit.json", "host/bin/lld"]
+            };
+            for file in files {
                 let mut header = Header::new_ustar();
                 header.set_entry_type(EntryType::Regular);
                 header.set_size(marker.len() as u64);
@@ -327,6 +341,13 @@ mod installer {
         let mac = Mirror::new(MACOS_HOST);
         mac.publish(&[(DARWIN, None)]);
         assert_eq!(mac.installed(true), DARWIN);
+    }
+
+    #[test]
+    fn legacy_link_kit_layouts_still_install() {
+        let release = Mirror::new(GLIBC_HOST);
+        release.publish_legacy_layout(&[(GNU, Some("2.39"))]);
+        assert_eq!(release.installed(false), GNU);
     }
 
     #[test]
