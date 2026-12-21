@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import subprocess as sp
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 SYMBOLS = ROOT / "crates/thinpack-engine-rquickjs/napi-symbols.txt"
@@ -25,4 +26,4 @@ def check_napi_exports(xtask, path):
     missing = expected - actual
     if missing:
         raise ValueError(f"{path} is missing Node-API exports: {sorted(missing)}")
-    print(f"PASS Node-API exports present in {Path(path).name} ({len(expected)} symbols)")
+    print(f"PASS Node-API exports present in {Path(path).name} ({len(expected)} symbols)", file=sys.stderr)
