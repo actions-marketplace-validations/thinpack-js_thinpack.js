@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use thinpack_pack::{Compression, FileRecord, Manifest, Template};
 
+mod intl;
 mod require_extensions;
 mod stdin;
 mod warm_cache;
@@ -7387,6 +7388,7 @@ pub(super) fn print_list(cli: &super::Cli) {
     stdin::print_list(cli);
     warm_cache::print_list(cli);
     require_extensions::print_list(cli);
+    intl::print_list(cli);
 }
 
 pub(super) fn execute(cli: &super::Cli) -> bool {
@@ -7415,7 +7417,8 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         + signal_count
         + tty_count
         + warm_count
-        + delegate_count;
+        + delegate_count
+        + intl::selected(cli).len();
     if test_count == 0 {
         return true;
     }
@@ -7483,8 +7486,16 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
             &mut failed,
         );
     }
+    run_intl_tests(cli, &mut passed, &mut failed);
     println!("packed test result: {passed} passed; {failed} failed");
     failed == 0
+}
+
+fn run_intl_tests(cli: &super::Cli, passed: &mut usize, failed: &mut usize) {
+    for test in intl::selected(cli) {
+        let started = Instant::now();
+        report(test.name, intl::run_test(test), started, passed, failed);
+    }
 }
 
 #[cfg(unix)]
