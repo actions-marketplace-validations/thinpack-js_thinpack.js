@@ -12,13 +12,13 @@ rayon = { workspace = true }
 rustc-hash = { workspace = true }
 thinpack-caps = { workspace = true }
 thinpack-resolve = { workspace = true }
-oxc_allocator = "0.162"
-oxc_ast = "0.162"
-oxc_ast_visit = "0.162"
-oxc_parser = "0.162"
-oxc_semantic = "0.162"
-oxc_span = "0.162"
-oxc_str = "0.162"
+oxc_allocator = "0.163"
+oxc_ast = "0.163"
+oxc_ast_visit = "0.163"
+oxc_parser = "0.163"
+oxc_semantic = "0.163"
+oxc_span = "0.163"
+oxc_str = "0.163"
 # Node's type stripping is SWC's strip-only pass (the `amaro` engine); packing
 # runs the same pass so TypeScript becomes JavaScript before it is packed and
 # the runtime links no TypeScript parser.
