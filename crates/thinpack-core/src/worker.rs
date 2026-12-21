@@ -52,6 +52,12 @@ impl Inbox {
         self.notify.notify_waiters();
     }
 
+    /// Closes the channel for new sends while keeping messages already queued for delivery.
+    fn seal(&self) {
+        self.state.lock().expect("port inbox").closed = true;
+        self.notify.notify_waiters();
+    }
+
     async fn next(&self) -> Option<Vec<u8>> {
         loop {
             let mut notified = pin!(self.notify.notified());
@@ -147,9 +153,30 @@ pub fn close(id: PortId) {
     }
 }
 
+/// Closes the sender side after a worker exits, leaving queued messages readable so the
+/// receiver delivers messages posted before exit before observing the close.
+pub fn finish(id: PortId) {
+    let port = ports().get(&id).cloned();
+    let Some(port) = port else {
+        return;
+    };
+    port.inbox.seal();
+    let peer = ports().remove(&port.peer);
+    if let Some(peer) = peer {
+        peer.inbox.close();
+    }
+}
+
+#[derive(Debug)]
+pub enum WorkerEntry {
+    File(PathBuf),
+    Eval(String),
+}
+
 #[derive(Debug)]
 pub struct WorkerSpec {
-    pub script: PathBuf,
+    pub entry: WorkerEntry,
+    pub argv: Vec<String>,
     pub data: Vec<u8>,
     pub env: String,
     pub parent_port: PortId,
@@ -162,6 +189,7 @@ pub struct WorkerContext {
     pub thread_id: WorkerId,
     pub port: PortId,
     pub peer: PortId,
+    pub argv: Vec<String>,
     pub data: Vec<u8>,
     pub env: String,
 }
@@ -173,6 +201,7 @@ impl WorkerSpec {
             thread_id: self.thread_id,
             port: self.parent_port,
             peer: self.parent_peer,
+            argv: self.argv.clone(),
             data: self.data.clone(),
             env: self.env.clone(),
         }
@@ -322,7 +351,7 @@ mod tests {
     use std::future::Future;
     use std::sync::Arc;
 
-    use super::{WorkerError, WorkerState, channel, close, peer, send, try_take, wait};
+    use super::{WorkerError, WorkerState, channel, close, finish, peer, send, try_take, wait};
 
     fn block_on<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
@@ -358,6 +387,20 @@ mod tests {
         assert_eq!(peer(b), None);
         send(a, b"ignored".to_vec());
         assert_eq!(try_take(a), None);
+    }
+
+    #[test]
+    fn finish_drains_queued_messages_before_closing() {
+        let (a, b) = channel();
+        send(a, b"queued".to_vec());
+        finish(a);
+        assert_eq!(peer(b), None);
+        assert_eq!(block_on(wait(a)), Some(b"queued".to_vec()));
+        assert_eq!(block_on(wait(a)), None);
+        send(b, b"ignored".to_vec());
+        assert_eq!(try_take(a), None);
+        close(a);
+        assert_eq!(peer(a), None);
     }
 
     #[test]

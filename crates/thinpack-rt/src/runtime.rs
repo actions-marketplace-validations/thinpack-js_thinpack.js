@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use thinpack_core::worker::WorkerContext;
+use thinpack_core::worker::{WorkerContext, WorkerEntry};
 use thinpack_core::{
     Assets, BACKEND, BuiltinSources, Error, Invocation, IsMainIsolate, IsolateInputs, Runtime,
 };
@@ -60,6 +60,11 @@ const FORK_ENTRY_ENV: &str = "THINPACK_INTERNAL_FORK_ENTRY";
 const FORK_ARGV0_ENV: &str = "THINPACK_INTERNAL_FORK_ARGV0";
 const FORK_EXEC_ARGV_ENV: &str = "THINPACK_INTERNAL_FORK_EXEC_ARGV";
 const NODE_QUERY_ENV: &str = "THINPACK_INTERNAL_NODE_QUERY";
+const SELF_EXEC_ENV: &str = "THINPACK_INTERNAL_SELF_EXEC";
+/// One self-exec carrying Node CLI options is indistinguishable from an app's
+/// own leading `--require`/`--import` option; a second nested one is re-execution
+/// and is rejected before the app can spawn again.
+const SELF_EXEC_DEPTH_LIMIT: u32 = 2;
 
 pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
     // `child_process.fork` asks the same executable to run a different module.
@@ -69,12 +74,17 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
     let fork_argv0 = std::env::var(FORK_ARGV0_ENV).ok();
     let fork_exec_argv = std::env::var(FORK_EXEC_ARGV_ENV).ok();
     let node_query = std::env::var(NODE_QUERY_ENV).ok();
+    let self_exec_depth = std::env::var(SELF_EXEC_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
     // SAFETY: startup is single-threaded and no user code has run yet.
     unsafe {
         std::env::remove_var(FORK_ENTRY_ENV);
         std::env::remove_var(FORK_ARGV0_ENV);
         std::env::remove_var(FORK_EXEC_ARGV_ENV);
         std::env::remove_var(NODE_QUERY_ENV);
+        std::env::remove_var(SELF_EXEC_ENV);
     }
 
     if let Err(error) = validate_pack(pack) {
@@ -93,6 +103,15 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if self_exec_depth >= SELF_EXEC_DEPTH_LIMIT {
+        eprintln!(
+            "packed executable cannot start: nested self-re-exec through process.execPath \
+             with Node CLI options (--require, --import, --loader) is not supported; \
+             the runtime does not interpret Node CLI options"
+        );
+        return ExitCode::FAILURE;
+    }
+
     if let Some(library) = pack.asset(thinpack_pack::WASM_LIBRARY_ASSET) {
         thinpack_core::install_wasm_library(library.into_owned());
     }
@@ -101,7 +120,10 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         || {
             (
                 Main::File(PathBuf::from(&pack.manifest.entry)),
-                Invocation::new(pack.manifest.entry.clone()),
+                Invocation {
+                    self_exec_depth,
+                    ..Invocation::new(pack.manifest.entry.clone())
+                },
             )
         },
         |entry| {
@@ -113,6 +135,7 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
                     argv0: fork_argv0,
                     exec_argv: fork_exec_argv
                         .map_or_default(|value| value.split('\0').map(str::to_owned).collect()),
+                    self_exec_depth,
                 },
             )
         },
@@ -196,7 +219,7 @@ pub(crate) fn run(
 
     let entry = match &input {
         Main::File(path) => Some((path.clone(), thinpack_loader::is_esm(path, &fs))),
-        Main::Eval(_) => None,
+        Main::Eval(_) | Main::WorkerEval(_) => None,
     };
     event_loop(registry::needs_io())?.block_on(async move {
         let mut runtime = isolate_runtime(input, &fs, assets, true, invocation, None)?;
@@ -333,19 +356,17 @@ fn run_worker(
     assets: Assets,
 ) -> Result<(), Error> {
     let context = spec.context();
-    let entry = spec.script;
-    let esm = thinpack_loader::is_esm(&entry, &fs);
+    let (input, entry) = match spec.entry {
+        WorkerEntry::File(path) => {
+            let esm = thinpack_loader::is_esm(&path, &fs);
+            (Main::File(path.clone()), Some((path, esm)))
+        }
+        WorkerEntry::Eval(source) => (Main::WorkerEval(source), None),
+    };
 
     event_loop(registry::needs_io())?.block_on(async move {
-        let mut runtime = isolate_runtime(
-            Main::File(entry.clone()),
-            &fs,
-            assets,
-            false,
-            None,
-            Some(context),
-        )?;
-        execute(&mut runtime, Some((entry, esm))).await
+        let mut runtime = isolate_runtime(input, &fs, assets, false, None, Some(context))?;
+        execute(&mut runtime, entry).await
     })
 }
 

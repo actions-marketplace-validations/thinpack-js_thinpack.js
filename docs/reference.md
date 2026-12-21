@@ -1,6 +1,6 @@
 # Usage and runtime reference
 
-[English quick start](../README.md) · [简体中文](../README.zh-CN.md) · [Benchmarks](benchmarks.md)
+[English README](../README.md) · [简体中文 README](../README.zh-CN.md) · [Benchmarks](benchmarks.md)
 
 ## Downloads and runtime choices
 
@@ -136,6 +136,9 @@ without explicit includes. Run from the npm project where
 thinpack pack node_modules/@earendil-works/pi-coding-agent/dist/cli.js -o pi-packed
 ./pi-packed --export session.jsonl export.html
 ```
+
+When there is no enclosing project `package.json`, the nearest package manifest under
+`node_modules` is the project root, so package-relative imports are packed under `/app`.
 
 If an older or modified bundle computes the directory in a way the analyzer cannot prove,
 the six files can still be supplied with `--include "$export_dir/template.html"`,
@@ -469,7 +472,10 @@ for adding a module.
   when comparing a pnpm/workspace layout.
 - The artifact's `process.argv` is `[execPath, entryPath, ...args]`, where `entryPath` is
   the payload entry (`/app/...`) or the resolved module path of a forked child, matching
-  Node's `[execPath, scriptPath, ...args]` shape; every argument goes to the app.
+  Node's `[execPath, scriptPath, ...args]` shape; every argument goes to the app. Node CLI
+  options (`--require`, `--import`, `--loader`) are not runtime flags, and a nested
+  self-execution through `process.execPath` carrying them fails fast
+  ([Compatibility gaps](gaps.md#child-processes)).
 - `require.extensions` handlers are invoked for required files (a custom handler replaces the
   default compile/parse path); `require.main` and `require.cache` are available. See
   [Compatibility gaps](gaps.md) for the recorded gaps.

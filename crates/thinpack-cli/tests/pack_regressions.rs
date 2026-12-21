@@ -920,6 +920,55 @@ mod unix {
     }
 
     #[test]
+    fn a_node_modules_package_bin_packs_with_its_package_as_project_root() {
+        let directory = TempDir::new("node-modules-package-root");
+        let root = directory.path();
+        let package = root.join("node_modules/tool");
+        fs::create_dir_all(package.join("bin")).expect("create package bin directory");
+        fs::create_dir_all(package.join("lib")).expect("create package lib directory");
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "tool", "bin": { "tool": "./bin/tool.js" } }"#,
+        )
+        .expect("write package manifest");
+        let entry = package.join("bin/tool.js");
+        fs::write(
+            &entry,
+            "const value = require('../lib/x.js');\nconsole.log(value);\n",
+        )
+        .expect("write package bin");
+        fs::write(package.join("lib/x.js"), "module.exports = 'from-lib';\n")
+            .expect("write package library module");
+        fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = root.join("packed-app");
+
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            root,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        assert_eq!(pack.manifest.entry, "/app/bin/tool.js");
+        let files: Vec<&str> = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(files.contains(&"/app/bin/tool.js"), "{files:?}");
+        assert!(files.contains(&"/app/lib/x.js"), "{files:?}");
+    }
+
+    #[test]
     fn a_package_manifest_resolved_for_its_version_packs_no_bins() {
         let directory = TempDir::new("manifest-version");
         fs::write(
@@ -1397,6 +1446,83 @@ mod unix {
                 .map(|file| &file.path)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn rooted_assets_are_packed_and_cwd_relative_assets_warn() {
+        let directory = TempDir::new("cwd-relative-assets");
+        let project = directory.path().join("project");
+        fs::create_dir_all(project.join("src")).expect("create source directory");
+        fs::write(
+            project.join("package.json"),
+            r#"{ "name": "cwd-relative-assets", "type": "commonjs" }"#,
+        )
+        .expect("write project manifest");
+        let entry = project.join("src/main.js");
+        fs::write(
+            &entry,
+            "const fs = require('node:fs');\n\
+             const path = require('node:path');\n\
+             fs.readFileSync('data.txt');\n\
+             fs.readFileSync(path.resolve('other.txt'));\n\
+             fs.readFileSync(path.join(__dirname, 'rooted.txt'));\n",
+        )
+        .expect("write entry reading rooted and cwd-relative assets");
+        for (path, contents) in [
+            ("data.txt", "root-data\n"),
+            ("other.txt", "root-other\n"),
+            ("src/data.txt", "module-data\n"),
+            ("src/other.txt", "module-other\n"),
+            ("src/rooted.txt", "rooted\n"),
+        ] {
+            fs::write(project.join(path), contents).expect("write asset");
+        }
+
+        fake_link_kit(&project.join("link-kit"), env!("CARGO_PKG_VERSION"));
+        let output = directory.path().join("packed-app");
+        let result = run_pack(
+            Path::new(env!("CARGO_BIN_EXE_thinpack")),
+            &project,
+            &entry,
+            &["--output", output.to_str().expect("output path is UTF-8")],
+        );
+        assert!(
+            result.status.success(),
+            "pack failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("relative to the process working directory (cwd)"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("data.txt"), "{stderr}");
+        assert!(stderr.contains("other.txt"), "{stderr}");
+
+        let pack = thinpack_pack::read_from_executable(&output)
+            .expect("read packed executable")
+            .expect("packed payload");
+        let files = pack
+            .manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            files.contains(&"/app/src/rooted.txt"),
+            "rooted asset was not packed: {files:?}"
+        );
+        for omitted in [
+            "/app/data.txt",
+            "/app/other.txt",
+            "/app/src/data.txt",
+            "/app/src/other.txt",
+        ] {
+            assert!(
+                !files.contains(&omitted),
+                "cwd-relative asset {omitted} was packed: {files:?}"
+            );
+        }
     }
 
     #[test]

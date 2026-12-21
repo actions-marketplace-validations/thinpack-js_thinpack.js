@@ -1348,6 +1348,10 @@ module = "tty"
 module = "worker_threads"
 timeout_ms = 5000
 
+[tests."parallel/test-thinpack-worker-eval.js"]
+module = "worker_threads"
+timeout_ms = 10000
+
 [tests."parallel/test-thinpack-messageport-peer-close.js"]
 module = "worker_threads"
 timeout_ms = 5000
@@ -1383,6 +1387,18 @@ stdin_pipe = true
 
 [tests."parallel/test-thinpack-net-early-write.js"]
 module = "net"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-net-listen-default-address.js"]
+module = "net"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-child-process-env.js"]
+module = "child_process"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-child-process-nul-bytes.js"]
+module = "child_process"
 timeout_ms = 10000
 
 [tests."parallel/test-thinpack-child-process-spawn-sync-large-io.js"]

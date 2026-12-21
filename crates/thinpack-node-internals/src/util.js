@@ -1,6 +1,6 @@
 (() => {
   const types = require("node:thinpack/internal/binding/types");
-  const { os: { signals } } = require("node:thinpack/internal/constants");
+  const { os: { errno: platformErrno, signals } } = require("node:thinpack/internal/constants");
   const { codes } = require("node:thinpack/internal/errors");
   const { validateFunction, validateString } = require("node:thinpack/internal/validators");
 
@@ -54,6 +54,8 @@
   const SymbolDispose = Symbol.dispose ?? Symbol("Symbol.dispose");
   const customInspectSymbol = Symbol.for("nodejs.util.inspect.custom");
   const kCustomPromisifiedSymbol = Symbol.for("nodejs.util.promisify.custom");
+  // Shared with builtins such as dns.lookup and fs.read so util.promisify can
+  // build the named result object from a multi-value callback.
   const kCustomPromisifyArgsSymbol = Symbol("customPromisifyArgs");
   const connectionRefused = ["ECONNREFUSED", "connection refused"];
   const systemErrors = new Map([
@@ -185,9 +187,17 @@
       systemErrors.set(errno, entry);
     }
   } else if (process.platform === "darwin") {
-    systemErrors.delete(-111);
-    systemErrors.set(-61, connectionRefused);
-    systemErrors.set(-40, ["EMSGSIZE", "message too long"]);
+    const baseErrors = [...systemErrors];
+    systemErrors.clear();
+    for (const [code, entry] of baseErrors) {
+      const hostErrno = platformErrno[entry[0]];
+      if (hostErrno !== undefined) {
+        systemErrors.set(-hostErrno, entry);
+      } else if (code <= -3000) {
+        // Synthetic libuv codes (EAI_*, UNKNOWN, EOF, ...) are platform-independent.
+        systemErrors.set(code, entry);
+      }
+    }
   }
   const once = (callback, { preserveReturnValue = false } = kEmptyObject) => {
     let called = false;
@@ -443,6 +453,7 @@
     normalizeEncoding,
     convertProcessSignalToExitCode,
     customInspectSymbol,
+    customPromisifyArgs: kCustomPromisifyArgsSymbol,
     defineLazyProperties,
     deprecate,
     getLazy,

@@ -1,5 +1,7 @@
 # Node compatibility gaps
 
+[English README](../README.md) · [简体中文 README](../README.zh-CN.md) · [Usage and runtime reference](reference.md) · [Benchmarks](benchmarks.md)
+
 This file records observable differences from Node.js and points to the
 implementations that account for them.
 
@@ -122,8 +124,9 @@ implementations that account for them.
   unsupported. Selecting the RSA-PSS hash, MGF1 hash or salt length, or selecting a DSA
   divisor length, throws `ERR_NOT_IMPLEMENTED` (`crates/node/crypto/src/keypair.js`).
 - An `rsa-pss` key is stored as RSA key material: a PSS-parameterized PKCS#8 import is
-  accepted and normalized, and export writes `rsaEncryption`. The JS signing surface still
-  rejects `RSA-PSS` (`crates/node/crypto/src/ops/keys.rs`).
+  accepted and normalized, and export writes `rsaEncryption`. Signing selects RSA-PSS
+  padding from the key type; ECDSA signing covers P-256/SHA-256 and P-384/SHA-384
+  (`crates/node/crypto/src/ops/keys.rs`, `crates/node/crypto/src/crypto.js`).
 - EC key generation accepts `paramEncoding: 'explicit'` but always writes named-curve
   parameters, and only P-256, P-384, P-521 and secp256k1 are available (P-192 and P-224
   throw `ERR_CRYPTO_INVALID_CURVE`); `crates/node/crypto/src/ops/keys/ec.rs` carries the
@@ -200,6 +203,11 @@ implementations that account for them.
 
 ## Process and platform
 
+- Unix `process` signal listeners (`process.on('SIGTERM', …)` and other catchable
+  signals) install a self-pipe handler and receive Node's `(signal, number)` event
+  arguments; on Windows no console control handler is installed, so listeners remain
+  plain event handlers and OS signals are not delivered
+  (`crates/node/process/src/ops/signals.rs`).
 - `process.memoryUsage()` reports resident set size and leaves the heap,
   external memory, and array buffer fields at zero. On Unix platforms other
   than Linux and macOS, `rss` is the high-water mark from `getrusage`
@@ -242,6 +250,17 @@ implementations that account for them.
   the runtime's internal environment variables before user code. `options.execArgv` is
   exposed in the child's `process.execArgv` but runtime flags are not interpreted;
   `serialization: 'advanced'` and non-JSON advanced IPC remain unsupported
+  (`crates/node/child-process/src/child_process.js`,
+  `crates/thinpack-rt/src/runtime.rs`).
+- A packed executable treats every OS argument as an app argument and does not interpret
+  Node CLI options such as `--require`, `--import`, `--loader` or `--experimental-loader`.
+  A CLI that unconditionally re-executes `process.execPath` with those options (for
+  example packed `tsx`) cannot bootstrap its loader this way: `--version` and `--help`
+  terminate with an error instead of printing Node's version/help, and running a script
+  exits with a clear unsupported-options error. `child_process.spawn` marks self-executions
+  that carry those options; one generation is allowed because it may be the app's own
+  leading option, while a nested self-re-exec chain fails before the app runs instead of
+  recursively spawning processes
   (`crates/node/child-process/src/child_process.js`,
   `crates/thinpack-rt/src/runtime.rs`).
 

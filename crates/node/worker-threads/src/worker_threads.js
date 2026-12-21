@@ -99,6 +99,7 @@
           // Node still fires `close` on this end.
           if (!this.#closed) {
             this.#closed = true;
+            ops.op_port_close(this.#port);
             this.emit("close");
           }
           break;
@@ -112,6 +113,18 @@
       this.#closed = true;
       ops.op_port_close(this.#port);
       this.emit("close");
+    }
+
+    _finishAfterDrain() {
+      if (this.#closed) return Promise.resolve();
+      if (!this.#started) {
+        this.close();
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        this.once("close", resolve);
+        ops.op_port_finish(this.#port);
+      });
     }
 
     ref() {
@@ -158,10 +171,29 @@
 
     constructor(filename, options = {}) {
       super();
-      filename = toPathIfFileURL(filename);
-      if (typeof filename !== "string") {
-        throw new codes.ERR_INVALID_ARG_TYPE("filename", ["string", "URL"], filename);
+      const isEval = Boolean(options.eval);
+      if (isEval) {
+        if (typeof filename !== "string") {
+          throw new codes.ERR_INVALID_ARG_VALUE(
+            "options.eval",
+            options.eval,
+            "must be false when 'filename' is not a string",
+          );
+        }
+      } else {
+        filename = toPathIfFileURL(filename);
+        if (typeof filename !== "string") {
+          throw new codes.ERR_INVALID_ARG_TYPE("filename", ["string", "URL"], filename);
+        }
       }
+      let argv = [];
+      if (options.argv) {
+        if (!Array.isArray(options.argv)) {
+          throw new codes.ERR_INVALID_ARG_TYPE("options.argv", ["Array"], options.argv);
+        }
+        argv = options.argv.map((value) => String(value));
+      }
+      const script = isEval ? "[worker eval]" : scriptPath(filename);
       const env = JSON.stringify(process.env);
       const data = core.serialize(options.workerData, {
         transferredArrayBuffers: transferBuffers(options.transferList),
@@ -169,7 +201,15 @@
       const [port, parent] = ops.op_worker_channel();
       this.#parent = parent;
       this.#port = new MessagePort(port, parent);
-      this.#id = ops.op_worker_spawn(scriptPath(filename), data, env, parent, port);
+      this.#id = ops.op_worker_spawn(
+        script,
+        isEval ? filename : null,
+        argv,
+        data,
+        env,
+        parent,
+        port,
+      );
       this.#exited = this.#watch();
     }
 
@@ -200,8 +240,9 @@
       const promise = ops.op_worker_exit(this.#id);
       this.#waiting = promise;
       if (this.#unrefed) core.unrefOpPromise(promise);
-      return promise.then(({ code, error: failure }) => {
+      return promise.then(async ({ code, error: failure }) => {
         this.#waiting = null;
+        await this.#port._finishAfterDrain();
         this.#port.close();
         if (failure !== null) {
           const error = new Error(failure.message);

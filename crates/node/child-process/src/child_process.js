@@ -8,7 +8,47 @@
   } = require("node:thinpack/internal/child_process");
   const ipc = require("node:thinpack/internal/child_process/channel");
   const NODE_QUERY_ENV = "THINPACK_INTERNAL_NODE_QUERY";
+  const SELF_EXEC_ENV = "THINPACK_INTERNAL_SELF_EXEC";
   const IPC_ADVANCED_ENV = "THINPACK_INTERNAL_IPC_ADVANCED";
+  const NODE_PRELOAD_OPTIONS = new Set([
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--experimental-loader",
+  ]);
+
+  const validateArgumentNullCheck = (
+    value,
+    name,
+    reason = "must be a string without null bytes",
+  ) => {
+    if (typeof value === "string" && value.includes("\0")) {
+      throw new codes.ERR_INVALID_ARG_VALUE(name, value, reason);
+    }
+  };
+
+  const validateArgumentsNullCheck = (args, name) => {
+    for (let index = 0; index < args.length; index += 1) {
+      validateArgumentNullCheck(args[index], `${name}[${index}]`);
+    }
+  };
+
+  const validateSpawnOptions = (options) => {
+    if (typeof options.shell === "string") {
+      validateArgumentNullCheck(options.shell, "options.shell");
+    }
+    if (options.argv0 != null) {
+      validateArgumentNullCheck(String(options.argv0), "options.argv0");
+    }
+    if (options.cwd != null) {
+      validateArgumentNullCheck(
+        String(options.cwd),
+        "options.cwd",
+        "must be a string, Uint8Array, or URL without null bytes",
+      );
+    }
+  };
 
   // Libraries such as v8flags ask the Node executable itself for its V8
   // options. A packed executable normally runs its app for every argument;
@@ -20,17 +60,48 @@
     String(command) === process.execPath &&
     args.length === 1 &&
     String(args[0]) === "--v8-options" &&
-    (options.env ?? process.env).THINPACK_INTERNAL_FORK_ENTRY === undefined
+    (options.env || process.env).THINPACK_INTERNAL_FORK_ENTRY === undefined
       ? "--v8-options"
       : null;
 
-  const withNodeQuery = (options, query) =>
-    query === null
-      ? options
-      : {
-        ...options,
-        env: { ...(options.env ?? process.env), [NODE_QUERY_ENV]: query },
-      };
+  const hasNodePreloadOption = (args) => {
+    for (const value of args) {
+      const arg = String(value);
+      if (arg === "--") break;
+      const equals = arg.indexOf("=");
+      const name = equals === -1 ? arg : arg.slice(0, equals);
+      if (NODE_PRELOAD_OPTIONS.has(name)) return true;
+    }
+    return false;
+  };
+
+  // A packed executable does not interpret Node CLI options. A tool such as tsx
+  // re-executes `process.execPath` with `--require`/`--import` on every run; if
+  // those arguments simply reach the app again, each generation spawns another.
+  // Mark a self-execution carrying those options so the runtime can stop a
+  // repeated chain before the app runs. One level is still allowed because an
+  // app may pass its own `--require` option to itself.
+  const selfExecDepth = (command, args, options) => {
+    if (
+      options.shell ||
+      !ops.op_loader_is_packed() ||
+      String(command) !== process.execPath ||
+      (options.env ?? process.env).THINPACK_INTERNAL_FORK_ENTRY !== undefined
+    ) {
+      return null;
+    }
+    const depth = Number(ops.op_thinpack_self_exec_depth?.() ?? 0);
+    const next = hasNodePreloadOption(args) ? depth + 1 : depth;
+    return next > 0 ? next : null;
+  };
+
+  const withInternalEnv = (options, query, depth) => {
+    if (query === null && depth === null) return options;
+    const env = { ...(options.env ?? process.env) };
+    if (query !== null) env[NODE_QUERY_ENV] = query;
+    if (depth !== null) env[SELF_EXEC_ENV] = String(depth);
+    return { ...options, env };
+  };
 
   // Node's `shell` spawn option: run the command line through the platform
   // shell. String shells use `-c` on POSIX; Windows follows cmd.exe's `/d /s /c`.
@@ -40,7 +111,7 @@
     const shell = typeof options.shell === "string"
       ? options.shell
       : windows
-        ? ((options.env ?? process.env).ComSpec ?? process.env.ComSpec ?? "cmd.exe")
+        ? ((options.env || process.env).ComSpec ?? process.env.ComSpec ?? "cmd.exe")
         : "/bin/sh";
     const commandLine = [command, ...args].join(" ");
     return [
@@ -89,12 +160,21 @@
       ? [process.env.ComSpec ?? "cmd.exe", "/d", "/s", "/c"]
       : ["/bin/sh", "-c"];
 
-  const envString = (env) => {
-    if (!env) return "";
-    return Object.entries(env)
-      .filter(([, value]) => value !== undefined)
-      .map(([key, value]) => `${key}=${value}`)
-      .join("\0");
+  // Node passes a child environment as `KEY=value` entries. The op receives them as
+  // separate strings so a NUL byte cannot split one entry into two; skipping
+  // `undefined` values leaves an explicit empty list, which clears the child's
+  // environment instead of inheriting this process's.
+  const envEntries = (env) => {
+    const entries = [];
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) continue;
+      const name = `options.env['${key}']`;
+      validateArgumentNullCheck(key, name);
+      const text = String(value);
+      validateArgumentNullCheck(text, name);
+      entries.push(`${key}=${text}`);
+    }
+    return entries;
   };
 
   const stdioError = (code, message) => {
@@ -193,17 +273,18 @@
         throw new codes.ERR_INVALID_ARG_VALUE("options.serialization", serialization);
       }
       const advanced = serialization === "advanced" && ipcSlot !== -1;
-      let env = this.#options.env ?? process.env;
+      let env = this.#options.env || process.env;
       if (advanced) {
         // The channel bootstrap removes this before running user code.
         env = { ...env, [IPC_ADVANCED_ENV]: "1" };
       }
-      const argv = [this.spawnfile, ...this.spawnargs.slice(1)].join("\0");
+      const argv = [this.spawnfile, ...this.spawnargs.slice(1)];
+      const envArg = envEntries(env);
       let spawned;
       try {
         spawned = ops.op_child_spawn(
           argv,
-          envString(env),
+          envArg,
           this.#options.cwd ? String(this.#options.cwd) : "",
           streams.join("\0"),
           ipcSlot,
@@ -232,16 +313,18 @@
   const spawn = (command, args = [], options = {}) => {
     const normalizedArgs = Array.isArray(args) ? args : [];
     const normalizedOptions = Array.isArray(args) ? options ?? {} : args ?? {};
-    const [program, programArgs] = shellCommand(
-      String(command),
-      normalizedArgs.map(String),
-      normalizedOptions,
-    );
+    const file = String(command);
+    validateArgumentNullCheck(file, "file");
+    const normalizedArgv = normalizedArgs.map(String);
+    validateArgumentsNullCheck(normalizedArgv, "args");
+    validateSpawnOptions(normalizedOptions);
+    const [program, programArgs] = shellCommand(file, normalizedArgv, normalizedOptions);
     const query = nodeQuery(command, normalizedArgs, normalizedOptions);
+    const depth = selfExecDepth(command, normalizedArgs, normalizedOptions);
     const child = new ChildProcess(
       program,
       programArgs,
-      withNodeQuery(normalizedOptions, query),
+      withInternalEnv(normalizedOptions, query, depth),
     );
     child.start();
     return child;
@@ -277,8 +360,17 @@
         modulePath,
       );
     }
+    validateArgumentNullCheck(
+      entry,
+      "modulePath",
+      "must be a string, Uint8Array, or URL without null bytes",
+    );
 
     const forkOptions = { ...options };
+    const execPath = forkOptions.execPath !== undefined
+      ? String(forkOptions.execPath)
+      : process.execPath;
+    validateArgumentNullCheck(execPath, "options.execPath");
     if (forkOptions.stdio === undefined || forkOptions.stdio === null) {
       forkOptions.stdio = forkOptions.silent ? "pipe" : "inherit";
     }
@@ -306,18 +398,20 @@
       throw new codes.ERR_INVALID_ARG_TYPE("options.execArgv", "Array", execArgvOption);
     }
     const execArgv = execArgvOption.map(String);
+    validateArgumentsNullCheck(execArgv, "options.execArgv");
     const forkArgs = args.map(String);
+    const argOffset = execArgv.length + 1;
+    for (let index = 0; index < forkArgs.length; index += 1) {
+      validateArgumentNullCheck(forkArgs[index], `args[${argOffset + index}]`);
+    }
     const cwd = forkOptions.cwd !== undefined && forkOptions.cwd !== null
       ? String(forkOptions.cwd)
       : "";
     const packed = ops.op_loader_is_packed();
     const resolvedEntry = ops.op_child_resolve_entry(entry, cwd, packed);
-    const execPath = forkOptions.execPath !== undefined
-      ? String(forkOptions.execPath)
-      : process.execPath;
     const packedEntry = packed && execPath === process.execPath;
 
-    const sourceEnv = forkOptions.env ?? process.env;
+    const sourceEnv = forkOptions.env || process.env;
     const childEnv = {};
     for (const [key, value] of Object.entries(sourceEnv)) {
       if (value !== undefined) childEnv[key] = String(value);
@@ -396,27 +490,30 @@
       callback = options;
       options = {};
     }
+    const text = String(command);
+    validateArgumentNullCheck(text, "command");
     const [file, ...flags] = shell();
-    return execFile(file, [...flags, String(command)], options, callback);
+    return execFile(file, [...flags, text], options, callback);
   };
 
   const runSync = (file, args, options = {}) => {
+    const fileText = String(file);
+    validateArgumentNullCheck(fileText, "file");
+    const normalizedArgs = args.map(String);
+    validateArgumentsNullCheck(normalizedArgs, "args");
+    validateSpawnOptions(options);
     const { streams } = stdioOf(options, true);
-    const [program, programArgs] = shellCommand(
-      String(file),
-      args.map(String),
-      options,
-    );
-    const argv = [program, ...programArgs].join("\0");
-    const query = nodeQuery(file, args, options);
-    const env = query === null
-      ? options.env
-      : { ...(options.env ?? process.env), [NODE_QUERY_ENV]: query };
+    const [program, programArgs] = shellCommand(fileText, normalizedArgs, options);
+    const argv = [program, ...programArgs];
+    const query = nodeQuery(file, normalizedArgs, options);
+    const depth = selfExecDepth(file, normalizedArgs, options);
+    const spawnOptions = withInternalEnv(options, query, depth);
+    const envArg = envEntries(spawnOptions.env || process.env);
     let payload;
     try {
       payload = ops.op_child_spawn_sync(
         argv,
-        envString(env ?? process.env),
+        envArg,
         options.cwd ? String(options.cwd) : "",
         streams.join("\0"),
         options.input === undefined ? new Uint8Array() : toBytes(options.input),
@@ -465,8 +562,10 @@
   };
 
   const execSync = (command, options = {}) => {
+    const text = String(command);
+    validateArgumentNullCheck(text, "command");
     const [file, ...flags] = shell();
-    return unwrapSync(runSync(file, [...flags, String(command)], options), String(command));
+    return unwrapSync(runSync(file, [...flags, text], options), text);
   };
 
   module.exports = {

@@ -16,6 +16,8 @@ mod stdin;
 mod warm_cache;
 
 #[cfg(unix)]
+mod signals;
+#[cfg(unix)]
 mod tty;
 
 // A packed test normally finishes in under a second, but a debug-build RSA key generation
@@ -25,6 +27,8 @@ const STARTUP_LIMIT: Duration = Duration::from_secs(1);
 const STARTUP_MARKER: &str = "startup complete";
 const BYTECODE_CACHE_TEST_NAME: &str = "packed::bytecode-cache-env";
 const PROCESS_ARGV_TEST_NAME: &str = "packed::process-argv";
+const SELF_EXEC_GUARD_TEST_NAME: &str = "packed::self-exec-guard";
+const SELF_EXEC_GUARD_ERROR: &[&str] = &["nested self-re-exec", "Node CLI options"];
 
 struct PackedTest {
     name: &'static str,
@@ -318,6 +322,45 @@ console.log('dns flags ok');
 ",
         )],
         capabilities: &["assert", "dns"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::dns-promisify",
+        directory: "dns-promisify",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const dns = require('node:dns');
+const { promisify } = require('node:util');
+
+const symbols = Object.getOwnPropertySymbols(dns.lookup);
+assert.equal(symbols.length, 1);
+assert.equal(String(symbols[0]), 'Symbol(customPromisifyArgs)');
+const descriptor = Object.getOwnPropertyDescriptor(dns.lookup, symbols[0]);
+assert.deepEqual(descriptor.value, ['address', 'family']);
+assert.equal(descriptor.enumerable, false);
+assert.equal(descriptor.writable, false);
+assert.equal(descriptor.configurable, false);
+
+const lookupServiceSymbols = Object.getOwnPropertySymbols(dns.lookupService);
+assert.equal(lookupServiceSymbols.length, 1);
+assert.equal(String(lookupServiceSymbols[0]), 'Symbol(customPromisifyArgs)');
+assert.deepEqual(
+  Object.getOwnPropertyDescriptor(dns.lookupService, lookupServiceSymbols[0]).value,
+  ['hostname', 'service'],
+);
+
+promisify(dns.lookup)('localhost', { family: 4 }).then((result) => {
+  assert.equal(typeof result, 'object');
+  assert.equal(typeof result.address, 'string');
+  assert.equal(result.family, 4);
+  console.log('dns promisify ok');
+});
+",
+        )],
+        capabilities: &["assert", "dns", "util"],
         error: None,
     },
     PackedTest {
@@ -764,6 +807,102 @@ console.log('fs parent segment ok');
             ("/app/data.txt", "asset-visible\n"),
         ],
         capabilities: &["assert", "fs"],
+        error: None,
+    },
+    // Paths under `/app` are classified lexically as payload paths even when
+    // the requested entry is absent, so they never fall through to host files.
+    PackedTest {
+        name: "packed::fs-virtual-root-boundary",
+        directory: "fs-virtual-root-boundary",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const missingCode = (run, code) => assert.throws(run, { code });
+
+assert.equal(fs.existsSync('/app/data.txt'), true);
+assert.equal(fs.existsSync('/app/missing'), false);
+assert.equal(fs.existsSync('/app/missing/../data.txt'), false);
+
+missingCode(() => fs.readFileSync('/app/missing'), 'ENOENT');
+missingCode(() => fs.statSync('/app/missing'), 'ENOENT');
+missingCode(() => fs.lstatSync('/app/missing'), 'ENOENT');
+missingCode(() => fs.accessSync('/app/missing'), 'ENOENT');
+missingCode(() => fs.readdirSync('/app/missing'), 'ENOENT');
+missingCode(() => fs.readlinkSync('/app/missing'), 'ENOENT');
+missingCode(() => fs.realpathSync('/app/missing'), 'ENOENT');
+missingCode(() => fs.readFileSync('/app/missing/../data.txt'), 'ENOENT');
+assert.equal(fs.readFileSync('/app/sub/../data.txt', 'utf8'), 'payload\n');
+
+missingCode(() => fs.writeFileSync('/app/new.txt', 'nope'), 'EROFS');
+missingCode(() => fs.writeFileSync('/app/data.txt', 'nope'), 'EROFS');
+missingCode(() => fs.openSync('/app/new.txt', 'w'), 'EROFS');
+missingCode(() => fs.openSync('/app/data.txt', 'r+'), 'EROFS');
+missingCode(() => fs.appendFileSync('/app/data.txt', 'nope'), 'EROFS');
+missingCode(() => fs.mkdirSync('/app/newdir'), 'EROFS');
+missingCode(() => fs.mkdirSync('/app/newdir', { recursive: true }), 'EROFS');
+missingCode(() => fs.mkdirSync('/app/data.txt'), 'EEXIST');
+missingCode(() => fs.rmdirSync('/app/newdir'), 'EROFS');
+missingCode(() => fs.rmSync('/app/missing', { force: true }), 'EROFS');
+missingCode(() => fs.unlinkSync('/app/missing'), 'EROFS');
+missingCode(() => fs.chmodSync('/app/data.txt', 0o600), 'EROFS');
+missingCode(() => fs.utimesSync('/app/data.txt', 1, 1), 'EROFS');
+missingCode(() => fs.symlinkSync('/tmp', '/app/link'), 'EROFS');
+missingCode(() => fs.mkdtempSync('/app/tmp-'), 'EROFS');
+missingCode(() => fs.statfsSync('/app/missing'), 'ENOENT');
+assert.equal(typeof fs.statfsSync('/app').bsize, 'number');
+missingCode(() => fs.watch('/app/data.txt'), 'ENOTSUP');
+assert.equal(fs.existsSync('/app/new.txt'), false);
+
+const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thinpack-fs-boundary-'));
+try {
+  const hostFile = path.join(hostDir, 'host.txt');
+  fs.writeFileSync(hostFile, 'host\n');
+  assert.equal(fs.readFileSync(hostFile, 'utf8'), 'host\n');
+  assert.equal(fs.statSync(hostFile).size, 5);
+  const copied = path.join(hostDir, 'copied.txt');
+  fs.copyFileSync('/app/data.txt', copied);
+  assert.equal(fs.readFileSync(copied, 'utf8'), 'payload\n');
+  missingCode(() => fs.copyFileSync('/app/missing', copied), 'ENOENT');
+  missingCode(() => fs.copyFileSync('/app/data.txt', '/app/copied.txt'), 'EROFS');
+  missingCode(() => fs.linkSync('/app/data.txt', path.join(hostDir, 'hard')), 'EROFS');
+  missingCode(() => fs.linkSync(hostFile, '/app/hard'), 'EROFS');
+  missingCode(() => fs.renameSync('/app/data.txt', copied), 'EROFS');
+  missingCode(() => fs.renameSync(hostFile, '/app/moved.txt'), 'EROFS');
+  const renamed = path.join(hostDir, 'renamed.txt');
+  fs.renameSync(hostFile, renamed);
+  assert.equal(fs.existsSync(hostFile), false);
+  fs.mkdirSync(path.join(hostDir, 'subdir'));
+  fs.rmSync(path.join(hostDir, 'subdir'), { recursive: true });
+  fs.unlinkSync(renamed);
+
+  await assert.rejects(fs.promises.readFile('/app/missing'), { code: 'ENOENT' });
+  await assert.rejects(fs.promises.stat('/app/missing'), { code: 'ENOENT' });
+  await assert.rejects(fs.promises.writeFile('/app/new.txt', 'nope'), { code: 'EROFS' });
+  await assert.rejects(fs.promises.open('/app/data.txt', 'r+'), { code: 'EROFS' });
+  await assert.rejects(fs.promises.mkdir('/app/newdir'), { code: 'EROFS' });
+  await assert.rejects(fs.promises.rm('/app/missing', { force: true }), { code: 'EROFS' });
+  const hostAsync = path.join(hostDir, 'async.txt');
+  await fs.promises.writeFile(hostAsync, 'async\n');
+  assert.equal(await fs.promises.readFile(hostAsync, 'utf8'), 'async\n');
+  await fs.promises.rm(hostAsync);
+  assert.equal(fs.existsSync(hostAsync), false);
+} finally {
+  fs.rmSync(hostDir, { recursive: true, force: true });
+}
+console.log('fs virtual root boundary ok');
+",
+            ),
+            ("/app/data.txt", "payload\n"),
+            ("/app/sub/keep.txt", "keep\n"),
+        ],
+        capabilities: &["assert", "fs", "os"],
         error: None,
     },
     PackedTest {
@@ -1263,6 +1402,87 @@ for (const [type, options] of [
   assert.match(thrown.message, /not supported/);
   assert.equal(thrown.code, 'ERR_CRYPTO_OPERATION_FAILED');
 }
+",
+        )],
+        capabilities: &["assert", "crypto"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::crypto-signing-algorithms",
+        directory: "crypto-signing-algorithms",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const data = Buffer.from('crypto signing regression payload');
+
+const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+for (const algorithm of ['sha256', 'SHA256', 'sha-256', 'RSA-SHA256']) {
+  const signature = crypto.sign(algorithm, data, rsa.privateKey);
+  assert.equal(crypto.verify(algorithm, data, rsa.publicKey, signature), true);
+  assert.equal(crypto.verify('sha256', data, rsa.publicKey, signature), true);
+  const streamed = crypto.createSign(algorithm).update(data).sign(rsa.privateKey);
+  assert.equal(crypto.createVerify(algorithm).update(data).verify(rsa.publicKey, streamed), true);
+}
+for (const algorithm of ['sha384', 'sha512']) {
+  const signature = crypto.sign(algorithm, data, rsa.privateKey);
+  assert.equal(crypto.verify(algorithm, data, rsa.publicKey, signature), true);
+}
+const rsaPem = rsa.privateKey.export({ format: 'pem', type: 'pkcs8' });
+const rsaPubPem = rsa.publicKey.export({ format: 'pem', type: 'spki' });
+const pemSignature = crypto.sign('sha256', data, rsaPem);
+assert.equal(crypto.verify('sha256', data, rsaPubPem, pemSignature), true);
+assert.equal(crypto.verify('sha256', data, rsa.privateKey, pemSignature), true);
+
+const pss = crypto.generateKeyPairSync('rsa-pss', { modulusLength: 2048 });
+for (const algorithm of ['sha256', 'SHA256']) {
+  const signature = crypto.sign(algorithm, data, pss.privateKey);
+  assert.equal(crypto.verify(algorithm, data, pss.publicKey, signature), true);
+  const streamed = crypto.createSign(algorithm).update(data).sign(pss.privateKey);
+  assert.equal(crypto.createVerify(algorithm).update(data).verify(pss.publicKey, streamed), true);
+}
+assert.equal(crypto.verify('sha384', data, pss.publicKey, crypto.sign('sha384', data, pss.privateKey)), true);
+assert.equal(crypto.verify('sha512', data, pss.publicKey, crypto.sign('sha512', data, pss.privateKey)), true);
+
+for (const [curve, digest] of [['prime256v1', 'sha256'], ['secp384r1', 'sha384']]) {
+  const pair = crypto.generateKeyPairSync('ec', { namedCurve: curve });
+  for (const algorithm of [digest, digest.toUpperCase(), `RSA-${digest.toUpperCase()}`]) {
+    const signature = crypto.sign(algorithm, data, pair.privateKey);
+    assert.equal(crypto.verify(algorithm, data, pair.publicKey, signature), true);
+    const streamed = crypto.createSign(algorithm).update(data).sign(pair.privateKey);
+    assert.equal(crypto.createVerify(algorithm).update(data).verify(pair.publicKey, streamed), true);
+  }
+}
+
+const ed = crypto.generateKeyPairSync('ed25519');
+for (const algorithm of [null, undefined]) {
+  const signature = crypto.sign(algorithm, data, ed.privateKey);
+  assert.equal(signature.length, 64);
+  assert.equal(crypto.verify(algorithm, data, ed.publicKey, signature), true);
+  assert.equal(crypto.verify(algorithm, data, ed.privateKey, signature), true);
+  assert.equal(crypto.verify(algorithm, Buffer.from('tampered'), ed.publicKey, signature), false);
+  assert.equal(crypto.verify(algorithm, data, ed.publicKey, Buffer.alloc(64)), false);
+}
+const edPrivatePem = ed.privateKey.export({ format: 'pem', type: 'pkcs8' });
+const edPublicPem = ed.publicKey.export({ format: 'pem', type: 'spki' });
+const edPemSignature = crypto.sign(null, data, edPrivatePem);
+assert.equal(crypto.verify(null, data, edPublicPem, edPemSignature), true);
+
+assert.throws(() => crypto.createSign(null), { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => crypto.createVerify(null), { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => crypto.createSign(undefined), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => crypto.createVerify(42), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => crypto.createSign('RSA-PSS'), { code: 'ERR_CRYPTO_INVALID_DIGEST' });
+assert.throws(
+  () => crypto.createSign('sha256').update(data).sign(ed.privateKey),
+  { code: 'ERR_CRYPTO_UNSUPPORTED_OPERATION' },
+);
+assert.throws(
+  () => crypto.createVerify('sha256').update(data).verify(ed.publicKey, Buffer.alloc(64)),
+  { code: 'ERR_CRYPTO_UNSUPPORTED_OPERATION' },
+);
 ",
         )],
         capabilities: &["assert", "crypto"],
@@ -1771,6 +1991,63 @@ const assert = require('node:assert/strict');
 ",
         )],
         capabilities: &["assert", "fetch"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::fetch-content-encoding",
+        directory: "fetch-content-encoding",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const zlib = require('node:zlib');
+
+const payload = JSON.stringify({
+  items: Array.from({ length: 256 }, (_, index) => ({ index, value: `item-${index}` })),
+});
+const routes = {
+  '/gzip': ['gzip', zlib.gzipSync(payload)],
+  '/deflate': ['deflate', zlib.deflateSync(payload)],
+  '/deflate-raw': ['deflate', zlib.deflateRawSync(payload)],
+  '/br': ['br', zlib.brotliCompressSync(payload)],
+  '/multi': ['deflate, gzip', zlib.gzipSync(zlib.deflateSync(payload))],
+};
+
+(async () => {
+  const server = http.createServer((request, response) => {
+    const [encoding, body] = routes[request.url];
+    response.writeHead(200, {
+      'content-type': 'application/json',
+      'content-encoding': encoding,
+    });
+    response.end(body);
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    for (const path of Object.keys(routes)) {
+      const response = await fetch(base + path);
+      assert.equal(response.status, 200, path);
+      const bytes = Buffer.from(await response.arrayBuffer());
+      assert.equal(bytes.length, Buffer.byteLength(payload), path);
+      assert.equal(bytes.toString(), payload, path);
+    }
+  } finally {
+    server.close();
+  }
+  console.log('fetch content encoding ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "fetch", "http", "zlib"],
         error: None,
     },
     PackedTest {
@@ -2528,7 +2805,7 @@ process.on('message', (message) => {
                 "/app/main.cjs",
                 r"
 const assert = require('node:assert/strict');
-const { fork, spawnSync } = require('node:child_process');
+const { fork, spawn, spawnSync } = require('node:child_process');
 
 (async () => {
   const flags = process.allowedNodeEnvironmentFlags;
@@ -2826,6 +3103,73 @@ console.log('module compile ok');
         error: None,
     },
     PackedTest {
+        name: SELF_EXEC_GUARD_TEST_NAME,
+        directory: "self-exec-guard",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const { fork, spawn, spawnSync } = require('node:child_process');
+
+const args = process.argv.slice(2);
+if (args.length === 2 && args[0] === '--require' && args[1] === 'app-owned') {
+  console.log('app-arg --require app-owned');
+} else if (args.length === 2 && args[0] === '--require' && args[1] === 'child-owned') {
+  console.log('child-arg ok');
+} else if (args.length === 1 && args[0] === '--self-arg-check') {
+  const child = spawnSync(process.execPath, ['--require', 'child-owned'], { encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr);
+  assert.match(child.stdout, /child-arg ok/);
+  console.log('self-arg ok');
+} else if (args.length === 1 && args[0] === '--fork-arg-check') {
+  const child = fork('/app/worker.cjs', ['--require', 'fork-owned'], { silent: true });
+  let output = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.on('close', (code) => {
+    assert.equal(code, 0);
+    assert.equal(output, 'fork --require fork-owned\n');
+    console.log('fork-arg ok');
+  });
+} else {
+  // A capped imitation of tsx: every generation prepends Node loader flags and
+  // re-executes process.execPath. The cap keeps a broken guard bounded.
+  if (args.filter((arg) => arg === '--require').length >= 4) {
+    console.error('RECURSION-LIMIT-REACHED');
+    process.exit(99);
+  }
+  const child = spawn(process.execPath, [
+    '--require',
+    '/app/preflight.cjs',
+    '--import',
+    'file:///app/loader.mjs',
+    ...args,
+  ], { stdio: 'inherit' });
+  child.on('error', (error) => {
+    console.error(error.message);
+    process.exit(1);
+  });
+  child.on('close', (code, signal) => {
+    process.exit(code ?? (signal ? 1 : 0));
+  });
+}
+",
+            ),
+            (
+                "/app/worker.cjs",
+                r"
+if (process.argv[2] === '--require' && process.argv[3] === 'fork-owned') {
+  console.log('fork --require fork-owned');
+}
+",
+            ),
+        ],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
         name: PROCESS_ARGV_TEST_NAME,
         directory: "process-argv",
         entry: "/app/main.js",
@@ -2891,6 +3235,37 @@ setTimeout(() => {
 ",
         )],
         capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-identity",
+        directory: "process-identity",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const EventEmitter = require('node:events');
+
+assert.equal(Object.prototype.toString.call(process), '[object process]');
+assert.equal(process.constructor.name, 'process');
+assert.ok(process instanceof EventEmitter);
+assert.ok(process instanceof process.constructor);
+assert.equal(Object.getPrototypeOf(process).constructor, process.constructor);
+assert.equal(Object.getPrototypeOf(Object.getPrototypeOf(process)), EventEmitter.prototype);
+assert.equal(process.emit('missing'), false);
+
+const calls = [];
+const listener = (value) => calls.push(value);
+process.on('custom', listener);
+assert.equal(process.emit('custom', 7), true);
+assert.deepEqual(calls, [7]);
+process.removeListener('custom', listener);
+assert.equal(process.emit('custom', 8), false);
+console.log('process identity ok');
+",
+        )],
+        capabilities: &["assert", "events"],
         error: None,
     },
     // An `unhandledRejection` listener must not see a main-module evaluation
@@ -3410,6 +3785,85 @@ console.log('vm context ok');
         error: None,
     },
     PackedTest {
+        name: "packed::vm-timeout",
+        directory: "vm-timeout",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+const expectTimeout = (call, timeout) => {
+  const started = Date.now();
+  assert.throws(call, (error) => {
+    assert.equal(error.name, 'Error');
+    assert.equal(error.code, 'ERR_SCRIPT_EXECUTION_TIMEOUT');
+    assert.equal(error.message, `Script execution timed out after ${timeout}ms`);
+    return true;
+  });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2000, `timeout took too long: ${elapsed}ms`);
+};
+
+expectTimeout(() => vm.runInNewContext('while (true) {}', {}, { timeout: 40 }), 40);
+expectTimeout(() => vm.runInThisContext('while (true) {}', { timeout: 40 }), 40);
+const context = vm.createContext({});
+expectTimeout(() => vm.runInContext('while (true) {}', context, { timeout: 40 }), 40);
+expectTimeout(() => new vm.Script('while (true) {}').runInContext(context, { timeout: 40 }), 40);
+expectTimeout(() => new vm.Script('while (true) {}').runInNewContext({}, { timeout: 40 }), 40);
+expectTimeout(() => new vm.Script('while (true) {}').runInThisContext({ timeout: 40 }), 40);
+// An in-script catch cannot swallow the uncatchable interrupt; the wrapper
+// surfaces the Node-shaped timeout error instead.
+expectTimeout(
+  () => vm.runInNewContext(
+    'try { while (true) {} } catch (error) { error }',
+    {},
+    { timeout: 40 },
+  ),
+  40,
+);
+
+// The timeout error belongs to the target realm, and no interrupt handler or
+// stale deadline is left behind for the next script.
+let contextError;
+try {
+  vm.runInContext('while (true) {}', context, { timeout: 40 });
+} catch (error) {
+  contextError = error;
+}
+assert.equal(contextError instanceof Error, false);
+assert.equal(contextError instanceof vm.runInContext('Error', context), true);
+assert.equal(vm.runInNewContext('6 * 7'), 42);
+assert.equal(vm.runInContext('1 + 1', context), 2);
+assert.equal(vm.runInThisContext('2 ** 5'), 32);
+
+// A nested run cannot extend the outer deadline.
+const nested = vm.createContext({
+  recurse() {
+    return vm.runInContext('while (true) {}', vm.createContext({}), { timeout: 5000 });
+  },
+});
+expectTimeout(() => vm.runInContext('recurse()', nested, { timeout: 40 }), 40);
+
+assert.throws(
+  () => vm.runInNewContext('1', {}, { timeout: 0 }),
+  { code: 'ERR_OUT_OF_RANGE' },
+);
+assert.throws(
+  () => vm.runInNewContext('1', {}, { timeout: 1.5 }),
+  { code: 'ERR_OUT_OF_RANGE' },
+);
+assert.throws(
+  () => vm.runInNewContext('1', {}, { timeout: '5' }),
+  { code: 'ERR_INVALID_ARG_TYPE' },
+);
+console.log('vm timeout ok');
+",
+        )],
+        capabilities: &["assert", "vm"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::vm-compile-function",
         directory: "vm-compile-function",
         entry: "/app/main.js",
@@ -3636,6 +4090,81 @@ assert.ok(singleByte.every((byte) => byte === 0x5a));
 ",
         )],
         capabilities: &["assert", "buffer"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::http2-exports",
+        directory: "http2-exports",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const http2 = require('node:http2');
+const Stream = require('node:stream');
+
+assert.equal(typeof http2.Http2ServerRequest, 'function');
+assert.equal(typeof http2.Http2ServerResponse, 'function');
+assert.equal(http2.Http2ServerRequest.name, 'Http2ServerRequest');
+assert.equal(http2.Http2ServerResponse.name, 'Http2ServerResponse');
+assert.ok(http2.Http2ServerRequest.prototype instanceof Stream.Readable);
+assert.ok(http2.Http2ServerResponse.prototype instanceof Stream);
+assert.equal(
+  Object.getPrototypeOf(http2.Http2ServerRequest.prototype),
+  Stream.Readable.prototype,
+);
+assert.equal(
+  Object.getPrototypeOf(http2.Http2ServerResponse.prototype),
+  Stream.prototype,
+);
+assert.equal({} instanceof http2.Http2ServerRequest, false);
+assert.equal({} instanceof http2.Http2ServerResponse, false);
+assert.throws(() => new http2.Http2ServerRequest(), {
+  code: 'ERR_ILLEGAL_CONSTRUCTOR',
+});
+assert.throws(() => new http2.Http2ServerResponse(), {
+  code: 'ERR_ILLEGAL_CONSTRUCTOR',
+});
+
+// Reproduces @hono/node-server's instanceof guard on HTTP/1 requests.
+const server = http.createServer((incoming, outgoing) => {
+  assert.equal(incoming instanceof http2.Http2ServerRequest, false);
+  assert.equal(typeof http2.Http2ServerResponse, 'function');
+  outgoing.statusCode = 200;
+  outgoing.setHeader('content-type', 'application/json');
+  outgoing.end(JSON.stringify({ ok: true }));
+});
+server.listen(0, '127.0.0.1', () => {
+  const request = http.get({
+    host: '127.0.0.1',
+    port: server.address().port,
+    path: '/ping',
+    headers: { Connection: 'close' },
+  }, (response) => {
+    let body = '';
+    response.setEncoding('utf8');
+    response.on('data', (chunk) => { body += chunk; });
+    response.on('end', () => {
+      try {
+        assert.equal(response.statusCode, 200);
+        assert.equal(body, '{"ok":true}');
+        console.log('http2 exports ok');
+      } catch (error) {
+        console.error(error);
+        process.exitCode = 1;
+      } finally {
+        server.close();
+      }
+    });
+  });
+  request.on('error', (error) => {
+    console.error(error);
+    process.exit(1);
+  });
+});
+"#,
+        )],
+        capabilities: &["assert", "http", "http2"],
         error: None,
     },
     PackedTest {
@@ -4081,6 +4610,17 @@ console.log('node scheme only builtins ok');
         error: None,
     },
     PackedTest {
+        name: "packed::worker-eval",
+        directory: "worker-eval",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            include_str!("../../../tests/node/compat/test/parallel/test-thinpack-worker-eval.js"),
+        )],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::worker-message-terminate-lifecycle",
         directory: "worker-message-terminate-lifecycle",
         entry: "/app/main.js",
@@ -4386,6 +4926,19 @@ console.log('buffer esm exports ok');
         error: None,
     },
     PackedTest {
+        name: "packed::net-listen-default-address",
+        directory: "net-listen-default-address",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            include_str!(
+                "../../../tests/node/compat/test/parallel/test-thinpack-net-listen-default-address.js"
+            ),
+        )],
+        capabilities: &["assert", "net"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::net-block-list",
         directory: "net-block-list",
         entry: "/app/main.cjs",
@@ -4608,7 +5161,9 @@ const STARTUP_TESTS: &[StartupTest] = &[
         name: "packed::large-lexical-scope-startup",
         directory: "large-lexical-scope-startup",
         source: large_scope_source,
-        limit: Some(Duration::from_secs(20)),
+        // QuickJS' quadratic function-scope parser takes ~8 s on Linux and can
+        // approach 20 s on shared macOS runners; keep a bounded guard with headroom.
+        limit: Some(Duration::from_secs(30)),
     },
     StartupTest {
         name: "packed::minified-cold-startup",
@@ -4630,6 +5185,8 @@ pub(super) fn print_list(cli: &super::Cli) {
         }
     }
     #[cfg(unix)]
+    signals::print_list(cli);
+    #[cfg(unix)]
     tty::print_list(cli);
     stdin::print_list(cli);
     warm_cache::print_list(cli);
@@ -4647,6 +5204,10 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         .filter(|test| cli.matches(test.name))
         .collect();
     #[cfg(unix)]
+    let signal_count = signals::selected(cli).len();
+    #[cfg(not(unix))]
+    let signal_count = 0;
+    #[cfg(unix)]
     let tty_count = tty::selected(cli).len();
     #[cfg(not(unix))]
     let tty_count = 0;
@@ -4655,6 +5216,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
     let test_count = selected.len()
         + startup.len()
         + stdin::selected(cli).len()
+        + signal_count
         + tty_count
         + warm_count
         + delegate_count;
@@ -4682,6 +5244,8 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
             &mut failed,
         );
     }
+    #[cfg(unix)]
+    run_signals(cli, &mut passed, &mut failed);
     #[cfg(unix)]
     for test in tty::selected(cli) {
         let started = Instant::now();
@@ -4725,6 +5289,14 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
     }
     println!("packed test result: {passed} passed; {failed} failed");
     failed == 0
+}
+
+#[cfg(unix)]
+fn run_signals(cli: &super::Cli, passed: &mut usize, failed: &mut usize) {
+    for test in signals::selected(cli) {
+        let started = Instant::now();
+        report(test.name, signals::run_test(test), started, passed, failed);
+    }
 }
 
 fn report(
@@ -4771,6 +5343,9 @@ fn run_test(test: &PackedTest) -> super::Outcome {
     if test.name == PROCESS_ARGV_TEST_NAME {
         return run_process_argv_test(&binary, directory.path());
     }
+    if test.name == SELF_EXEC_GUARD_TEST_NAME {
+        return run_self_exec_guard_test(&binary, directory.path());
+    }
     run_binary(&binary, directory.path(), test.error, None)
 }
 
@@ -4787,6 +5362,39 @@ fn run_process_argv_test(binary: &Path, directory: &Path) -> super::Outcome {
         }
     }
     super::Outcome::Passed
+}
+
+fn run_self_exec_guard_test(binary: &Path, directory: &Path) -> super::Outcome {
+    let runs: [(&str, &[&str], Option<&str>); 3] = [
+        (
+            "direct --require argument",
+            &["--require", "app-owned"],
+            Some("app-arg --require app-owned"),
+        ),
+        (
+            "one self-spawn with an app-owned --require",
+            &["--self-arg-check"],
+            Some("self-arg ok"),
+        ),
+        (
+            "fork with an app-owned --require",
+            &["--fork-arg-check"],
+            Some("fork-arg ok"),
+        ),
+    ];
+    for (name, args, expected_stdout) in runs {
+        if let super::Outcome::Failed(report) =
+            run_binary_with_args(binary, directory, args, None, expected_stdout)
+        {
+            return super::Outcome::Failed(format!("{name} run failed:\n{report}"));
+        }
+    }
+    match run_binary_with_args(binary, directory, &[], Some(SELF_EXEC_GUARD_ERROR), None) {
+        super::Outcome::Passed => super::Outcome::Passed,
+        super::Outcome::Failed(report) => {
+            super::Outcome::Failed(format!("nested self-exec run failed:\n{report}"))
+        }
+    }
 }
 
 fn cache_stamps(directory: &Path) -> io::Result<Vec<(PathBuf, std::time::SystemTime)>> {

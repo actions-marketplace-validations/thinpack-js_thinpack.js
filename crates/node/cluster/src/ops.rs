@@ -20,8 +20,8 @@ pub(crate) const OPS: &[OpDecl] = &[
 #[op2]
 fn op_cluster_spawn(
     state: &OpState,
-    #[string] argv: &str,
-    #[string] env: &str,
+    #[serde] argv: Vec<String>,
+    #[serde] env: Option<Vec<String>>,
     #[string] cwd: &str,
     silent: bool,
     worker_id: u32,
@@ -55,7 +55,12 @@ fn op_cluster_clear_env() {
 #[op2(fast)]
 fn op_cluster_allocate_port(#[string] host: &str) -> Result<u16, JsErrorBox> {
     let uv_error = |error: std::io::Error| JsErrorBox::coded(io_error_to_uv(&error), error);
-    let listener = std::net::TcpListener::bind((host, 0)).map_err(uv_error)?;
+    let bind = |host: &str| std::net::TcpListener::bind((host, 0));
+    let listener = if host.is_empty() {
+        bind("::").or_else(|_| bind("0.0.0.0")).map_err(uv_error)?
+    } else {
+        bind(host).map_err(uv_error)?
+    };
     listener
         .local_addr()
         .map(|address| address.port())
