@@ -82,9 +82,9 @@ jobs:
   # The default-feature suite and release kit use distinct build configurations;
   # separate jobs keep their caches warm and run in parallel.
   test-macos:
-    name: Test (macos-latest)
+    name: Test (macos-15)
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos')
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
