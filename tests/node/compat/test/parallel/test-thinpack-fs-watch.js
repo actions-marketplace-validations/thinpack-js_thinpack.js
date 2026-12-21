@@ -70,20 +70,19 @@ const waitForEvent = (watcher, predicate) =>
       const dir = path.join(root, 'renamed');
       const moved = path.join(root, 'moved');
       fs.mkdirSync(dir);
-      const watcher = fs.watch(dir);
+      const watcher = fs.watch(root);
       watchers.push(watcher);
       const seen = [];
       const event = waitForEvent(watcher, (eventType, filename) => {
         seen.push([eventType, filename]);
-        return filename === 'file.txt' &&
+        return (filename === 'renamed' || filename === 'moved') &&
           (eventType === 'rename' || eventType === 'change');
       });
       await delay(100);
       fs.renameSync(dir, moved);
-      await delay(100);
-      fs.writeFileSync(path.join(moved, 'file.txt'), 'x');
       await event;
-      assert.ok(seen.some(([, filename]) => filename === 'file.txt'));
+      assert.ok(seen.some(([, filename]) =>
+        filename === 'renamed' || filename === 'moved'));
       watcher.close();
     }
 

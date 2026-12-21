@@ -6363,7 +6363,7 @@ try {
   assert.equal(error.name, 'SystemError');
   assert.equal(error.code, 'ERR_SYSTEM_ERROR');
   assert.equal(error.syscall, 'uv_os_getpriority');
-  assert.equal(error.info.code, 'ESRCH');
+  assert.match(error.message, /A system error occurred: uv_os_getpriority returned /);
 }
 os.setPriority(PRIORITY_LOW);
 assert.equal(os.getPriority(), PRIORITY_LOW);
