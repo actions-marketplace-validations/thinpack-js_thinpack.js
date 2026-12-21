@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use thinpack_core::worker::{self, WorkerContext, WorkerSpec};
+use thinpack_core::worker::{self, WorkerContext, WorkerEntry, WorkerSpec};
 use thinpack_ops::{JsErrorBox, OpDecl, OpState, OpValue, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[
@@ -14,6 +14,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_port_send(),
     op_port_take(),
     op_port_wait(),
+    op_port_finish(),
     op_port_close(),
 ];
 
@@ -26,16 +27,23 @@ fn op_worker_channel() -> OpValue {
     ])
 }
 
-#[op2(fast)]
+#[op2]
 fn op_worker_spawn(
     #[string] script: String,
+    #[string] eval_source: Option<String>,
+    #[serde] argv: Vec<String>,
     #[buffer(copy)] data: Vec<u8>,
     #[string] env: String,
     parent_port: u32,
     parent_peer: u32,
 ) -> Result<u32, JsErrorBox> {
+    let entry = eval_source.map_or_else(
+        || WorkerEntry::File(PathBuf::from(&script)),
+        WorkerEntry::Eval,
+    );
     let spec = WorkerSpec {
-        script: PathBuf::from(script),
+        entry,
+        argv: std::iter::once(script).chain(argv).collect(),
         data,
         env,
         parent_port,
@@ -112,6 +120,11 @@ fn op_port_take(port: u32) -> Vec<u8> {
 #[buffer]
 async fn op_port_wait(port: u32) -> Vec<u8> {
     worker::wait(port).await.unwrap_or_default()
+}
+
+#[op2(fast)]
+fn op_port_finish(port: u32) {
+    worker::finish(port);
 }
 
 #[op2(fast)]
