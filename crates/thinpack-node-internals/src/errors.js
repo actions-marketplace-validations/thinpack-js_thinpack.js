@@ -117,6 +117,13 @@
     }
   }
 
+  class ERR_INVALID_PROTOCOL extends TypeError {
+    constructor(protocol, expected) {
+      super(`Protocol "${protocol}" not supported. Expected "${expected}"`);
+      this.code = "ERR_INVALID_PROTOCOL";
+    }
+  }
+
   class ERR_INVALID_BUFFER_SIZE extends RangeError {
     constructor(size) {
       super("Buffer size must be a multiple of " + size);
@@ -207,6 +214,16 @@
     }
     return value.slice(0, index) + result;
   };
+
+  class ERR_SOCKET_BAD_PORT extends RangeError {
+    constructor(name, port, allowZero = true) {
+      super(
+        name + " should be " + (allowZero ? ">=" : ">") +
+          " 0 and < 65536. Received " + describe(port) + ".",
+      );
+      this.code = "ERR_SOCKET_BAD_PORT";
+    }
+  }
 
   class ERR_OUT_OF_RANGE extends RangeError {
     constructor(name, range, value, replaceDefaultBoolean = false) {
@@ -677,6 +694,7 @@
       ERR_INTERNAL_ASSERTION,
       ERR_INVALID_ARG_TYPE,
       ERR_INVALID_ARG_VALUE,
+      ERR_INVALID_PROTOCOL,
       ERR_INVALID_THIS,
       ERR_INVALID_URI,
       ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION,
@@ -877,6 +895,7 @@
       ERR_SOCKET_CLOSED,
       ERR_SOCKET_CLOSED_BEFORE_CONNECTION,
       ERR_OUT_OF_RANGE,
+      ERR_SOCKET_BAD_PORT,
       ERR_UNHANDLED_ERROR,
       ERR_UNKNOWN_SIGNAL,
     },

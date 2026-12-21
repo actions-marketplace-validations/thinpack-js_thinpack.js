@@ -186,6 +186,18 @@ mod tests {
     }
 
     #[test]
+    fn events_and_stream_closures_do_not_add_public_async_hooks() {
+        for root in ["events", "stream"] {
+            let modules =
+                closure_excluding(&[root.to_owned()], &[]).expect("capability closure succeeds");
+            assert!(
+                !modules.iter().any(|module| module.name == "async_hooks"),
+                "{root} closure pulled the public async_hooks capability"
+            );
+        }
+    }
+
+    #[test]
     fn closure_excluding_prunes_excluded_branches() {
         let with_http =
             closure_excluding(&["https".to_owned()], &[]).expect("https closure succeeds");

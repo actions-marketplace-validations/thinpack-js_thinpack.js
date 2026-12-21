@@ -1402,6 +1402,10 @@ timeout_ms = 10000
 module = "tls"
 timeout_ms = 10000
 
+[tests."parallel/test-thinpack-crypto-x509-certificate.js"]
+module = "crypto"
+timeout_ms = 10000
+
 [tests."parallel/test-thinpack-tls-unix-duplex.js"]
 module = "tls"
 timeout_ms = 10000
@@ -1426,6 +1430,10 @@ timeout_ms = 5000
 module = "http"
 timeout_ms = 10000
 
+[tests."parallel/test-thinpack-https-agent.js"]
+module = "https"
+timeout_ms = 10000
+
 [tests."parallel/test-thinpack-net-unix-stdio-pipe-destroy.js"]
 module = "net"
 timeout_ms = 5000
@@ -1436,6 +1444,10 @@ module = "net"
 timeout_ms = 10000
 
 [tests."parallel/test-thinpack-net-listen-default-address.js"]
+module = "net"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-net-socket-address.js"]
 module = "net"
 timeout_ms = 10000
 

@@ -52,6 +52,15 @@ pub(crate) enum PathEvaluation {
     Unknown,
 }
 
+const PATH_MODULES: &[&str] = &[
+    "node:path",
+    "path",
+    "node:path/posix",
+    "path/posix",
+    "node:path/win32",
+    "path/win32",
+];
+
 impl PathEvaluation {
     pub(crate) fn rooted(self) -> Option<PathBuf> {
         match self {
@@ -59,6 +68,24 @@ impl PathEvaluation {
             Self::Unrooted | Self::Unknown => None,
         }
     }
+}
+
+/// The callee a call invokes. TypeScript emits `(0, path_1.join)(...)` when it
+/// compiles an imported function call to `CommonJS`; the leading literal `0` is
+/// inert, so evaluate the final expression exactly like `path_1.join(...)`.
+/// Any other sequence keeps its side effects and stays unknown.
+pub(crate) fn call_callee<'a, 'b>(callee: &'b Expression<'a>) -> &'b Expression<'a> {
+    let callee = callee.without_parentheses();
+    if let Expression::SequenceExpression(sequence) = callee
+        && let [first, target] = sequence.expressions.as_slice()
+        && matches!(
+            first.without_parentheses(),
+            Expression::NumericLiteral(literal) if literal.value == 0.0
+        )
+    {
+        return target.without_parentheses();
+    }
+    callee
 }
 
 /// Evaluate a path expression rooted at `__dirname` (`path.join`, `path.resolve`,
@@ -155,6 +182,26 @@ fn evaluate_with_options<'a>(
     }
 }
 
+/// Evaluate a path expression that the caller resolves against `base` when it
+/// is relative, as yargs `commandDir` and require-directory resolve their
+/// directory argument against the calling module. A cwd-dependent expression
+/// still stays unknown.
+pub(crate) fn evaluate_from_base<'a>(
+    expression: &'a Expression<'a>,
+    base: &Path,
+    semantic: &Semantic<'a>,
+    importer_url_stable: bool,
+    context: PathContext<'_>,
+) -> Option<PathBuf> {
+    let mut eval = PathEval::new(base, semantic, context);
+    let value = eval.path_value(expression, importer_url_stable)?;
+    match value {
+        PathValue::Rooted(path) if path.has_root() => Some(normalize(&path)),
+        PathValue::Relative(path) => Some(normalize(&base.join(path))),
+        PathValue::Rooted(_) | PathValue::CwdRelative => None,
+    }
+}
+
 /// Evaluate a path expression that is rooted in the file system rather than in
 /// the process working directory. A relative `path.resolve(...)` is rejected:
 /// Node would resolve it against `cwd`, which packing does not know.
@@ -213,7 +260,7 @@ pub(crate) fn module_directory<'a>(
     let Expression::CallExpression(call) = expression else {
         return None;
     };
-    let callee = match call.callee.without_parentheses() {
+    let callee = match call_callee(&call.callee) {
         Expression::Identifier(identifier) => identifier.name.as_str(),
         Expression::StaticMemberExpression(member) => member.property.name.as_str(),
         _ => return None,
@@ -479,7 +526,10 @@ impl<'a, 's> PathEval<'a, 's> {
         call: &CallExpression<'a>,
         importer_url_stable: bool,
     ) -> Option<PathValue> {
-        let callee_expression = call.callee.without_parentheses();
+        let callee_expression = call_callee(&call.callee);
+        if is_local_function_callee(callee_expression, self.semantic) {
+            return None;
+        }
         let callee = match callee_expression {
             Expression::Identifier(identifier) => identifier.name.as_str(),
             Expression::StaticMemberExpression(member) => member.property.name.as_str(),
@@ -487,17 +537,36 @@ impl<'a, 's> PathEval<'a, 's> {
         };
         if let Expression::StaticMemberExpression(member) = callee_expression
             && member.property.name == "resolve"
-            && require::is_runtime_require(&member.object, self.semantic)
         {
-            let resolver = self.context.resolver?;
-            let argument = call.arguments.first()?.as_expression()?;
-            let specifier = require::static_string(argument, self.semantic)?;
-            let importer = self.base.join("__thinpack_resolve__.js");
-            let conditions = Conditions::with_custom(false, self.context.custom_conditions);
-            let path = resolver
-                .resolve_path_with_conditions(&specifier, &importer, conditions)
-                .ok()?;
-            return Some(PathValue::Rooted(path));
+            let runtime_require = require::is_runtime_require(&member.object, self.semantic);
+            let chained_create_require = matches!(
+                member.object.without_parentheses(),
+                Expression::CallExpression(create)
+                    if require::is_importer_require_call(create, self.semantic)
+            );
+            if runtime_require || chained_create_require {
+                if chained_create_require && !importer_url_stable {
+                    return None;
+                }
+                let argument = call.arguments.first()?.as_expression()?;
+                let specifier = require::static_string(argument, self.semantic)?;
+                return self.resolve_specifier_path(&specifier);
+            }
+        }
+        if !matches!(callee, "dirname" | "join" | "resolve") {
+            return self.imported_path_call(call);
+        }
+        let receiver_ok = match callee_expression {
+            Expression::Identifier(_) => {
+                require::named_import(callee_expression, self.semantic, callee, PATH_MODULES)
+            }
+            Expression::StaticMemberExpression(member) => {
+                is_path_helper_receiver(&member.object, self.semantic)
+            }
+            _ => false,
+        };
+        if !receiver_ok {
+            return self.imported_path_call(call);
         }
         if callee == "dirname" {
             if call.arguments.len() != 1 {
@@ -507,15 +576,6 @@ impl<'a, 's> PathEval<'a, 's> {
             let value = self.path_value(argument, false)?;
             return path_util::dirname(&value);
         }
-        if callee != "join" && callee != "resolve" {
-            if let Some(module) = self.context.module
-                && let Some(value) =
-                    crate::path_calls::imported_call(module, self.semantic, self.context, call)
-            {
-                return Some(value);
-            }
-            return None;
-        }
         let arguments = call
             .arguments
             .iter()
@@ -524,10 +584,10 @@ impl<'a, 's> PathEval<'a, 's> {
                 if is_import_meta_dirname(expression) {
                     return (importer_url_stable
                         && require::named_import(
-                            &call.callee,
+                            callee_expression,
                             self.semantic,
                             callee,
-                            &["node:path", "path"],
+                            PATH_MODULES,
                         ))
                     .then(|| PathValue::Rooted(self.base.to_path_buf()));
                 }
@@ -540,13 +600,28 @@ impl<'a, 's> PathEval<'a, 's> {
             path_util::resolve(&arguments)
         })
     }
+
+    fn resolve_specifier_path(&self, specifier: &str) -> Option<PathValue> {
+        let resolver = self.context.resolver?;
+        let importer = self.base.join("__thinpack_resolve__.js");
+        let conditions = Conditions::with_custom(false, self.context.custom_conditions);
+        resolver
+            .resolve_path_with_conditions(specifier, &importer, conditions)
+            .ok()
+            .map(PathValue::Rooted)
+    }
+
+    fn imported_path_call(&self, call: &CallExpression<'a>) -> Option<PathValue> {
+        let module = self.context.module?;
+        crate::path_calls::imported_call(module, self.semantic, self.context, call)
+    }
 }
 
 /// The path a `new URL(<relative literal>, import.meta.url)` expression names.
 ///
 /// The constructor has to be the unmodified global or the immutable named import
 /// from `url`, and this module's URL has to stay its own.
-fn url_path<'a>(
+pub(crate) fn url_path<'a>(
     expression: &NewExpression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
@@ -639,12 +714,13 @@ fn module_url_string<'a>(
             if call.arguments.len() != 1 {
                 return None;
             }
-            let Expression::Identifier(callee) = call.callee.without_parentheses() else {
+            let callee = call_callee(&call.callee);
+            let Expression::Identifier(identifier) = callee else {
                 return None;
             };
-            let name = callee.name.as_str();
+            let name = identifier.name.as_str();
             if !matches!(name, "dirname" | "extname")
-                || !require::named_import(&call.callee, semantic, name, &["node:path", "path"])
+                || !require::named_import(callee, semantic, name, &["node:path", "path"])
             {
                 return None;
             }
@@ -693,6 +769,57 @@ fn relative_path(literal: &str, base: &Path) -> Option<PathBuf> {
 fn is_import_meta_dirname(expression: &Expression<'_>) -> bool {
     matches!(expression, Expression::StaticMemberExpression(member)
         if member.property.name == "dirname" && matches!(member.object, Expression::ImportMeta(_)))
+}
+
+fn is_path_helper_receiver(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    require::module_source(expression, semantic)
+        .is_some_and(|source| PATH_MODULES.contains(&source))
+        || is_opaque_module_receiver(expression, semantic)
+}
+
+/// Minified bundles call a module loader with numeric module IDs
+/// (`o = r(6928)`) instead of a readable `require('path')` expression. Keep
+/// following `.join`/`.resolve` on such an opaque module value.
+fn is_opaque_module_receiver(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    let Expression::Identifier(identifier) = expression.without_parentheses() else {
+        return false;
+    };
+    let Some(symbol) = require::referenced_symbol(identifier, semantic.scoping()) else {
+        return false;
+    };
+    let Some(Expression::CallExpression(call)) =
+        require::initializer(symbol, semantic).map(Expression::without_parentheses)
+    else {
+        return false;
+    };
+    matches!(
+        call.arguments
+            .first()
+            .and_then(|argument| argument.as_expression()),
+        Some(Expression::NumericLiteral(_))
+    )
+}
+
+/// A locally declared function named `join` or `resolve` is not Node's path
+/// helper. Imported bindings, `require('path')` namespaces, and callbacks keep
+/// their existing handling.
+fn is_local_function_callee(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    let Expression::Identifier(identifier) = expression else {
+        return false;
+    };
+    let Some(symbol) = require::referenced_symbol(identifier, semantic.scoping()) else {
+        return false;
+    };
+    match semantic.symbol_declaration(symbol).kind() {
+        AstKind::Function(_) => true,
+        AstKind::VariableDeclarator(declarator) => declarator.init.as_ref().is_some_and(|init| {
+            matches!(
+                init.without_parentheses(),
+                Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+            )
+        }),
+        _ => false,
+    }
 }
 
 /// The static member property names an expression reads through a receiver the

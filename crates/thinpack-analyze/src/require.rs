@@ -5,7 +5,7 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, BinaryOperator, BindingPattern, CallExpression, Expression,
     FormalParameters, IdentifierReference, LogicalOperator, ObjectExpression, ObjectPropertyKind,
-    PropertyKey, Statement, StaticMemberExpression,
+    PropertyKey, Statement, StaticMemberExpression, UnaryOperator,
 };
 use oxc_semantic::{IsGlobalReference, NodeId, Reference, ScopeId, Scoping, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
@@ -26,6 +26,135 @@ pub(crate) fn bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
         .collect();
     bindings.extend(umd_factory_require_bindings(semantic));
     bindings
+}
+
+/// Dependency maps of browserify-style module wrappers, keyed by the wrapper's
+/// local `require` parameter.
+///
+/// Browserify stores each module as an entry
+/// `[function (require, module, exports) { ... }, { "./dep": 2, "fs": undefined }]`
+/// in its module table. The runtime supplies the wrapper's `require` parameter:
+/// mapped entries load bundled modules, while an entry mapped to `undefined`
+/// falls back to the host module's real `require`. Only that table-entry shape
+/// with an explicit `undefined` entry is recognized, so an arbitrary function
+/// that happens to name a parameter `require` is not treated as a module loader.
+pub(crate) fn module_wrapper_requires<'a>(
+    semantic: &Semantic<'a>,
+) -> FxHashMap<SymbolId, &'a ObjectExpression<'a>> {
+    let nodes = semantic.nodes();
+    let scoping = semantic.scoping();
+    let mut requires = FxHashMap::default();
+    for node in nodes.iter() {
+        let AstKind::ArrayExpression(entry) = node.kind() else {
+            continue;
+        };
+        let AstKind::ObjectProperty(property) = nodes.parent_kind(node.id()) else {
+            continue;
+        };
+        if entry.elements.len() != 2 || !is_module_table_key(&property.key) {
+            continue;
+        }
+        let Some(first) = entry.elements[0].as_expression() else {
+            continue;
+        };
+        let Some(second) = entry.elements[1].as_expression() else {
+            continue;
+        };
+        let params = match first.without_parentheses() {
+            Expression::FunctionExpression(wrapper) if !wrapper.r#async && !wrapper.generator => {
+                &wrapper.params
+            }
+            Expression::ArrowFunctionExpression(wrapper) if !wrapper.r#async => &wrapper.params,
+            _ => continue,
+        };
+        let Some(parameter) = params.items.first() else {
+            continue;
+        };
+        if parameter.initializer.is_some() {
+            continue;
+        }
+        let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
+            continue;
+        };
+        if binding.name != "require" {
+            continue;
+        }
+        let Some(symbol) = binding.symbol_id.get() else {
+            continue;
+        };
+        let Expression::ObjectExpression(dependencies) = second.without_parentheses() else {
+            continue;
+        };
+        let dependencies = &**dependencies;
+        if !plain_object_expression(dependencies)
+            || scoping.symbol_is_mutated(symbol)
+            || !scoping.symbol_redeclarations(symbol).is_empty()
+        {
+            continue;
+        }
+        requires.insert(symbol, dependencies);
+    }
+    // A stable local alias of a wrapper's `require` follows the same rules as
+    // an alias of the runtime `require`.
+    let aliases: Vec<_> = scoping
+        .symbol_ids()
+        .filter_map(|symbol| {
+            let Expression::Identifier(identifier) = initializer(symbol, semantic)? else {
+                return None;
+            };
+            let target = referenced_symbol(identifier, scoping)?;
+            Some((symbol, *requires.get(&target)?))
+        })
+        .collect();
+    requires.extend(aliases);
+    requires
+}
+
+/// Browserify's module table keys are numeric module IDs.
+fn is_module_table_key(key: &PropertyKey<'_>) -> bool {
+    match key {
+        PropertyKey::StaticNumericLiteral(_) => true,
+        PropertyKey::StaticStringLiteral(literal) => literal.value.as_str().is_some_and(|value| {
+            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+        }),
+        _ => false,
+    }
+}
+
+/// Whether a literal specifier called through a browserify-style module wrapper
+/// is forwarded to the host module's `require` rather than loaded from the
+/// bundle's own module table.
+pub(crate) fn module_wrapper_external_specifier(
+    dependencies: &ObjectExpression<'_>,
+    specifier: &str,
+    semantic: &Semantic<'_>,
+) -> bool {
+    for entry in &dependencies.properties {
+        let ObjectPropertyKind::ObjectProperty(property) = entry else {
+            return false;
+        };
+        let Some(key) = property_key(&property.key) else {
+            return false;
+        };
+        if key != specifier {
+            continue;
+        }
+        return is_external_dependency_value(&property.value, semantic);
+    }
+    false
+}
+
+/// A dependency-map value that makes browserify's generated local `require`
+/// fall back to the outer `require` (`map[specifier] || specifier`).
+fn is_external_dependency_value(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    match expression.without_parentheses() {
+        Expression::Identifier(identifier) => {
+            identifier.name == "undefined" && identifier.is_global_reference(semantic.scoping())
+        }
+        Expression::UnaryExpression(unary) => unary.operator == UnaryOperator::Void,
+        Expression::NullLiteral(_) => true,
+        _ => false,
+    }
 }
 
 /// Bindings created by the `import-lazy` factory around the runtime `require`,
@@ -705,6 +834,94 @@ fn local_target(
 
 fn is_relative_prefix(value: &str) -> bool {
     value.starts_with("./") || value.starts_with("../")
+}
+
+/// The package a value expression was loaded from.
+///
+/// Recognizes a direct `require("<package>")`, a stable binding or TypeScript /
+/// Babel default-interop wrapper around one, `.default` of that interop
+/// namespace, a sequence expression's result, and default, named, or namespace
+/// ESM imports. Call results other than `require` and interop wrappers are not
+/// module values.
+pub(crate) fn module_source<'a>(
+    expression: &'a Expression<'a>,
+    semantic: &Semantic<'a>,
+) -> Option<&'a str> {
+    module_source_with(expression, semantic, &mut FxHashSet::default())
+}
+
+fn module_source_with<'a>(
+    expression: &'a Expression<'a>,
+    semantic: &Semantic<'a>,
+    visiting: &mut FxHashSet<SymbolId>,
+) -> Option<&'a str> {
+    match expression.without_parentheses() {
+        Expression::CallExpression(call) => {
+            if is_runtime_require(&call.callee, semantic) {
+                let Expression::StringLiteral(literal) = call
+                    .arguments
+                    .first()?
+                    .as_expression()?
+                    .without_parentheses()
+                else {
+                    return None;
+                };
+                return literal.value.as_str();
+            }
+            if is_interop_helper(&call.callee) && call.arguments.len() == 1 {
+                return module_source_with(
+                    call.arguments.first()?.as_expression()?,
+                    semantic,
+                    visiting,
+                );
+            }
+            None
+        }
+        Expression::Identifier(identifier) => {
+            let symbol = referenced_symbol(identifier, semantic.scoping())?;
+            if !visiting.insert(symbol) {
+                return None;
+            }
+            let declaration = semantic.symbol_declaration(symbol);
+            let source = match declaration.kind() {
+                AstKind::ImportSpecifier(_)
+                | AstKind::ImportDefaultSpecifier(_)
+                | AstKind::ImportNamespaceSpecifier(_) => {
+                    match semantic.nodes().parent_kind(declaration.id()) {
+                        AstKind::ImportDeclaration(import) => import.source.value.as_str(),
+                        _ => None,
+                    }
+                }
+                _ => initializer(symbol, semantic)
+                    .and_then(|init| module_source_with(init, semantic, visiting)),
+            };
+            visiting.remove(&symbol);
+            source
+        }
+        Expression::StaticMemberExpression(member) if member.property.name == "default" => {
+            module_source_with(&member.object, semantic, visiting)
+        }
+        Expression::SequenceExpression(sequence) => {
+            module_source_with(sequence.expressions.last()?, semantic, visiting)
+        }
+        _ => None,
+    }
+}
+
+fn is_interop_helper(callee: &Expression<'_>) -> bool {
+    callee
+        .without_parentheses()
+        .get_identifier_reference()
+        .is_some_and(|identifier| {
+            matches!(
+                identifier.name.as_str(),
+                "__importDefault"
+                    | "__importStar"
+                    | "__toESM"
+                    | "_interopRequireDefault"
+                    | "_interopRequireWildcard"
+            )
+        })
 }
 
 /// The string an expression always produces, for the manifest and bin names a
@@ -1492,6 +1709,7 @@ pub(crate) enum ModuleLoadCallee<'a> {
     Require(&'a str),
     RequireResolve(&'a str),
     CreateRequire,
+    CreateRequireResolve,
     ImportMetaResolve,
     ModuleRequire,
     GetBuiltinModule,
@@ -1512,6 +1730,12 @@ pub(crate) fn module_load_callee<'a>(
         Expression::StaticMemberExpression(member) => match &member.object {
             Expression::ImportMeta(_) if member.property.name == "resolve" => {
                 Some(ModuleLoadCallee::ImportMetaResolve)
+            }
+            Expression::CallExpression(call)
+                if member.property.name == "resolve"
+                    && is_importer_require_call(call, semantic) =>
+            {
+                Some(ModuleLoadCallee::CreateRequireResolve)
             }
             Expression::Identifier(object) => {
                 match (object.name.as_str(), member.property.name.as_str()) {

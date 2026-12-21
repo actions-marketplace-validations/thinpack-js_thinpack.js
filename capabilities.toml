@@ -98,7 +98,6 @@ deps = ["events"]
 js_only = true
 builtins = ["events"]
 deps = ["process"]
-optional_deps = ["async_hooks"]
 
 [modules.net]
 builtins = ["net"]

@@ -14,7 +14,7 @@ use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 use crate::cache::{ModuleCache, ModuleSource, ParseArenas};
 use crate::{
     Analysis, DirectoryExpansion, Error, FileOutcome, ParsedModule, Reach, StaticDir,
-    StaticDirPolicy, Usage, WalkOutput, Warning, native_addon, record_static_dir,
+    StaticDirPolicy, TargetPlatform, Usage, WalkOutput, Warning, native_addon, record_static_dir,
 };
 
 /// The root `package.json` of the dependency package containing `path`, when
@@ -78,10 +78,13 @@ pub(crate) struct AnalysisSession<'a, P: StaticDirPolicy> {
     allow_missing: &'a BTreeSet<String>,
     custom_conditions: &'a [String],
     policy: &'a P,
+    target: TargetPlatform,
     pending_required: VecDeque<PathBuf>,
     pending_optional: VecDeque<PathBuf>,
     visited: FxHashMap<PathBuf, Reach>,
     required: BTreeSet<PathBuf>,
+    /// Resolve-only data files reached without crossing an optional edge.
+    required_data: BTreeSet<PathBuf>,
     /// Initial and discovered non-module roots, which join the result as data
     /// after the walk instead of being parsed.
     data_roots: FxHashMap<PathBuf, Reach>,
@@ -113,6 +116,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         allow_missing: &'a BTreeSet<String>,
         custom_conditions: &'a [String],
         policy: &'a P,
+        target: TargetPlatform,
     ) -> Self {
         let roots: BTreeSet<PathBuf> = roots.iter().cloned().collect();
         let mut data_roots = FxHashMap::default();
@@ -134,10 +138,12 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             allow_missing,
             custom_conditions,
             policy,
+            target,
             pending_required,
             pending_optional: VecDeque::new(),
             visited: FxHashMap::default(),
             required: BTreeSet::new(),
+            required_data: BTreeSet::new(),
             data_roots,
             scanned_data: FxHashSet::default(),
             expanded_data: FxHashSet::default(),
@@ -191,6 +197,8 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             }
             files.insert(path);
         }
+        let mut required_addons = required.clone();
+        required_addons.extend(self.required_data);
         let mut data_files = self.output.data_files;
         data_files.extend(
             self.scanned_data
@@ -204,7 +212,13 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 .into_values()
                 .flat_map(|module| module.warnings),
         );
-        Self::check_native_addons(self.fs, &files, &data_files, &required, &mut warnings)?;
+        Self::check_native_addons(
+            self.fs,
+            &mut files,
+            &mut data_files,
+            &required_addons,
+            &mut warnings,
+        )?;
         warnings.sort();
         warnings.dedup();
         let mut manifests = self.resolver.manifests();
@@ -251,18 +265,20 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
 
     fn check_native_addons(
         fs: &dyn FileSystem,
-        files: &BTreeSet<PathBuf>,
-        data_files: &BTreeSet<PathBuf>,
+        files: &mut BTreeSet<PathBuf>,
+        data_files: &mut BTreeSet<PathBuf>,
         required: &BTreeSet<PathBuf>,
         warnings: &mut Vec<Warning>,
     ) -> Result<(), Error> {
-        let native_addons: BTreeSet<&PathBuf> = files
+        let native_addons: BTreeSet<PathBuf> = files
             .iter()
-            .chain(data_files)
+            .chain(data_files.iter())
             .filter(|path| is_native_addon(path))
+            .cloned()
             .collect();
+        let mut omitted = BTreeSet::new();
         for path in native_addons {
-            let bytes = fs.read(path).map_err(|error| Error::Read {
+            let bytes = fs.read(&path).map_err(|error| Error::Read {
                 path: path.clone(),
                 message: error.to_string(),
             })?;
@@ -270,19 +286,21 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 continue;
             };
             let message = native_addon::diagnostic_message(&symbol);
-            if required.contains(path) {
-                return Err(Error::Unsupported {
-                    path: path.clone(),
-                    message,
-                });
+            if required.contains(&path) {
+                return Err(Error::Unsupported { path, message });
             }
             warnings.push(Warning {
                 message: format!(
-                    "{}: {message}; the optional or guarded reference is packed as data and the app must handle the load failure",
+                    "{}: {message}; the optional or guarded addon is omitted from the payload so require() throws a catchable error and the app can use its fallback",
                     path.display()
                 ),
                 strict: false,
             });
+            omitted.insert(path);
+        }
+        if !omitted.is_empty() {
+            files.retain(|path| !omitted.contains(path));
+            data_files.retain(|path| !omitted.contains(path));
         }
         Ok(())
     }
@@ -317,19 +335,27 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         if batch.is_empty() {
             return Vec::new();
         }
-        let (modules, fs, resolver, custom_conditions) = (
+        let (modules, fs, resolver, custom_conditions, target) = (
             &self.modules,
             self.fs,
             &self.resolver,
             self.custom_conditions,
+            self.target,
         );
         if let [path] = batch {
-            return vec![modules.analyze_file(path, fs, resolver, custom_conditions, arenas)];
+            return vec![modules.analyze_file(
+                path,
+                fs,
+                resolver,
+                custom_conditions,
+                target,
+                arenas,
+            )];
         }
         batch
             .par_iter()
             .map_init(ParseArenas::default, |worker_arenas, &path| {
-                modules.analyze_file(path, fs, resolver, custom_conditions, worker_arenas)
+                modules.analyze_file(path, fs, resolver, custom_conditions, target, worker_arenas)
             })
             .collect()
     }
@@ -474,6 +500,9 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                         self.queue_required(resolved);
                     }
                 } else {
+                    if !optional_edge {
+                        self.required_data.insert(resolved.clone());
+                    }
                     self.output.data_files.insert(resolved);
                 }
             } else if optional_edge {
@@ -591,6 +620,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 enumerated: filter.enumerated,
                 modules: collect_modules.then(|| extensions.clone()),
                 runtime_package: filter.runtime_package,
+                case_insensitive: filter.case_insensitive,
             };
 
             let expansion = self

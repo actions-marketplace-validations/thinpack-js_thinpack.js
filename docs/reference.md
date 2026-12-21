@@ -123,8 +123,15 @@ is packed only when it is below the project root and not `node_modules`; a packa
 when `path.dirname(require.resolve("<package>"))` is assigned to an object property, because
 Node-RED scans its `@node-red/nodes` package tree that way. Other project package roots and
 arbitrary directories still need `--include`. `path.join`, `path.resolve`, string concatenation, and
-single-assignment bindings of them are evaluated. A `require` of one constant path built that way
-packs the named file. A computed `require`/`import` whose loaded binding has a
+single-assignment bindings of them are evaluated. A literal
+`new URL('./asset', import.meta.url)` is packed as data when it is held in a stable plain binding or
+an object property, even if a later runtime key selects which property is used; the `URL`
+constructor and `import.meta.url` must be unmodified. TypeScript-compiled
+`(0, path_1.join)(...)` and `(0, path_1.resolve)(...)` call forms are evaluated like direct path
+calls, including `const path_1 = require('path')` aliases. A `require` of one constant path built
+that way packs the named file. A chained `createRequire(import.meta.url).resolve('pkg/subpath')`
+follows the literal target like `require.resolve`, with the same `import.meta.url` stability
+requirement. A computed `require`/`import` whose loaded binding has a
 `path.join`/`path.resolve` call with a literal `__dirname` directory and one final computed
 segment, whose argument is a concatenation such as `'./plugins/' + name`, or whose argument is a
 template literal naming ``./commands/${command}.js``, makes that directory's matching files module
@@ -162,6 +169,19 @@ adding files the analyzer cannot see. Every loaded dependency package also carri
 `package.json`, so packages that locate their own manifest at run time work without `--include`.
 An optional module that cannot be parsed stays in the payload as raw data with a warning; if a
 required edge later reaches it, the parse error still fails the pack.
+
+Directories selected at run time by common package loaders are followed without `--include`:
+yargs `commandDir(...)` calls on a `yargs` value (including a command `builder(yargs)` parameter)
+and direct `require-directory(...)` calls pack the referenced command directory, resolving a
+relative directory against the calling module. yargs' default direct `.js` files, and
+`require-directory`'s recursive `.js`/`.json` defaults, are matched case-insensitively; literal
+`recurse` and `extensions` options are honored. For `node-gyp-build` calls, packing selects the
+addon the pack target's runtime would load: the first compatible `.node` in `build/Release`
+(or `build/Debug`), otherwise the winning `.node` from the matching
+`prebuilds/<platform>-<arch>` tuple and tag set for the target platform, architecture and libc.
+Other platform binaries and non-`.node` build artifacts stay out. A statically named directory
+or the expected prebuild path with no usable addon produces a warning; dynamically computed
+directories stay unanalyzed.
 
 Use the narrowest include paths that cover the files the app loads. An included file appears
 under `/app` at its path relative to the project root. A directory include also packs its other
@@ -363,7 +383,7 @@ thinpack pack dist/cli.js -o my-cli
 
 ### Native addons
 
-A `.node` file resolved by `require` or `import` is packed as data without parsing.
+A Node-API `.node` file resolved by `require` or `import` is packed as data without parsing.
 The runtime loads the host file when it exists outside `/app`, or the payload bytes
 (staged in a private temporary file for `dlopen`), and bridges Node-API calls onto
 QuickJS. No extra flag is needed for a project or dependency `.node` file:
@@ -377,7 +397,9 @@ read its bytes with `node:sea.getRawAsset('addon')`, write them to a temporary `
 file, and `require` that file. Both symbol-based (`napi_register_module_v1`) and legacy
 `napi_module_register` registration are supported. Packing inspects `.node` symbol tables
 for ELF/Mach-O/PE: required legacy V8/NAN addons fail with a path-specific diagnostic, and
-optional/guarded references warn while remaining packed as data. Legacy V8/NAN addons,
+optional/guarded references warn and are omitted from the payload so `require()` throws a
+catchable error and the package can use its fallback. Explicit `--include` entries are
+required and follow the same rejection. Legacy V8/NAN addons,
 automatic native-library discovery, `napi_get_uv_event_loop` and experimental Node-API
 entry points are unsupported; see [Compatibility gaps](gaps.md#native-addons).
 Linux ELF, macOS and Windows QuickJS link kits export the canonical `napi_*` and
