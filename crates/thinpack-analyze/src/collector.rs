@@ -9,12 +9,12 @@ use std::sync::LazyLock;
 use aho_corasick::AhoCorasick;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BindingIdentifier,
-    BindingPattern, CallExpression, ConditionalExpression, ExportAllDeclaration,
-    ExportFromDeclaration, Expression, FormalParameters, IdentifierReference, IfStatement,
-    ImportDeclaration, ImportExpression, ImportMeta, LogicalExpression, NewExpression,
-    ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey,
-    StaticMemberExpression, StringLiteral, TryStatement, VariableDeclarator,
+    Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BindingPattern,
+    CallExpression, ConditionalExpression, ExportAllDeclaration, ExportFromDeclaration, Expression,
+    FormalParameters, IdentifierReference, IfStatement, ImportDeclaration, ImportExpression,
+    ImportMeta, LogicalExpression, NewExpression, ObjectExpression, ObjectProperty,
+    ObjectPropertyKind, Program, PropertyKey, StaticMemberExpression, StringLiteral, TryStatement,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{IsGlobalReference, NodeId, ScopeId, Semantic, SemanticBuilder, SymbolId};
@@ -426,8 +426,17 @@ impl<'a> VisitJs<'a> for NodeRequirements {
         self.full_nodes |= matches!(identifier.name.as_str(), "require" | "module");
     }
 
-    fn visit_binding_identifier(&mut self, identifier: &BindingIdentifier<'a>) {
-        self.full_nodes |= identifier.name == "require";
+    fn visit_formal_parameters(&mut self, parameters: &FormalParameters<'a>) {
+        if parameters.items.iter().any(|parameter| {
+            matches!(
+                &parameter.pattern,
+                BindingPattern::BindingIdentifier(binding) if binding.name == "require"
+            )
+        }) {
+            self.full_nodes = true;
+            return;
+        }
+        walk_js::walk_formal_parameters(self, parameters);
     }
 
     fn visit_import_expression(&mut self, expression: &ImportExpression<'a>) {
@@ -1291,14 +1300,22 @@ impl<'a> SpecifierCollector<'a, '_> {
         }) {
             return;
         }
-        if !fs_call {
-            return;
-        }
         let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
             return;
         };
+        if let Some(directory) = self.computed_directory(argument, None)
+            && self.record_computed_directory(directory)
+        {
+            return;
+        }
+        if !fs_call {
+            return;
+        }
         for path in self.function_asset_paths(call.node_id.get(), argument) {
             self.record_asset(path);
+        }
+        for directory in self.function_directory_paths(call.node_id.get(), argument) {
+            self.record_computed_directory(directory);
         }
     }
 
@@ -1439,6 +1456,52 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.warn_working_directory_asset(argument);
         }
         paths
+    }
+
+    /// The computed directory prefixes a path reaches through a stable same-file
+    /// function, one per direct call site.
+    fn function_directory_paths(&self, node_id: NodeId, argument: &Expression<'a>) -> Vec<PathBuf> {
+        let calls = self.call_path_bindings(node_id, 4);
+        let mut directories = Vec::new();
+        for bindings in calls {
+            if let Some(directory) = self.computed_directory(argument, Some(&bindings))
+                && !directories.contains(&directory)
+            {
+                directories.push(directory);
+            }
+        }
+        directories
+    }
+
+    fn computed_directory(
+        &self,
+        argument: &Expression<'a>,
+        bindings: Option<&FxHashMap<SymbolId, &'a Expression<'a>>>,
+    ) -> Option<PathBuf> {
+        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let context = self.path_context();
+        let importer_url_stable = self.importer_url_is_stable();
+        bindings.map_or_else(
+            || {
+                static_path::evaluate_directory(
+                    argument,
+                    base,
+                    self.semantic,
+                    importer_url_stable,
+                    context,
+                )
+            },
+            |bindings| {
+                static_path::evaluate_directory_with_bindings(
+                    argument,
+                    base,
+                    self.semantic,
+                    bindings,
+                    importer_url_stable,
+                    context,
+                )
+            },
+        )
     }
 
     fn call_path_bindings(
@@ -1940,15 +2003,20 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
             return;
         };
-        let paths = self.function_asset_paths(call.node_id.get(), argument);
-        if !paths.is_empty() {
-            let mut found = false;
-            for path in paths {
-                found |= self.record_directory(path);
-            }
-            if found {
-                return;
-            }
+        let mut found = false;
+        for path in self.function_asset_paths(call.node_id.get(), argument) {
+            found |= self.record_directory(path);
+        }
+        for directory in self.function_directory_paths(call.node_id.get(), argument) {
+            found |= self.record_computed_directory(directory);
+        }
+        if found {
+            return;
+        }
+        if let Some(directory) = self.computed_directory(argument, None)
+            && self.record_computed_directory(directory)
+        {
+            return;
         }
         self.record_constant_paths(call, Self::record_directory);
     }
@@ -1966,6 +2034,38 @@ impl<'a> SpecifierCollector<'a, '_> {
         };
         record_static_dir(&mut self.static_dirs, path, filter);
         true
+    }
+
+    /// Record a directory reached through a computed final path segment. Only
+    /// paths inside the package (or module directory for app code) qualify; a
+    /// dependency path that lands on the package root itself carries the whole
+    /// runtime payload, matching an unanalyzed load in that package.
+    fn record_computed_directory(&mut self, directory: PathBuf) -> bool {
+        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let package_root = self.package_fallback_root();
+        if package_root.as_deref() == Some(directory.as_path()) {
+            let root = package_root.expect("the path was compared to the package root");
+            record_static_dir(
+                &mut self.guarded_dirs,
+                root.clone(),
+                StaticDir::runtime_assets(),
+            );
+            self.warnings.push(Warning {
+                message: format!(
+                    "{}: computed asset directory {} cannot be analyzed; including the runtime files of package {} automatically",
+                    self.path.display(),
+                    directory.display(),
+                    root.display()
+                ),
+                strict: true,
+            });
+            return true;
+        }
+        let boundary = package_root.as_deref().unwrap_or(base);
+        if directory == base || !directory.starts_with(boundary) {
+            return false;
+        }
+        self.record_directory(directory)
     }
 
     /// Follow a static package-relative path handed to another function, often
@@ -2457,12 +2557,13 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// Whether `call` invokes a requested operation through a proven `fs`
     /// binding, including named imports and aliases.
     fn is_fs_call(&self, call: &CallExpression<'_>, direct: &[&str], promises: &[&str]) -> bool {
-        let Some(member) = call.callee.as_member_expression() else {
+        let callee = static_path::call_callee(&call.callee);
+        let Some(member) = callee.as_member_expression() else {
             return direct.iter().any(|name| {
-                require::named_import(&call.callee, self.semantic, name, &["fs", "node:fs"])
+                require::named_import(callee, self.semantic, name, &["fs", "node:fs"])
             }) || promises.iter().any(|name| {
                 require::named_import(
-                    &call.callee,
+                    callee,
                     self.semantic,
                     name,
                     &["fs/promises", "node:fs/promises"],
@@ -2475,41 +2576,33 @@ impl<'a> SpecifierCollector<'a, '_> {
         else {
             return false;
         };
-        let receiver = match member.object() {
-            Expression::Identifier(receiver) if direct.contains(&property) => receiver,
-            Expression::StaticMemberExpression(promise_namespace)
-                if promise_namespace.property.name == "promises"
-                    && promises.contains(&property) =>
-            {
-                let Expression::Identifier(receiver) = &promise_namespace.object else {
-                    return false;
-                };
-                receiver
-            }
-            _ => return false,
-        };
-        self.is_fs_binding(receiver)
+        if direct.contains(&property) && self.is_fs_module(member.object(), false) {
+            return true;
+        }
+        if !promises.contains(&property) {
+            return false;
+        }
+        if let Expression::StaticMemberExpression(promise_namespace) =
+            member.object().without_parentheses()
+            && promise_namespace.property.name == "promises"
+            && self.is_fs_module(&promise_namespace.object, false)
+        {
+            return true;
+        }
+        self.is_fs_module(member.object(), true)
     }
 
-    /// Whether `identifier` names the `fs` module, bound once to `require('fs')`
-    /// or `require('node:fs')`.
-    fn is_fs_binding(&self, identifier: &IdentifierReference<'_>) -> bool {
-        let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping()) else {
+    /// Whether `expression` is the `fs` module (or `fs/promises` when allowed),
+    /// including TypeScript's default-interop wrapper around it.
+    fn is_fs_module(&self, expression: &Expression<'_>, allow_promises: bool) -> bool {
+        let Some(source) = require::module_source(expression, self.semantic) else {
             return false;
         };
-        let Some(Expression::CallExpression(call)) = require::initializer(symbol, self.semantic)
-        else {
-            return false;
-        };
-        let Some(callee) = call.callee.without_parentheses().get_identifier_reference() else {
-            return false;
-        };
-        self.is_require_binding(callee)
-            && matches!(
-                call.arguments.first().and_then(Argument::as_expression),
-                Some(Expression::StringLiteral(literal))
-                    if matches!(literal.value.as_str(), Some("fs" | "node:fs"))
-            )
+        match source {
+            "fs" | "node:fs" => true,
+            "fs/promises" | "node:fs/promises" => allow_promises,
+            _ => false,
+        }
     }
 
     fn static_path_argument(&mut self, call: &CallExpression<'_>) -> Option<PathBuf> {

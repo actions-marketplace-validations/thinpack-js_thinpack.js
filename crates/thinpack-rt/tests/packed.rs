@@ -4,8 +4,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1655,6 +1655,19 @@ assert.equal(x509.verify(x509.publicKey), true);
 assert.equal(x509.raw[0], 0x30);
 assert.ok(x509.toString().startsWith('-----BEGIN CERTIFICATE-----\n'));
 assert.equal(x509.toLegacyObject().subject.CN, 'rich.example.com');
+for (const width of [64, 72, 76, 80]) {
+  const body = fs.readFileSync('/app/cert.pem', 'utf8')
+    .split(/\r?\n/)
+    .filter((line) => line && !line.startsWith('-----'))
+    .join('');
+  const lines = ['-----BEGIN CERTIFICATE-----'];
+  for (let index = 0; index < body.length; index += width) {
+    lines.push(body.slice(index, index + width));
+  }
+  lines.push('-----END CERTIFICATE-----');
+  const wrapped = new crypto.X509Certificate(lines.join('\n') + '\n');
+  assert.equal(wrapped.fingerprint256, x509.fingerprint256);
+}
 console.log('crypto X509Certificate packed ok');
 ",
             ),
@@ -3427,8 +3440,7 @@ if (cluster.isPrimary) {
 } else {
   assert.equal(cluster.isWorker, true);
   assert.equal(process.argv[1], '/app/main.cjs');
-  process.send('worker-ok');
-  process.disconnect();
+  process.send('worker-ok', () => process.disconnect());
 }
 ",
         )],
@@ -6676,7 +6688,7 @@ console.log('undici version omitted ok');
 const assert = require('node:assert/strict');
 const expected = {
   node: '26.13.1',
-  thinpack: '0.8.1',
+  thinpack: '0.8.3',
   acorn: '8.19.0',
   ada: '4.0.0',
   amaro: '1.1.11',
@@ -8071,16 +8083,13 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
     );
     let mut passed = 0;
     let mut failed = 0;
-    for test in selected {
-        let started = Instant::now();
-        report(test.name, run_test(test), started, &mut passed, &mut failed);
-    }
+    run_parallel_tests(&selected, cli.threads, &mut passed, &mut failed);
     for test in startup {
         let started = Instant::now();
         report(
             test.name,
             run_startup_test(test),
-            started,
+            started.elapsed(),
             &mut passed,
             &mut failed,
         );
@@ -8093,7 +8102,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         report(
             test.name,
             tty::run_test(test),
-            started,
+            started.elapsed(),
             &mut passed,
             &mut failed,
         );
@@ -8103,7 +8112,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         report(
             test.name(),
             stdin::run_test(test),
-            started,
+            started.elapsed(),
             &mut passed,
             &mut failed,
         );
@@ -8113,7 +8122,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         report(
             warm_cache::NAME,
             warm_cache::run_test(),
-            started,
+            started.elapsed(),
             &mut passed,
             &mut failed,
         );
@@ -8123,7 +8132,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         report(
             require_extensions::NAME,
             require_extensions::run_test(),
-            started,
+            started.elapsed(),
             &mut passed,
             &mut failed,
         );
@@ -8133,10 +8142,54 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
     failed == 0
 }
 
+fn run_parallel_tests(
+    selected: &[&PackedTest],
+    threads: usize,
+    passed: &mut usize,
+    failed: &mut usize,
+) {
+    if selected.is_empty() {
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::with_capacity(selected.len()));
+    let workers = threads.min(selected.len());
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(test) = selected.get(index) else {
+                        break;
+                    };
+                    let started = Instant::now();
+                    let outcome = run_test(test);
+                    results.lock().expect("packed result lock").push((
+                        index,
+                        outcome,
+                        started.elapsed(),
+                    ));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().expect("packed result lock");
+    results.sort_unstable_by_key(|(index, _, _)| *index);
+    for (index, outcome, took) in results {
+        report(selected[index].name, outcome, took, passed, failed);
+    }
+}
+
 fn run_intl_tests(cli: &super::Cli, passed: &mut usize, failed: &mut usize) {
     for test in intl::selected(cli) {
         let started = Instant::now();
-        report(test.name, intl::run_test(test), started, passed, failed);
+        report(
+            test.name,
+            intl::run_test(test),
+            started.elapsed(),
+            passed,
+            failed,
+        );
     }
 }
 
@@ -8144,28 +8197,31 @@ fn run_intl_tests(cli: &super::Cli, passed: &mut usize, failed: &mut usize) {
 fn run_signals(cli: &super::Cli, passed: &mut usize, failed: &mut usize) {
     for test in signals::selected(cli) {
         let started = Instant::now();
-        report(test.name, signals::run_test(test), started, passed, failed);
+        report(
+            test.name,
+            signals::run_test(test),
+            started.elapsed(),
+            passed,
+            failed,
+        );
     }
 }
 
 fn report(
     name: &str,
     outcome: super::Outcome,
-    started: Instant,
+    took: Duration,
     passed: &mut usize,
     failed: &mut usize,
 ) {
     match outcome {
         super::Outcome::Passed => {
             *passed += 1;
-            println!("ok {name} ({:.2}s)", started.elapsed().as_secs_f64());
+            println!("ok {name} ({:.2}s)", took.as_secs_f64());
         }
         super::Outcome::Failed(report) => {
             *failed += 1;
-            println!(
-                "FAILED {name} ({:.2}s)\n{report}",
-                started.elapsed().as_secs_f64()
-            );
+            println!("FAILED {name} ({:.2}s)\n{report}", took.as_secs_f64());
         }
     }
 }
@@ -8498,6 +8554,22 @@ fn run_binary_with_args(
 
 type StdinWriter = Box<dyn FnOnce(ChildStdin) -> io::Result<()> + Send>;
 
+fn spawn_test_command(command: &mut Command) -> io::Result<std::process::Child> {
+    // Another worker may be writing a different packed executable while this
+    // thread forks; the forked child briefly inherits that writable descriptor
+    // until exec, which can make execve return ETXTBSY. Retry the short race.
+    for attempt in 0..200 {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 199 => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("the retry loop returns on the final attempt")
+}
+
 fn run_command(
     mut command: Command,
     expected: Option<&[&str]>,
@@ -8506,7 +8578,7 @@ fn run_command(
 ) -> super::Outcome {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     super::configure_process_group(&mut command);
-    let mut child = match command.spawn() {
+    let mut child = match spawn_test_command(&mut command) {
         Ok(child) => child,
         Err(error) => {
             return super::Outcome::Failed(format!("cannot spawn packed executable: {error}"));
