@@ -449,6 +449,88 @@ fn an_unanalyzed_dependency_load_records_package_runtime_fallback() {
 }
 
 #[test]
+fn an_incomplete_nested_node_modules_directory_falls_back_to_the_parent_package() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/package.json",
+            r#"{"name":"app","dependencies":{"@theqrl/cli":"1.11.0","eccrypto":"1.1.5"}}"#,
+        ),
+        ("/app/main.cjs", "require('@theqrl/cli');\n"),
+        (
+            "/app/node_modules/@theqrl/cli/package.json",
+            r#"{"name":"@theqrl/cli","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@theqrl/cli/index.js",
+            "module.exports = require('eccrypto');\n",
+        ),
+        (
+            "/app/node_modules/@theqrl/cli/node_modules/eccrypto/build/Release/ecdh.node",
+            "native shadow",
+        ),
+        (
+            "/app/node_modules/eccrypto/package.json",
+            r#"{"name":"eccrypto","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/eccrypto/index.js",
+            "module.exports = 1;\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .files
+            .contains(&PathBuf::from("/app/node_modules/eccrypto/index.js")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(!analysis.files.contains(&PathBuf::from(
+        "/app/node_modules/@theqrl/cli/node_modules/eccrypto/build/Release/ecdh.node"
+    )));
+}
+
+#[test]
+fn a_nested_exports_package_does_not_fall_back_to_an_ancestor_package() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "require('@theqrl/cli');\n"),
+        (
+            "/app/node_modules/@theqrl/cli/package.json",
+            r#"{"name":"@theqrl/cli","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@theqrl/cli/index.js",
+            "module.exports = require('eccrypto/private');\n",
+        ),
+        (
+            "/app/node_modules/@theqrl/cli/node_modules/eccrypto/package.json",
+            r#"{"name":"eccrypto","exports":{".":"./index.js"}}"#,
+        ),
+        (
+            "/app/node_modules/@theqrl/cli/node_modules/eccrypto/index.js",
+            "module.exports = 1;\n",
+        ),
+        (
+            "/app/node_modules/eccrypto/package.json",
+            r#"{"name":"eccrypto","main":"private.js"}"#,
+        ),
+        (
+            "/app/node_modules/eccrypto/private.js",
+            "module.exports = 2;\n",
+        ),
+    ]);
+    match analyze(Path::new("/app/main.cjs"), &fs) {
+        Err(Error::Resolve {
+            specifier, message, ..
+        }) => {
+            assert_eq!(specifier, "eccrypto/private");
+            assert!(message.contains("not exported"), "{message}");
+        }
+        other => panic!("expected a resolve error, got {other:?}"),
+    }
+}
+
+#[test]
 fn a_scoped_dependency_fallback_uses_the_package_root() {
     let fs = MemoryFs::new(&[
         ("/app/main.cjs", "require('@scope/widget');\n"),
@@ -526,6 +608,89 @@ fn a_module_rooted_dependency_load_records_package_runtime_fallback() {
         .get(&root)
         .expect("module-rooted package fallback static directory");
     assert!(filter.is_runtime_package());
+}
+
+#[test]
+fn a_package_root_computed_load_records_package_runtime_fallback() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "require('@scope/tool');\n"),
+        (
+            "/app/node_modules/@scope/tool/package.json",
+            r#"{"name":"@scope/tool","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@scope/tool/bin/tool.cjs",
+            "const fs = require('node:fs');\n\
+             const path = require('node:path');\n\
+             const _ = { find: (items, predicate) => items.find(predicate) };\n\
+             const cores = [\n\
+               path.join(process.cwd(), 'plugins', '@lando', 'core'),\n\
+               path.resolve(__dirname, '..'),\n\
+             ];\n\
+             const COREBASE = _.find(cores, core => fs.existsSync(path.join(core, 'index.js')));\n\
+             const Cli = require(`${COREBASE}/lib/cli`);\n\
+             const getTasks = require(`${COREBASE}/utils/get-tasks`);\n\
+             const platform = require(`${COREBASE}/utils/is-wsl-interop`)() ? 'wsl' : process.platform;\n\
+             const Tool = require(COREBASE);\n\
+             module.exports = { Cli, getTasks, platform, Tool };\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/index.js",
+            "module.exports = 1;\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/lib/cli.js",
+            "module.exports = 2;\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/utils/get-tasks.js",
+            "module.exports = 3;\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/utils/is-wsl-interop.js",
+            "module.exports = () => false;\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/tests/tool.test.js",
+            "require('missing-test-package');\n",
+        ),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/node_modules/@scope/tool/bin/tool.cjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    let root = PathBuf::from("/app/node_modules/@scope/tool");
+    let filter = analysis
+        .static_dirs
+        .get(&root)
+        .expect("package runtime fallback static directory");
+    assert!(filter.is_runtime_package());
+    for path in [
+        "/app/node_modules/@scope/tool/index.js",
+        "/app/node_modules/@scope/tool/lib/cli.js",
+        "/app/node_modules/@scope/tool/utils/get-tasks.js",
+        "/app/node_modules/@scope/tool/utils/is-wsl-interop.js",
+    ] {
+        assert!(
+            analysis.files.contains(&PathBuf::from(path)),
+            "{path} was not packed: {:?}",
+            analysis.files
+        );
+    }
+    assert!(!analysis.files.contains(&PathBuf::from(
+        "/app/node_modules/@scope/tool/tests/tool.test.js"
+    )));
+    assert!(analysis.warnings.iter().any(|warning| {
+        warning
+            .message
+            .contains("including the runtime files of package")
+            && warning.message.contains("@scope/tool")
+    }));
 }
 
 #[test]
@@ -1058,6 +1223,40 @@ fn follows_esbuild_require_wrapper() {
 }
 
 #[test]
+fn follows_await_import_create_require_banner() {
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"type": "module"}"#),
+        (
+            "/app/main.mjs",
+            "import { load } from './chunk.mjs';\nload('constants');\n",
+        ),
+        (
+            "/app/chunk.mjs",
+            r#"
+const require = (await import('node:module')).createRequire(import.meta.url);
+var __require = ((x) => typeof require !== "undefined" ? require : x)(function(x) {
+  return require.apply(this, arguments);
+});
+export { __require as load };
+var http2 = __require("http2");
+"#,
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis.builtins.contains_key("constants"),
+        "{:?}",
+        analysis.builtins
+    );
+    assert!(
+        analysis.builtins.contains_key("http2"),
+        "{:?}",
+        analysis.builtins
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
 fn follows_split_esbuild_require_for_builtin_calls_only() {
     let fs = MemoryFs::new(&[
         (
@@ -1143,6 +1342,82 @@ fn follows_type_script_umd_factory_requires() {
         );
     }
     assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn follows_umd_iife_require_parameter_receiving_runtime_require() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.js", "console.log(require('wrapper').value);\n"),
+        (
+            "/app/node_modules/wrapper/package.json",
+            r#"{"name":"wrapper","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/wrapper/index.js",
+            "(function (require, exports, module) {\n\
+               if (!require) {\n\
+                 require = function () { return null; };\n\
+               }\n\
+               module.exports = { value: require('target').value };\n\
+             })(typeof require === 'function' ? require : null, this, typeof module === 'object' ? module : null);\n",
+        ),
+        (
+            "/app/node_modules/target/package.json",
+            r#"{"name":"target","main":"index.js"}"#,
+        ),
+        ("/app/node_modules/target/index.js", "exports.value = 42;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    for path in [
+        "/app/node_modules/wrapper/index.js",
+        "/app/node_modules/target/index.js",
+    ] {
+        let path = PathBuf::from(path);
+        assert!(
+            analysis.files.contains(&path) && analysis.required.contains(&path),
+            "missing {path:?}: {analysis:?}"
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_conditional_umd_wrapper_parameter_must_receive_the_real_require() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.js",
+            "(function (require) {\n\
+               module.exports = require('./only-if-real.cjs');\n\
+             })(typeof require === 'function' ? () => 1 : null);\n",
+        ),
+        ("/app/only-if-real.cjs", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/only-if-real.cjs"))
+    );
+}
+
+#[test]
+fn a_umd_wrapper_require_parameter_must_not_be_reassigned_unconditionally() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.js",
+            "(function (require) {\n\
+               require = function () { return 1; };\n\
+               module.exports = require('./only-if-real.cjs');\n\
+             })(typeof require === 'function' ? require : null);\n",
+        ),
+        ("/app/only-if-real.cjs", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/only-if-real.cjs"))
+    );
 }
 
 #[test]
@@ -1273,6 +1548,20 @@ fn follows_only_a_proven_direct_create_require_of_the_importer() {
         "import { createRequire } from 'node:module';\ncreateRequire(import.meta['url'])('./cli-runtime.js');\n",
     ] {
         assert!(!followed(&analyze_importer(source)), "{source}");
+    }
+}
+
+#[test]
+fn a_path_property_read_keeps_the_importer_url_stable() {
+    for source in [
+        "import { createRequire } from 'node:module';\nconsole.log(import.meta.url.includes('main'));\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
+        "import { createRequire } from 'node:module';\nconst url = `${import.meta.url}`;\nconsole.log(url.endsWith('.mjs'));\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
+    ] {
+        let analysis = analyze_importer(source);
+        assert!(
+            followed(&analysis) && analysis.warnings.is_empty(),
+            "{source}: {analysis:?}"
+        );
     }
 }
 
@@ -1723,5 +2012,311 @@ fn a_factory_relative_path_cannot_leave_the_package() {
             .contains(&PathBuf::from("/app/node_modules/escape.js")),
         "{:?}",
         analysis.files
+    );
+}
+
+#[test]
+fn a_deferred_require_of_a_binary_asset_is_packed_as_data() {
+    let mut fs = MemoryFs::new(&[(
+        "/app/main.cjs",
+        "module.exports = function loadFont() { return require('./handlee.woff2'); };\n",
+    )]);
+    fs.insert_bytes("/app/handlee.woff2", &[0, 0x9f, 0x92, 0x96]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .data_files
+            .contains(&PathBuf::from("/app/handlee.woff2")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/handlee.woff2"))
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_deferred_missing_relative_import_only_warns() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.mjs", "import '@agent-tars/core';\n"),
+        (
+            "/app/node_modules/@agent-tars/core/package.json",
+            r#"{"name":"@agent-tars/core","type":"module","main":"dist/index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@agent-tars/core/dist/index.js",
+            "export async function connect() {\n  const first = await import('../bidi/bidi.js');\n  const second = await import('./bidi.js');\n  return [first, second];\n}\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    for expected in ["../bidi/bidi.js", "./bidi.js"] {
+        assert!(
+            analysis.warnings.iter().any(|warning| {
+                !warning.strict
+                    && warning
+                        .message
+                        .contains(&format!("deferred dependency `{expected}` is missing"))
+            }),
+            "{expected}: {:?}",
+            analysis.warnings
+        );
+    }
+    assert!(analysis.files.contains(&PathBuf::from(
+        "/app/node_modules/@agent-tars/core/dist/index.js"
+    )));
+}
+
+#[test]
+fn pino_literal_transport_targets_are_packed_or_warn_when_missing() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import pino from 'pino';\nexport function createLogger() {\n  return pino({\n    transport: process.env.NODE_ENV !== 'production'\n      ? { target: 'pino-pretty', options: { colorize: true } }\n      : undefined,\n  });\n}\n",
+        ),
+        (
+            "/app/node_modules/pino/package.json",
+            r#"{"name":"pino","main":"pino.js"}"#,
+        ),
+        (
+            "/app/node_modules/pino/pino.js",
+            "module.exports = () => ({});\n",
+        ),
+        (
+            "/app/node_modules/pino-pretty/package.json",
+            r#"{"name":"pino-pretty","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/pino-pretty/index.js",
+            "module.exports = () => ({ write() {} });\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    let target = PathBuf::from("/app/node_modules/pino-pretty/index.js");
+    assert!(analysis.files.contains(&target), "{:?}", analysis.files);
+    assert!(analysis.required.contains(&target), "{analysis:?}");
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+
+    let missing = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const pino = require('pino');\npino.transport({ targets: [{ target: 'pino-missing' }] });\n",
+        ),
+        (
+            "/app/node_modules/pino/package.json",
+            r#"{"name":"pino","main":"pino.js"}"#,
+        ),
+        (
+            "/app/node_modules/pino/pino.js",
+            "module.exports = () => ({});\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &missing).unwrap();
+    assert!(
+        analysis.warnings.iter().any(|warning| {
+            !warning.strict
+                && warning
+                    .message
+                    .contains("pino transport target `pino-missing` is missing")
+        }),
+        "{:?}",
+        analysis.warnings
+    );
+}
+
+#[test]
+fn follows_module_create_require_alias_and_concatenated_module_source() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "require('node-datachannel');\n"),
+        (
+            "/app/node_modules/node-datachannel/package.json",
+            r#"{"name":"node-datachannel","main":"lib/index.cjs"}"#,
+        ),
+        (
+            "/app/node_modules/node-datachannel/lib/index.cjs",
+            r"var module$1 = require('module');
+const require$1 = module$1.createRequire((typeof document === 'undefined' ? require('u' + 'rl').pathToFileURL(__filename).href : ''));
+const addon = require$1('../build/Release/node_datachannel.node');
+module.exports = addon;
+",
+        ),
+        (
+            "/app/node_modules/node-datachannel/build/Release/node_datachannel.node",
+            "native addon\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let addon =
+        PathBuf::from("/app/node_modules/node-datachannel/build/Release/node_datachannel.node");
+    assert!(analysis.files.contains(&addon), "{:?}", analysis.files);
+    assert!(
+        analysis.builtins.contains_key("url"),
+        "{:?}",
+        analysis.builtins
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_deferred_bare_import_keeps_its_transitive_dependencies_optional() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.mjs", "import 'consumer';\n"),
+        (
+            "/app/node_modules/consumer/package.json",
+            r#"{"name":"consumer","type":"module","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/consumer/index.js",
+            "export async function load() { return import('lazy-sdk'); }\n",
+        ),
+        (
+            "/app/node_modules/lazy-sdk/package.json",
+            r#"{"name":"lazy-sdk","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/lazy-sdk/index.js",
+            "module.exports = require('missing-dep');\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    let lazy = PathBuf::from("/app/node_modules/lazy-sdk/index.js");
+    assert!(analysis.files.contains(&lazy), "{:?}", analysis.files);
+    assert!(!analysis.required.contains(&lazy), "{analysis:?}");
+    assert!(
+        analysis.warnings.iter().any(|warning| {
+            !warning.strict
+                && warning
+                    .message
+                    .contains("optional dependency `missing-dep` is missing")
+        }),
+        "{:?}",
+        analysis.warnings
+    );
+
+    let missing = MemoryFs::new(&[(
+        "/app/main.mjs",
+        "export async function load() { return import('missing-package'); }\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &missing).unwrap();
+    assert!(
+        analysis.warnings.iter().any(|warning| {
+            !warning.strict
+                && warning
+                    .message
+                    .contains("deferred dependency `missing-package` is missing")
+        }),
+        "{:?}",
+        analysis.warnings
+    );
+}
+
+#[test]
+fn a_deferred_require_in_an_arrow_expression_is_packed_as_data() {
+    let mut fs = MemoryFs::new(&[(
+        "/app/main.cjs",
+        "const getFontSources = () => ({ 'Handwriting': require('./handlee-regular.woff2') });\nmodule.exports = getFontSources;\n",
+    )]);
+    fs.insert_bytes("/app/handlee-regular.woff2", &[0, 0x9f, 0x92, 0x96]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let font = PathBuf::from("/app/handlee-regular.woff2");
+    assert!(
+        analysis.data_files.contains(&font),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(!analysis.files.contains(&font), "{:?}", analysis.files);
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn computed_platform_resolve_includes_matching_optional_platform_package() {
+    let mut fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/memex-cli/package.json",
+            r#"{"name":"memex-cli","bin":{"memex-cli":"bin.js"},"optionalDependencies":{"@memex-cli/darwin-arm64":"1.3.5","@memex-cli/linux-x64":"1.3.5","@memex-cli/win32-x64":"1.3.5"}}"#,
+        ),
+        (
+            "/app/node_modules/memex-cli/bin.js",
+            r#"#!/usr/bin/env node
+const { execFileSync } = require("child_process");
+const { join } = require("path");
+const PLATFORMS = {
+  "darwin-arm64": "@memex-cli/darwin-arm64",
+  "linux-x64": "@memex-cli/linux-x64",
+  "win32-x64": "@memex-cli/win32-x64",
+};
+function getPlatformPackage() {
+  const platform = process.platform;
+  const arch = process.arch;
+  const key = `${platform}-${arch}`;
+  return PLATFORMS[key];
+}
+function getBinaryPath() {
+  const pkg = getPlatformPackage();
+  const binaryName = process.platform === "win32" ? "memex-cli.exe" : "memex-cli";
+  try {
+    const pkgPath = require.resolve(`${pkg}/package.json`);
+    return join(pkgPath, "..", binaryName);
+  } catch (e) {
+    console.error(`Failed to find package ${pkg}`);
+    process.exit(1);
+  }
+}
+execFileSync(getBinaryPath(), process.argv.slice(2), { stdio: "inherit" });
+"#,
+        ),
+        (
+            "/app/node_modules/@memex-cli/linux-x64/package.json",
+            r#"{"name":"@memex-cli/linux-x64","os":["linux"],"cpu":["x64"]}"#,
+        ),
+        (
+            "/app/node_modules/@memex-cli/darwin-arm64/package.json",
+            r#"{"name":"@memex-cli/darwin-arm64","os":["darwin"],"cpu":["arm64"]}"#,
+        ),
+    ]);
+    fs.insert_bytes(
+        "/app/node_modules/@memex-cli/linux-x64/memex-cli",
+        &[0x7f, b'E', b'L', b'F', 0, 1, 2],
+    );
+    fs.insert_bytes(
+        "/app/node_modules/@memex-cli/darwin-arm64/memex-cli",
+        &[0xcf, 0xfa, 0xed, 0xfe, 0, 1, 2],
+    );
+    let target = crate::TargetPlatform::new("linux", "x64", Some("glibc"));
+    let analysis = crate::analyze_roots_with_directories_for_target(
+        Path::new("/app/node_modules/memex-cli/bin.js"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+        target,
+    )
+    .unwrap();
+    assert!(
+        analysis.data_files.contains(Path::new(
+            "/app/node_modules/@memex-cli/linux-x64/memex-cli"
+        )),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(
+        !analysis.data_files.contains(Path::new(
+            "/app/node_modules/@memex-cli/darwin-arm64/memex-cli"
+        )),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(
+        analysis.warnings.iter().any(|warning| {
+            !warning.strict
+                && warning.message.contains(
+                    "including matching platform optional package(s) @memex-cli/linux-x64",
+                )
+        }),
+        "{:?}",
+        analysis.warnings
     );
 }

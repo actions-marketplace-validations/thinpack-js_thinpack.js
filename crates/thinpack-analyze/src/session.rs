@@ -14,7 +14,8 @@ use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 use crate::cache::{ModuleCache, ModuleSource, ParseArenas};
 use crate::{
     Analysis, DirectoryExpansion, Error, FileOutcome, ParsedModule, Reach, StaticDir,
-    StaticDirPolicy, TargetPlatform, Usage, WalkOutput, Warning, native_addon, record_static_dir,
+    StaticDirPolicy, TargetPlatform, Usage, WalkOutput, Warning, manifest, native_addon,
+    record_static_dir,
 };
 
 /// The root `package.json` of the dependency package containing `path`, when
@@ -103,6 +104,10 @@ pub(crate) struct AnalysisSession<'a, P: StaticDirPolicy> {
     optional_unparsed: FxHashMap<PathBuf, Error>,
     /// Cached `optionalDependencies` lists per module directory.
     optional_dependencies: FxHashMap<PathBuf, Rc<[String]>>,
+    /// Package manifests already inspected for runtime asset declarations.
+    discovered_packages: FxHashSet<PathBuf>,
+    /// Nearest package manifest found for a directory outside `node_modules`.
+    manifest_roots: FxHashMap<PathBuf, Option<PathBuf>>,
     builtins: BTreeMap<String, BTreeSet<PathBuf>>,
     formats: BTreeMap<PathBuf, Format>,
     output: WalkOutput,
@@ -153,6 +158,8 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             optional_modules: FxHashMap::default(),
             optional_unparsed: FxHashMap::default(),
             optional_dependencies: FxHashMap::default(),
+            discovered_packages: FxHashSet::default(),
+            manifest_roots: FxHashMap::default(),
             builtins: BTreeMap::new(),
             formats: BTreeMap::new(),
             output: WalkOutput::default(),
@@ -410,6 +417,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         self.output.warnings.extend(output.warnings);
         self.output.data_files.extend(output.data_files);
         self.output.global_modules.extend(output.global_modules);
+        self.discover_package_manifest(&path, reach);
         let warnings = self.output.warnings.len();
         self.walk_dependencies(&path, &parsed, reach)?;
         let optional_warnings =
@@ -466,8 +474,13 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             }
             // Every file under an optional edge is optional, however the file itself
             // reaches its dependencies. Required targets are visited first, so a file
-            // also reachable by a required edge still fails the pack.
+            // also reachable by a required edge still fails the pack. A deferred
+            // dynamic import inside a function or catch handler is lazy too: a
+            // missing transitive dependency in the loaded subtree only fails if
+            // that path runs.
             let optional_edge = optional_subtree || direct_optional;
+            let target_optional =
+                optional_edge || (usage.deferred && *is_import && !usage.resolve_only);
             let conditions = Conditions::with_custom(*is_import, self.custom_conditions);
             let Some(resolved) = resolve_dependency(
                 specifier,
@@ -481,6 +494,18 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             else {
                 continue;
             };
+            // A deferred require of a non-module file is an asset, not code:
+            // Node only reads it if the function runs, and a binary such as a
+            // font must not be parsed as JavaScript during packing.
+            if usage.deferred
+                && !usage.resolve_only
+                && !thinpack_resolve::is_javascript(&resolved)
+                && !is_json(&resolved)
+                && !is_native_addon(&resolved)
+            {
+                self.output.data_files.insert(resolved);
+                continue;
+            }
             // A resolve-only reference only locates the target. Data and
             // manifests join the payload as bytes; a JavaScript module can be
             // passed to a later require, so carry its dependency graph too
@@ -505,7 +530,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                     }
                     self.output.data_files.insert(resolved);
                 }
-            } else if optional_edge {
+            } else if target_optional {
                 self.queue_optional(resolved);
             } else {
                 self.queue_required(resolved);
@@ -581,6 +606,213 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             return;
         }
         self.pending_optional.push_back(path);
+    }
+
+    fn discover_package_manifest(&mut self, path: &Path, reach: Reach) {
+        let Some(manifest_path) = self.package_manifest_path(path) else {
+            return;
+        };
+        if !self.discovered_packages.insert(manifest_path.clone()) {
+            return;
+        }
+        let Ok(Some(bytes)) = self.resolver.manifest_bytes(&manifest_path) else {
+            return;
+        };
+        let Some(parsed) = manifest::parse(&bytes) else {
+            return;
+        };
+        let Some(package_root) = manifest_path.parent() else {
+            return;
+        };
+        if !parsed.pkg_assets.is_empty() {
+            self.output.data_files.extend(manifest::pkg_asset_files(
+                self.fs,
+                package_root,
+                &parsed.pkg_assets,
+            ));
+        }
+        if let Some(oclif) = parsed.oclif {
+            let package_root = package_root.to_path_buf();
+            self.discover_oclif(
+                &package_root,
+                &manifest_path,
+                &oclif,
+                &parsed.dependencies,
+                reach,
+            );
+        }
+    }
+
+    fn package_manifest_path(&mut self, path: &Path) -> Option<PathBuf> {
+        if thinpack_resolve::is_under_node_modules(path) {
+            let manifest = installed_package_manifest(path)?;
+            return self.resolver.is_file(&manifest).then_some(manifest);
+        }
+        let directory = path.parent()?;
+        if let Some(cached) = self.manifest_roots.get(directory) {
+            return cached.clone();
+        }
+        let mut current = directory.to_path_buf();
+        let mut found = None;
+        loop {
+            let manifest = current.join("package.json");
+            if self.resolver.is_file(&manifest) {
+                found = Some(manifest);
+                break;
+            }
+            if current
+                .file_name()
+                .is_some_and(|name| name == "node_modules")
+            {
+                break;
+            }
+            if !current.pop() {
+                break;
+            }
+        }
+        self.manifest_roots
+            .insert(directory.to_path_buf(), found.clone());
+        found
+    }
+
+    fn discover_oclif(
+        &mut self,
+        package_root: &Path,
+        manifest_path: &Path,
+        config: &manifest::OclifConfig,
+        dependencies: &BTreeSet<String>,
+        reach: Reach,
+    ) {
+        let conditions = Conditions::with_custom(false, self.custom_conditions);
+        if let Some(target) = &config.commands
+            && !self.add_oclif_target(package_root, manifest_path, target, reach, conditions)
+        {
+            self.warn_missing_oclif_target(manifest_path, "commands path", target);
+        }
+        if let Some(target) = &config.help_class
+            && !self.add_oclif_target(package_root, manifest_path, target, reach, conditions)
+        {
+            self.warn_missing_oclif_target(manifest_path, "help class", target);
+        }
+        for target in &config.hooks {
+            if !self.add_oclif_target(package_root, manifest_path, target, reach, conditions) {
+                self.warn_missing_oclif_target(manifest_path, "hook", target);
+            }
+        }
+        for pattern in &config.plugins {
+            let names = manifest::matching_plugin_names(pattern, dependencies);
+            if names.is_empty() {
+                self.output.warnings.push(Warning {
+                    message: format!(
+                        "{}: oclif plugin pattern `{pattern}` matches no declared dependency; the packed CLI cannot load it",
+                        manifest_path.display()
+                    ),
+                    strict: false,
+                });
+                continue;
+            }
+            for name in names {
+                if let Some(root) = self.resolve_package_directory(&name, package_root) {
+                    self.include_package_runtime(&root, reach);
+                } else {
+                    self.output.warnings.push(Warning {
+                        message: format!(
+                            "{}: oclif plugin `{name}` is not installed; the packed CLI cannot load it",
+                            manifest_path.display()
+                        ),
+                        strict: false,
+                    });
+                }
+            }
+        }
+    }
+
+    fn warn_missing_oclif_target(&mut self, manifest_path: &Path, kind: &str, target: &str) {
+        self.output.warnings.push(Warning {
+            message: format!(
+                "{}: oclif {kind} `{target}` could not be resolved; add it with --include <path>",
+                manifest_path.display()
+            ),
+            strict: false,
+        });
+    }
+
+    fn add_oclif_target(
+        &mut self,
+        package_root: &Path,
+        manifest_path: &Path,
+        target: &str,
+        reach: Reach,
+        conditions: Conditions<'_>,
+    ) -> bool {
+        let Some(path) = self.oclif_target_path(package_root, manifest_path, target, conditions)
+        else {
+            return false;
+        };
+        if self.resolver.is_dir(&path) {
+            for file in manifest::oclif_command_files(self.fs, &path) {
+                self.queue_module(file, reach);
+            }
+            true
+        } else if thinpack_resolve::is_javascript(&path) {
+            self.queue_module(path, reach);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn oclif_target_path(
+        &self,
+        package_root: &Path,
+        manifest_path: &Path,
+        target: &str,
+        conditions: Conditions<'_>,
+    ) -> Option<PathBuf> {
+        if target.starts_with('.') || target.starts_with('/') || Path::new(target).is_absolute() {
+            let relative = target.strip_prefix("./").unwrap_or(target);
+            let candidate = thinpack_resolve::normalize(&package_root.join(relative));
+            if candidate.starts_with(package_root)
+                && (self.resolver.is_dir(&candidate) || self.resolver.is_file(&candidate))
+            {
+                return Some(candidate);
+            }
+        }
+        self.resolver
+            .resolve_path_with_conditions(target, manifest_path, conditions)
+            .ok()
+    }
+
+    fn resolve_package_directory(&self, name: &str, from: &Path) -> Option<PathBuf> {
+        if name.starts_with('.') || name.starts_with('/') {
+            return None;
+        }
+        let package = Path::new(name);
+        for lookup in thinpack_resolve::node_module_paths(from) {
+            let root = lookup.join(package);
+            if self.resolver.is_file(&root.join("package.json")) {
+                return Some(root);
+            }
+        }
+        None
+    }
+
+    fn include_package_runtime(&mut self, root: &Path, reach: Reach) {
+        for file in manifest::runtime_package_files(self.fs, root) {
+            if thinpack_resolve::is_javascript(&file) {
+                self.queue_module(file, reach);
+            } else {
+                self.output.data_files.insert(file);
+            }
+        }
+        self.discover_package_manifest(&root.join("package.json"), reach);
+    }
+
+    fn queue_module(&mut self, path: PathBuf, reach: Reach) {
+        match reach {
+            Reach::Required => self.queue_required(path),
+            Reach::Optional => self.queue_optional(path),
+        }
     }
 
     fn expand_module_dirs(&mut self, parsed: &ParsedModule, reach: Reach) -> Result<(), Error> {
@@ -779,6 +1011,16 @@ fn resolve_dependency(
             });
             Ok(None)
         }
+        Err(error) if matches!(error, thinpack_resolve::Error::NotFound) && usage.deferred => {
+            warnings.push(Warning {
+                message: format!(
+                    "{}: deferred dependency `{specifier}` is missing ({error}); it is only resolved if that code path runs",
+                    from.display()
+                ),
+                strict: false,
+            });
+            Ok(None)
+        }
         Err(error) => Err(Error::Resolve {
             specifier: specifier.to_owned(),
             from: from.to_path_buf(),
@@ -797,7 +1039,7 @@ fn record_builtin(
     builtins: &mut BTreeMap<String, BTreeSet<PathBuf>>,
     warnings: &mut Vec<Warning>,
 ) -> Result<bool, Error> {
-    let Some(module) = thinpack_caps::module_for_builtin(specifier) else {
+    let Some(module) = thinpack_caps::module_for_specifier(specifier) else {
         if !specifier.starts_with("node:") && !thinpack_caps::is_node_builtin(specifier) {
             return Ok(false);
         }

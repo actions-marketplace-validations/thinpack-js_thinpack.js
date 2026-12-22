@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, BinaryOperator, BindingPattern, CallExpression, Expression,
-    FormalParameters, IdentifierReference, LogicalOperator, ObjectExpression, ObjectPropertyKind,
-    PropertyKey, Statement, StaticMemberExpression, UnaryOperator,
+    Argument, AssignmentExpression, AssignmentOperator, BinaryOperator, BindingPattern,
+    CallExpression, Expression, FormalParameters, IdentifierReference, LogicalOperator,
+    ObjectExpression, ObjectPropertyKind, PropertyKey, Statement, StaticMemberExpression,
+    UnaryOperator,
 };
 use oxc_semantic::{IsGlobalReference, NodeId, Reference, ScopeId, Scoping, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
@@ -25,6 +26,7 @@ pub(crate) fn bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
         })
         .collect();
     bindings.extend(umd_factory_require_bindings(semantic));
+    bindings.extend(umd_wrapper_require_bindings(semantic));
     bindings
 }
 
@@ -215,6 +217,155 @@ fn is_require_fallback(expression: &Expression<'_>) -> bool {
         logical.left.without_parentheses(),
         Expression::Identifier(identifier) if identifier.name == "require"
     )
+}
+
+/// Parameters of an inline wrapper function whose own parameter receives the
+/// `CommonJS` runtime `require`, such as the UMD IIFE
+/// `(function (require, exports, module) { ... })(typeof require === "function"
+/// ? require : null, ...)`.
+///
+/// The wrapper parameter shadows the real module-level `require`, but the call
+/// supplies that runtime `require` whenever it is callable. Only direct inline
+/// calls with a proven runtime `require` argument are recognized.
+fn umd_wrapper_require_bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
+    let nodes = semantic.nodes();
+    let mut bindings = FxHashSet::default();
+    for node in nodes.iter() {
+        let AstKind::CallExpression(call) = node.kind() else {
+            continue;
+        };
+        let params = match call.callee.without_parentheses() {
+            Expression::FunctionExpression(wrapper) if !wrapper.r#async && !wrapper.generator => {
+                &wrapper.params
+            }
+            Expression::ArrowFunctionExpression(wrapper) if !wrapper.r#async => &wrapper.params,
+            _ => continue,
+        };
+        for (index, parameter) in params.items.iter().enumerate() {
+            if parameter.initializer.is_some() {
+                continue;
+            }
+            let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
+                continue;
+            };
+            let Some(symbol) = binding.symbol_id.get() else {
+                continue;
+            };
+            if !wrapper_require_parameter_is_stable(symbol, semantic) {
+                continue;
+            }
+            let Some(argument) = call_argument(call, index) else {
+                continue;
+            };
+            if is_conditional_runtime_require(argument, semantic)
+                || is_runtime_require(argument, semantic)
+            {
+                bindings.insert(symbol);
+            }
+        }
+    }
+    bindings
+}
+
+/// The wrapper parameter may only be reassigned in a guarded `if (!require)`
+/// fallback, as in minimatch 0.2: the real runtime `require` is truthy, so the
+/// fallback branch cannot replace it.
+fn wrapper_require_parameter_is_stable(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
+    if !semantic.scoping().symbol_redeclarations(symbol).is_empty() {
+        return false;
+    }
+    let nodes = semantic.nodes();
+    let mut has_guardable_write = false;
+    for reference in semantic.symbol_references(symbol) {
+        if !reference.is_write() {
+            continue;
+        }
+        has_guardable_write = true;
+        let span = nodes.get_node(reference.node_id()).kind().span();
+        let guarded = nodes
+            .ancestors(reference.node_id())
+            .take_while(|node| {
+                !matches!(
+                    node.kind(),
+                    AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
+                )
+            })
+            .any(|node| match node.kind() {
+                AstKind::IfStatement(statement) => {
+                    is_negated_symbol_test(&statement.test, symbol, semantic)
+                        && statement.consequent.span().contains_inclusive(span)
+                }
+                _ => false,
+            });
+        if !guarded {
+            return false;
+        }
+    }
+    !semantic.scoping().symbol_is_mutated(symbol) || has_guardable_write
+}
+
+fn is_negated_symbol_test(
+    expression: &Expression<'_>,
+    symbol: SymbolId,
+    semantic: &Semantic<'_>,
+) -> bool {
+    let Expression::UnaryExpression(unary) = expression.without_parentheses() else {
+        return false;
+    };
+    unary.operator == UnaryOperator::LogicalNot
+        && unary
+            .argument
+            .without_parentheses()
+            .get_identifier_reference()
+            .and_then(|identifier| referenced_symbol(identifier, semantic.scoping()))
+            == Some(symbol)
+}
+
+/// `typeof require === "function" ? require : null` (and the equivalent
+/// `typeof require !== "undefined"` / minified `typeof require < "u"` guards)
+/// receives the module wrapper's real `require` in `CommonJS` contexts.
+fn is_conditional_runtime_require(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    let Expression::ConditionalExpression(branch) = expression.without_parentheses() else {
+        return false;
+    };
+    let Expression::BinaryExpression(test) = branch.test.without_parentheses() else {
+        return false;
+    };
+    let Expression::UnaryExpression(typeof_require) = test.left.without_parentheses() else {
+        return false;
+    };
+    let Expression::StringLiteral(right) = test.right.without_parentheses() else {
+        return false;
+    };
+    typeof_require.operator.is_typeof()
+        && is_runtime_require(&typeof_require.argument, semantic)
+        && is_runtime_require(&branch.consequent, semantic)
+        && (is_absent_require_fallback(&branch.alternate, semantic)
+            || is_runtime_require(&branch.alternate, semantic))
+        && matches!(
+            (test.operator, right.value.as_str()),
+            (
+                BinaryOperator::StrictEquality | BinaryOperator::Equality,
+                Some("function")
+            ) | (
+                BinaryOperator::StrictInequality | BinaryOperator::Inequality,
+                Some("undefined")
+            ) | (BinaryOperator::LessThan, Some("u"))
+        )
+}
+
+fn is_absent_require_fallback(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    match expression.without_parentheses() {
+        Expression::NullLiteral(_) => true,
+        Expression::Identifier(identifier)
+            if identifier.name == "undefined"
+                && referenced_symbol(identifier, semantic.scoping()).is_none() =>
+        {
+            true
+        }
+        Expression::UnaryExpression(unary) => unary.operator == UnaryOperator::Void,
+        _ => false,
+    }
 }
 
 /// Function parameters that a TypeScript UMD wrapper receives through
@@ -430,6 +581,70 @@ pub(crate) fn named_import(
             .is_some_and(|module| modules.contains(&module))
 }
 
+/// Whether `expression` is the immutable binding `name` from one of `modules`,
+/// either an ES named import or a destructured `require(module)` binding.
+pub(crate) fn named_binding(
+    expression: &Expression<'_>,
+    semantic: &Semantic<'_>,
+    name: &str,
+    modules: &[&str],
+) -> bool {
+    named_import(expression, semantic, name, modules)
+        || destructured_require_binding(expression, semantic, name, modules)
+}
+
+fn destructured_require_binding(
+    expression: &Expression<'_>,
+    semantic: &Semantic<'_>,
+    name: &str,
+    modules: &[&str],
+) -> bool {
+    let scoping = semantic.scoping();
+    if scoping.root_scope_flags().contains_direct_eval() {
+        return false;
+    }
+    let Some(identifier) = expression.without_parentheses().get_identifier_reference() else {
+        return false;
+    };
+    let Some(symbol) = referenced_symbol(identifier, scoping) else {
+        return false;
+    };
+    if scoping.symbol_is_mutated(symbol) || !scoping.symbol_redeclarations(symbol).is_empty() {
+        return false;
+    }
+    let declaration = semantic.symbol_declaration(symbol);
+    let AstKind::VariableDeclarator(declarator) = declaration.kind() else {
+        return false;
+    };
+    let BindingPattern::ObjectPattern(pattern) = &declarator.id else {
+        return false;
+    };
+    let bound = pattern.properties.iter().any(|property| {
+        matches!(
+            &property.value,
+            BindingPattern::BindingIdentifier(binding)
+                if binding.symbol_id.get() == Some(symbol)
+        ) && property_key(&property.key) == Some(name)
+    });
+    if !bound {
+        return false;
+    }
+    let Some(init) = declarator.init.as_ref() else {
+        return false;
+    };
+    let Expression::CallExpression(call) = init.without_parentheses() else {
+        return false;
+    };
+    if !is_runtime_require(&call.callee, semantic) {
+        return false;
+    }
+    call.arguments
+        .first()
+        .and_then(Argument::as_expression)
+        .and_then(|argument| static_string(argument, semantic))
+        .is_some_and(|specifier| modules.contains(&specifier.as_str()))
+}
+
 /// Whether `expression` is a `URL` constructor the analyzer can trust.
 ///
 /// The global `URL` is ordinary writable state, so a bare `URL` only proves the
@@ -551,18 +766,19 @@ pub(crate) fn late_import_bindings(semantic: &Semantic<'_>) -> FxHashMap<SymbolI
         .collect()
 }
 
-/// The literal string arguments of every direct call of a same-file function
-/// whose binding is neither exported nor reassigned. Each call is a separate
-/// binding map, so a parameter supplied with different literals yields one path
-/// per call instead of a guessed union. A spread, a non-call reference or a
-/// redeclaration leaves the function unresolved, and a parameter without a
-/// literal argument stays absent from that call's map.
-pub(crate) fn literal_calls<'a>(
+/// The argument expressions every direct call of a same-file function supplies
+/// for its parameters. The function's binding is neither exported nor
+/// reassigned, and each call keeps its own binding map so parameters supplied
+/// with different expressions yield a separate evaluation instead of a guessed
+/// union. A spread, a non-call reference, a mutated parameter, or a
+/// redeclaration leaves the function unresolved; a parameter without an
+/// expression argument stays absent from that call's map.
+pub(crate) fn direct_call_bindings<'a>(
     symbol: SymbolId,
     parameters: &'a FormalParameters<'a>,
     scope: Option<ScopeId>,
     semantic: &Semantic<'a>,
-) -> Option<Vec<FxHashMap<SymbolId, &'a Expression<'a>>>> {
+) -> Option<Vec<(NodeId, FxHashMap<SymbolId, &'a Expression<'a>>)>> {
     let scoping = semantic.scoping();
     if parameters.rest.is_some()
         || scope.is_some_and(|scope| scoping.scope_flags(scope).contains_direct_eval())
@@ -612,10 +828,10 @@ pub(crate) fn literal_calls<'a>(
                     .get(index)?
                     .as_expression()?
                     .without_parentheses();
-                matches!(argument, Expression::StringLiteral(_)).then_some((*parameter, argument))
+                Some((*parameter, argument))
             })
             .collect();
-        calls.push(bindings);
+        calls.push((call.node_id.get(), bindings));
     }
     (!calls.is_empty()).then_some(calls)
 }
@@ -727,6 +943,12 @@ fn specifiers_with<'a>(
                 pending.push(PendingSpecifier::Expression(&branch.alternate));
                 pending.push(PendingSpecifier::Expression(&branch.consequent));
             }
+            Expression::BinaryExpression(binary)
+                if binary.operator == BinaryOperator::Addition
+                    && let Some(value) = static_string(expression, semantic) =>
+            {
+                add(value);
+            }
             Expression::Identifier(identifier) => {
                 let Some(symbol) = referenced_symbol(identifier, semantic.scoping()) else {
                     complete = false;
@@ -810,11 +1032,19 @@ fn local_target(
             local_target(&binary.left, semantic, visiting)
                 || local_target(&binary.right, semantic, visiting)
         }
-        Expression::CallExpression(call) => call.arguments.iter().any(|argument| {
-            argument
-                .as_expression()
-                .is_some_and(|argument| local_target(argument, semantic, visiting))
-        }),
+        Expression::CallExpression(call) => {
+            let receiver_local = matches!(
+                call.callee.without_parentheses(),
+                Expression::StaticMemberExpression(member)
+                    if local_target(&member.object, semantic, visiting)
+            );
+            receiver_local
+                || call.arguments.iter().any(|argument| {
+                    argument
+                        .as_expression()
+                        .is_some_and(|argument| local_target(argument, semantic, visiting))
+                })
+        }
         Expression::NewExpression(expression) => expression.arguments.iter().any(|argument| {
             argument
                 .as_expression()
@@ -828,6 +1058,11 @@ fn local_target(
             local_target(&logical.left, semantic, visiting)
                 || local_target(&logical.right, semantic, visiting)
         }
+        Expression::ArrayExpression(array) => array.elements.iter().any(|element| {
+            element
+                .as_expression()
+                .is_some_and(|element| local_target(element, semantic, visiting))
+        }),
         _ => false,
     }
 }
@@ -868,7 +1103,7 @@ fn module_source_with<'a>(
                 };
                 return literal.value.as_str();
             }
-            if is_interop_helper(&call.callee) && call.arguments.len() == 1 {
+            if is_interop_helper(&call.callee) && !call.arguments.is_empty() {
                 return module_source_with(
                     call.arguments.first()?.as_expression()?,
                     semantic,
@@ -892,7 +1127,7 @@ fn module_source_with<'a>(
                         _ => None,
                     }
                 }
-                _ => initializer(symbol, semantic)
+                _ => module_source_initializer(symbol, semantic)
                     .and_then(|init| module_source_with(init, semantic, visiting)),
             };
             visiting.remove(&symbol);
@@ -909,19 +1144,81 @@ fn module_source_with<'a>(
 }
 
 fn is_interop_helper(callee: &Expression<'_>) -> bool {
-    callee
-        .without_parentheses()
-        .get_identifier_reference()
-        .is_some_and(|identifier| {
-            matches!(
-                identifier.name.as_str(),
-                "__importDefault"
-                    | "__importStar"
-                    | "__toESM"
-                    | "_interopRequireDefault"
-                    | "_interopRequireWildcard"
-            )
-        })
+    let name = match callee.without_parentheses() {
+        Expression::Identifier(identifier) => identifier.name.as_str(),
+        Expression::StaticMemberExpression(member) => member.property.name.as_str(),
+        _ => return false,
+    };
+    matches!(
+        name,
+        "__importDefault"
+            | "__importStar"
+            | "__toESM"
+            | "_interopRequireDefault"
+            | "_interopRequireWildcard"
+            | "_interop_require_default"
+            | "_interop_require_wildcard"
+    )
+}
+
+/// The initializer of a module-namespace binding, including the common
+/// `let path = require("path"); path = __toESM(path, 1);` shape emitted by
+/// bundlers, where every write wraps the binding itself in an interop helper
+/// instead of replacing the module value.
+fn module_source_initializer<'a>(
+    symbol: SymbolId,
+    semantic: &Semantic<'a>,
+) -> Option<&'a Expression<'a>> {
+    if let Some(init) = initializer(symbol, semantic) {
+        return Some(init);
+    }
+    let AstKind::VariableDeclarator(declaration) = semantic.symbol_declaration(symbol).kind()
+    else {
+        return None;
+    };
+    let scoping = semantic.scoping();
+    if declaration
+        .id
+        .get_binding_identifier()
+        .and_then(|identifier| identifier.symbol_id.get())
+        != Some(symbol)
+        || !scoping.symbol_redeclarations(symbol).is_empty()
+    {
+        return None;
+    }
+    let init = declaration.init.as_ref()?.without_parentheses();
+    let writes_preserve = semantic.symbol_references(symbol).all(|reference| {
+        if !reference.is_write() {
+            return true;
+        }
+        let AstKind::AssignmentExpression(assignment) =
+            semantic.nodes().parent_kind(reference.node_id())
+        else {
+            return false;
+        };
+        assignment.operator == AssignmentOperator::Assign
+            && is_interop_helper_wrapping(symbol, &assignment.right, semantic)
+    });
+    writes_preserve.then_some(init)
+}
+
+fn is_interop_helper_wrapping(
+    symbol: SymbolId,
+    expression: &Expression<'_>,
+    semantic: &Semantic<'_>,
+) -> bool {
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
+        return false;
+    };
+    if !is_interop_helper(&call.callee) {
+        return false;
+    }
+    call.arguments
+        .first()
+        .and_then(Argument::as_expression)
+        .and_then(|argument| argument.without_parentheses().get_identifier_reference())
+        .and_then(|identifier| referenced_symbol(identifier, semantic.scoping()))
+        == Some(symbol)
 }
 
 /// The string an expression always produces, for the manifest and bin names a
@@ -960,6 +1257,11 @@ fn static_string_with(
             Some(value)
         }
         Expression::StaticMemberExpression(member) => member_value(member, semantic, visiting),
+        Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
+            let left = static_string_with(&binary.left, semantic, visiting)?;
+            let right = static_string_with(&binary.right, semantic, visiting)?;
+            Some(left + &right)
+        }
         _ => None,
     }
 }
@@ -1267,7 +1569,7 @@ fn references_only_member_reads(symbol: SymbolId, semantic: &Semantic<'_>) -> bo
         .all(|reference| is_member_read(reference, semantic))
 }
 
-fn is_exported(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
+pub(crate) fn is_exported(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
     let nodes = semantic.nodes();
     let declaration = semantic.symbol_declaration(symbol);
     match declaration.kind() {
@@ -1469,13 +1771,40 @@ fn is_create_require_call(expression: &Expression<'_>, semantic: &Semantic<'_>) 
     is_create_require(&call.callee, semantic)
 }
 
-/// Whether `callee` is the `createRequire` imported from `node:module`.
+/// Whether `callee` is `createRequire` from `node:module`, either imported as
+/// a named binding or read from an awaited dynamic import:
+/// `(await import('node:module')).createRequire`.
 fn is_create_require(callee: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
-    named_import(
+    if named_import(
         callee,
         semantic,
         "createRequire",
         &["node:module", "module"],
+    ) {
+        return true;
+    }
+    let Expression::StaticMemberExpression(member) = callee.without_parentheses() else {
+        return false;
+    };
+    if member.property.name != "createRequire" {
+        return false;
+    }
+    if matches!(
+        module_source(&member.object, semantic),
+        Some("node:module" | "module")
+    ) {
+        return true;
+    }
+    let Expression::AwaitExpression(awaited) = member.object.without_parentheses() else {
+        return false;
+    };
+    let Expression::ImportExpression(import) = awaited.argument.without_parentheses() else {
+        return false;
+    };
+    matches!(
+        import.source.without_parentheses(),
+        Expression::StringLiteral(literal)
+            if matches!(literal.value.as_str(), Some("node:module" | "module"))
     )
 }
 
@@ -1506,20 +1835,21 @@ pub(crate) fn is_import_meta_url(expression: &Expression<'_>) -> bool {
     member.property.name == "url" && matches!(&member.object, Expression::ImportMeta(_))
 }
 
-/// Whether every `import.meta` use passes a path property as a value.
+/// Whether every `import.meta` use only reads a path property.
 ///
 /// `import.meta.url` is an ordinary writable property, so a syntactic member read
-/// is only the module URL while no other expression can write it or expose
-/// `import.meta` to code that does. `import.meta` has no symbol or reference for
-/// the existing mutation helpers, so every AST use is checked directly: an
-/// argument receives a copy of the string and cannot change the URL.
+/// is only the module URL while no expression writes it or exposes `import.meta`
+/// to code that can. Reading the string value (including method calls such as
+/// `.includes(...)`) cannot change the URL; direct writes and deletes still make
+/// every read unproven.
 pub(crate) fn importer_url_is_stable(semantic: &Semantic<'_>) -> bool {
     let nodes = semantic.nodes();
     nodes.iter().all(|node| {
         if !matches!(node.kind(), AstKind::ImportMeta(_)) {
             return true;
         }
-        let AstKind::StaticMemberExpression(member) = nodes.parent_kind(node.id()) else {
+        let member_id = nodes.parent_id(node.id());
+        let AstKind::StaticMemberExpression(member) = nodes.kind(member_id) else {
             return false;
         };
         if !matches!(
@@ -1529,24 +1859,25 @@ pub(crate) fn importer_url_is_stable(semantic: &Semantic<'_>) -> bool {
         {
             return false;
         }
-        match nodes.parent_kind(nodes.parent_id(node.id())) {
-            AstKind::CallExpression(call) => is_argument(member, &call.arguments),
-            AstKind::NewExpression(expression) => is_argument(member, &expression.arguments),
-            AstKind::VariableDeclarator(declaration) => declaration
-                .init
-                .as_ref()
-                .is_some_and(|init| init.span() == member.span()),
-            _ => false,
+        match nodes.parent_kind(member_id) {
+            AstKind::AssignmentExpression(assignment)
+                if assignment.left.span().contains_inclusive(member.span) =>
+            {
+                false
+            }
+            AstKind::UpdateExpression(update)
+                if update.argument.span().contains_inclusive(member.span) =>
+            {
+                false
+            }
+            AstKind::UnaryExpression(unary)
+                if unary.operator == UnaryOperator::Delete
+                    && unary.argument.span().contains_inclusive(member.span) =>
+            {
+                false
+            }
+            _ => true,
         }
-    })
-}
-
-/// Whether `member` is passed as a value in `arguments`.
-fn is_argument(member: &StaticMemberExpression<'_>, arguments: &[Argument<'_>]) -> bool {
-    arguments.iter().any(|argument| {
-        argument
-            .as_expression()
-            .is_some_and(|argument| argument.without_parentheses().span() == member.span())
     })
 }
 

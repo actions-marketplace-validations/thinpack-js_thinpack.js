@@ -105,6 +105,10 @@ usage are documented in the [runtime reference](reference.md).
 - Type-only imports are erased before dependency analysis, so a module named
   only by `import type` does not have to resolve. Node resolves static
   specifiers before stripping and can fail there.
+- `node:module` exposes `stripTypeScriptTypes` with the same strip-only pass
+  (linked when the `ts_strip` capability is selected by a static reference or
+  `--with ts_strip`), so runtime callers accept the same erasable syntax and
+  reject transform-only syntax like Node 26.
 - The runtime does not strip TypeScript outside the payload: a packed app that
   requires a host `.ts` file gets `ERR_UNKNOWN_FILE_EXTENSION` instead of a
   parse error from the engine, unless a `require.extensions` handler for that
@@ -265,11 +269,11 @@ usage are documented in the [runtime reference](reference.md).
 - `/app/**` comes from the payload and is read-only; modules under it are the
   bundled ones. Anything outside `/app` is read from the host file system, just
   as under Node.
-- Legacy `pkg`/`@yao-pkg/pkg` `package.json` configuration (`pkg.assets`,
-  `pkg.scripts`, etc.) is not interpreted: Thinpack targets Node.js semantics.
-  Assets are packed when static analysis can trace their paths (including
-  `||`/`??` fallbacks rooted at `__dirname`) or when passed explicitly with
-  `--include`/`--asset`.
+- Legacy `pkg`/`@yao-pkg/pkg` `package.json` `pkg.assets` globs are expanded
+  relative to the declaring package root; other legacy `pkg` fields
+  (`pkg.scripts`, targets, etc.) are not interpreted. Assets are also packed
+  when static analysis can trace their paths (including `||`/`??` fallbacks
+  rooted at `__dirname`) or when passed explicitly with `--include`/`--asset`.
 - Cross-target packing (`thinpack pack --target <triple> --link-kit <dir>`) uses
   target kit data with the host linker (`host/bin/lld`); native musl distributions
   ship only `host/bin/ld` and cannot cross-pack. `run`/`warm-cache` are host-only,
@@ -281,6 +285,10 @@ usage are documented in the [runtime reference](reference.md).
   the inline dependency map marks the literal as `undefined`. Minified wrappers
   with renamed parameters or computed specifiers still need `--with` or
   `--include`.
+- The private `_http_common` builtin ships with `http` as a compatibility subset
+  exposing only `_checkIsHttpToken` and `_checkInvalidHeaderChar`; the other
+  private `_http_*`/`_tls_*` builtins remain unsupported
+  (`crates/node/builtins/src/http/http_common.js`).
 
 ## Networking
 
@@ -297,6 +305,11 @@ usage are documented in the [runtime reference](reference.md).
   `v8`, `icu`, `zlib`, `llhttp`, `cldr`, `tz` and others), while
   capability-gated fields (`openssl`/`ncrypto`, `undici`, `libffi`, `sqlite`)
   are omitted when the matching builtin is absent.
+- `process.binding()` exposes Node's legacy compatibility surface only for
+  `natives`, `constants` and the minimal `tty_wrap` handle (`TTY`, `isTTY`,
+  and the terminal-mode constants used by `tty`/`readline-sync`); other native
+  binding names are not emulated and throw `No such module: <name>`
+  (`crates/node/process/src/process.js`).
 - Unix `process` signal listeners (`process.on('SIGTERM', …)` and other
   catchable signals) install a self-pipe handler and receive Node's
   `(signal, number)` event arguments. On Windows no console control handler is
@@ -314,7 +327,9 @@ usage are documented in the [runtime reference](reference.md).
 - `v8.getHeapStatistics()` returns real usage where the engine reports it.
   `heap_size_limit` is the configured QuickJS memory limit when set, otherwise
   the machine's total memory because the QuickJS heap has no fixed ceiling;
-  `total_available_size` is that limit minus `used_heap_size`
+  `total_available_size` is that limit minus `used_heap_size`.
+  `v8.getHeapSnapshot()` returns a minimal valid V8 heap-snapshot stream with
+  the QuickJS heap reported as one synthetic root, not V8's object graph
   (`crates/node/builtins/src/v8/v8.js`).
 - `domain` carries the active domain through timers and promises with an
   AsyncLocalStorage-style store, so timer and promise errors reach the domain's
@@ -356,15 +371,36 @@ usage are documented in the [runtime reference](reference.md).
   runtime flags are not interpreted
   (`crates/node/child-process/src/child_process.js`,
   `crates/thinpack-rt/src/runtime.rs`).
-- A packed executable treats every OS argument as an app argument and does not
-  interpret Node CLI options such as `--require`, `--import`, `--loader` or
-  `--experimental-loader`. A CLI that unconditionally re-executes
-  `process.execPath` with those options (such as packed `tsx`) cannot bootstrap
-  its loader this way: `--version`/`--help` fail instead of printing Node's
-  version/help, and running a script exits with an unsupported-options error.
-  `child_process.spawn` marks self-executions carrying those options; one
-  generation is allowed, while a nested self-re-exec chain fails before the app
-  runs (`crates/node/child-process/src/child_process.js`,
+- A packed executable file referenced directly as the command by `spawn`,
+  `spawnSync`, `execFile` or `execFileSync` (an absolute `/app/...` path) is
+  staged once to a private temporary file with owner execute permission and then
+  spawned from there, so binaries shipped in the payload such as `node-jq`'s
+  `jq` or platform-specific CLI binaries work. On Windows, `\app\...` and
+  drive-rooted `X:\app\...` spellings are normalized to `/app/...`, and the
+  staged file keeps the payload filename and extension (such as `.exe`). Native
+  binaries keep the payload path as `argv[0]` on Unix; script interpreters see
+  the staged path. Payload mode bits are not preserved: virtual regular files
+  report `0755` so launchers that probe `stat` mode skip `chmod` on `/app`,
+  while `chmod` on payload paths still fails with `EROFS`. Shell command lines
+  (`options.shell`, `exec` and `execSync`) are not rewritten and still resolve
+  `/app` on the host (`crates/thinpack-child/src/payload.rs`).
+- A packed executable treats OS arguments as app arguments except for Node's
+  file-as-script dispatch: when the first argument is an existing JavaScript
+  file in the payload (`/app/...`), the runtime executes that script as the main
+  module with `process.argv = [execPath, scriptPath, ...args]`. A packed process
+  that spawns `process.execPath` with a JavaScript file argument (including
+  `child_process.spawn`, `spawnSync`, `execFile*` and commander external
+  subcommand launchers) is marked by `child_process` and may also dispatch to an
+  existing host script path; direct invocation with a host JavaScript path keeps
+  it as an app argument. Node CLI options such as `--require`, `--import`,
+  `--loader` or `--experimental-loader` are still not interpreted. A CLI that
+  unconditionally re-executes `process.execPath` with those options (such as
+  packed `tsx`) cannot bootstrap its loader this way: `--version`/`--help` fail
+  instead of printing Node's version/help, and running a script exits with an
+  unsupported-options error. `child_process.spawn` marks self-executions carrying
+  those options; one generation is allowed, while a nested self-re-exec chain
+  fails before the app runs
+  (`crates/node/child-process/src/child_process.js`,
   `crates/thinpack-rt/src/runtime.rs`).
 
 ## Worker threads
@@ -379,6 +415,12 @@ usage are documented in the [runtime reference](reference.md).
   source without `type` still parses as CommonJS
   (`crates/node/worker-threads/src/worker_threads.js`,
   `crates/thinpack-rt/src/runtime.rs`).
+- `BroadcastChannel` is available from `node:worker_threads` and as a global
+  when the `worker_threads` capability is selected. Messages cross worker
+  isolates through the worker message queue and structured clone, so payloads
+  follow the engine's structured-clone limits
+  (`crates/node/worker-threads/src/worker_threads.js`,
+  `crates/thinpack-core/src/worker.rs`).
 
 ## Inspector
 

@@ -9,6 +9,8 @@ license.workspace = true
 thinpack-engine.workspace = true
 thinpack-js.workspace = true
 thinpack-loader = { workspace = true, optional = true, features = ["esm-hooks"] }
+thinpack-ops = { workspace = true, optional = true }
+thinpack-ts-strip = { workspace = true, optional = true }
 
 [features]
 default = ["all"]
@@ -62,6 +64,7 @@ stream = []
 string-decoder = []
 test = []
 timers = []
+ts-strip = ["dep:thinpack-ops", "dep:thinpack-ts-strip"]
 tty = []
 util = []
 v8 = []

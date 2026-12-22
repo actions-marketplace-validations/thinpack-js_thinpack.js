@@ -2,6 +2,7 @@ mod cache;
 mod collector;
 mod constants;
 mod discovery;
+mod manifest;
 mod native_addon;
 mod path_calls;
 mod path_util;
@@ -158,6 +159,18 @@ impl StaticDir {
         }
     }
 
+    /// Dependency package fallback for an unanalyzable computed asset
+    /// directory: carry its runtime files as data without analyzing every
+    /// shipped script as an optional module root.
+    pub(crate) const fn runtime_assets() -> Self {
+        Self {
+            enumerated: true,
+            modules: None,
+            runtime_package: true,
+            case_insensitive: false,
+        }
+    }
+
     pub(crate) fn merge(&mut self, other: &Self) {
         self.enumerated |= other.enumerated;
         self.runtime_package &= other.runtime_package;
@@ -266,6 +279,13 @@ fn runtime_package_file_allowed(path: &Path) -> bool {
         .extension()
         .and_then(|extension| extension.to_str());
     if matches!(extension, Some("map" | "md" | "markdown" | "mdx")) {
+        return false;
+    }
+    let stem = name
+        .rsplit_once('.')
+        .map_or(name.as_str(), |(stem, _)| stem);
+    let suffix = stem.rsplit('.').next().unwrap_or(stem);
+    if matches!(suffix, "test" | "spec") {
         return false;
     }
     !(name.starts_with("readme")

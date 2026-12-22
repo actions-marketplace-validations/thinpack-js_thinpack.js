@@ -24,6 +24,13 @@ pub trait FileSystem: Sync {
     fn is_file(&self, path: &Path) -> bool;
     fn is_dir(&self, path: &Path) -> bool;
 
+    /// Whether `path` is a symbolic link rather than a regular entry. Analysis
+    /// walks that inspect files skip links so a link loop or a linked host tree
+    /// never enters the payload.
+    fn is_symlink(&self, _path: &Path) -> bool {
+        false
+    }
+
     /// Classifies `path` as a file, directory, or neither. Implementors backed
     /// by OS metadata or an in-memory index can answer in one lookup.
     fn entry_kind(&self, path: &Path) -> EntryKind {
@@ -75,6 +82,10 @@ impl<T: FileSystem + ?Sized> FileSystem for &T {
         (*self).is_dir(path)
     }
 
+    fn is_symlink(&self, path: &Path) -> bool {
+        (*self).is_symlink(path)
+    }
+
     fn entry_kind(&self, path: &Path) -> EntryKind {
         (*self).entry_kind(path)
     }
@@ -106,6 +117,10 @@ impl FileSystem for HostFs {
 
     fn is_dir(&self, path: &Path) -> bool {
         path.is_dir()
+    }
+
+    fn is_symlink(&self, path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
     }
 
     fn entry_kind(&self, path: &Path) -> EntryKind {
@@ -170,6 +185,18 @@ impl<'a> Resolver<'a> {
     #[must_use]
     pub fn into_manifest_contents(self) -> BTreeMap<PathBuf, Vec<u8>> {
         self.manifests.into_contents()
+    }
+
+    /// Reads the raw bytes of a package manifest through this pass's cache so
+    /// callers that inspect extra manifest fields do not read it twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error when an existing manifest cannot be read. A
+    /// malformed manifest still yields its bytes; parsing it stays the caller's
+    /// concern.
+    pub fn manifest_bytes(&self, manifest: &Path) -> Result<Option<Vec<u8>>, Error> {
+        self.manifests.bytes(manifest, self)
     }
 
     fn entry_kind(&self, path: &Path) -> EntryKind {
@@ -316,7 +343,7 @@ impl<'a> Conditions<'a> {
     #[must_use]
     pub fn accepts(self, condition: &str) -> bool {
         match condition {
-            "node" | "default" => true,
+            "node" | "default" | "module-sync" => true,
             "import" => self.import,
             "require" => !self.import,
             custom => self.custom.iter().any(|candidate| candidate == custom),
@@ -418,6 +445,40 @@ pub fn resolve_from_paths(
     conditions: Conditions<'_>,
 ) -> Result<Resolved, Error> {
     resolve_full(specifier, parent, Some(paths), &Live::new(fs), conditions)
+}
+
+/// Resolves `specifier` from one `Module._findPath` search-path entry.
+///
+/// The directory itself contains the target: relative requests join it, bare
+/// requests name a package directly inside it (including its `exports` map),
+/// and absolute requests ignore it. Unlike [`resolve_from_paths`], which walks
+/// `node_modules` ancestors of each search directory, this matches Node's
+/// internal `_findPath` semantics where the entries are already module roots.
+///
+/// # Errors
+///
+/// Returns the same errors as [`resolve_with_conditions`].
+pub fn resolve_from_directory(
+    specifier: &str,
+    directory: &Path,
+    fs: &impl FileSystem,
+    conditions: Conditions<'_>,
+) -> Result<Resolved, Error> {
+    let pass = Live::new(fs);
+    let path = if Path::new(specifier).is_absolute() || specifier.starts_with('/') {
+        load_path(&normalize(Path::new(specifier)), &pass)?
+    } else if matches!(specifier, "." | "..")
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with(".\\")
+        || specifier.starts_with("..\\")
+    {
+        load_path(&normalize(&directory.join(specifier)), &pass)?
+    } else {
+        load_package_at(directory, specifier, &pass, conditions)?
+    };
+    let format = format_of_in(&path, &pass)?;
+    Ok(Resolved { path, format })
 }
 
 fn resolve_full<P: Pass + ?Sized>(
@@ -540,13 +601,41 @@ fn load_package<P: Pass + ?Sized>(
                     },
                 )
             })?;
-        // A legacy miss may fall through to the next explicit directory.
-        if search.is_some() && !has_exports && matches!(result, Err(Error::NotFound)) {
+        // A legacy miss in this directory falls through to the next
+        // `node_modules` entry, as Node's loader does. A package with
+        // `exports` owns its resolution result instead of probing ancestors.
+        if !has_exports && matches!(result, Err(Error::NotFound)) {
             continue;
         }
         return result;
     }
     Err(Error::NotFound)
+}
+
+fn load_package_at<P: Pass + ?Sized>(
+    directory: &Path,
+    specifier: &str,
+    pass: &P,
+    conditions: Conditions<'_>,
+) -> Result<PathBuf, Error> {
+    let (name, subpath) = package::split_package(specifier);
+    let package = normalize(&directory.join(name));
+    if !pass.is_dir(&package) {
+        return Err(Error::NotFound);
+    }
+    pass.with_package(&package.join("package.json"), |manifest| {
+        manifest.and_then(PackageJson::exports).map_or_else(
+            || {
+                resolve_legacy_package(
+                    &package,
+                    manifest.and_then(PackageJson::main),
+                    subpath,
+                    pass,
+                )
+            },
+            |exports| resolve_export(&package, exports, subpath, conditions, pass),
+        )
+    })?
 }
 
 fn resolve_export<P: Pass + ?Sized>(
@@ -942,6 +1031,42 @@ mod tests {
                 .path,
             PathBuf::from("/app/self/dep.js")
         );
+    }
+
+    #[test]
+    fn resolves_from_a_direct_module_root() {
+        let fs = MemoryFs::new(&[
+            ("/modules/pkg/package.json", r#"{"exports":"./index.js"}"#),
+            ("/modules/pkg/index.js", ""),
+            ("/modules/pkg/extra.js", ""),
+            ("/modules/plain/index.js", ""),
+            ("/modules/local.js", ""),
+        ]);
+        let directory = Path::new("/modules");
+        let resolve = |specifier: &str| {
+            resolve_from_directory(specifier, directory, &fs, Conditions::require())
+        };
+        assert_eq!(
+            resolve("pkg").unwrap().path,
+            PathBuf::from("/modules/pkg/index.js")
+        );
+        assert_eq!(
+            resolve("plain").unwrap().path,
+            PathBuf::from("/modules/plain/index.js")
+        );
+        assert_eq!(
+            resolve("./local.js").unwrap().path,
+            PathBuf::from("/modules/local.js")
+        );
+        assert_eq!(
+            resolve("/modules/pkg/extra.js").unwrap().path,
+            PathBuf::from("/modules/pkg/extra.js")
+        );
+        assert!(matches!(
+            resolve("pkg/missing"),
+            Err(Error::NotExported { .. })
+        ));
+        assert!(matches!(resolve("missing"), Err(Error::NotFound)));
     }
 
     #[test]
@@ -1386,6 +1511,93 @@ mod tests {
             resolve_from(&fs, "#pattern/../outside", "/app/main.js"),
             Err(Error::NotFound)
         );
+    }
+
+    #[test]
+    fn incomplete_nested_package_directory_falls_back_to_ancestor_node_modules() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", ""),
+            (
+                "/app/node_modules/@theqrl/cli/package.json",
+                r#"{"name":"@theqrl/cli","main":"index.js"}"#,
+            ),
+            ("/app/node_modules/@theqrl/cli/index.js", ""),
+            (
+                "/app/node_modules/@theqrl/cli/node_modules/eccrypto/build/Release/ecdh.node",
+                "",
+            ),
+            (
+                "/app/node_modules/eccrypto/package.json",
+                r#"{"name":"eccrypto","main":"index.js"}"#,
+            ),
+            ("/app/node_modules/eccrypto/index.js", ""),
+            (
+                "/app/node_modules/@theqrl/cli/node_modules/bad-main/package.json",
+                r#"{"name":"bad-main","main":"missing.js"}"#,
+            ),
+            (
+                "/app/node_modules/bad-main/package.json",
+                r#"{"name":"bad-main","main":"index.js"}"#,
+            ),
+            ("/app/node_modules/bad-main/index.js", ""),
+        ]);
+        let from = "/app/node_modules/@theqrl/cli/index.js";
+        assert_eq!(
+            resolve_from(&fs, "eccrypto", from).unwrap().path,
+            PathBuf::from("/app/node_modules/eccrypto/index.js")
+        );
+        assert_eq!(
+            resolve_from(&fs, "bad-main", from).unwrap().path,
+            PathBuf::from("/app/node_modules/bad-main/index.js")
+        );
+    }
+
+    #[test]
+    fn package_exports_and_invalid_manifests_do_not_fall_back_to_ancestors() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", ""),
+            ("/app/node_modules/outer/index.js", ""),
+            (
+                "/app/node_modules/outer/node_modules/blocked/package.json",
+                r#"{"name":"blocked","exports":{".":"./index.js"}}"#,
+            ),
+            ("/app/node_modules/outer/node_modules/blocked/index.js", ""),
+            (
+                "/app/node_modules/blocked/package.json",
+                r#"{"name":"blocked","main":"private.js"}"#,
+            ),
+            ("/app/node_modules/blocked/private.js", ""),
+            (
+                "/app/node_modules/outer/node_modules/gone/package.json",
+                r#"{"name":"gone","exports":{".":"./missing.js"}}"#,
+            ),
+            (
+                "/app/node_modules/gone/package.json",
+                r#"{"name":"gone","main":"index.js"}"#,
+            ),
+            ("/app/node_modules/gone/index.js", ""),
+            (
+                "/app/node_modules/outer/node_modules/broken/package.json",
+                "{",
+            ),
+            (
+                "/app/node_modules/broken/package.json",
+                r#"{"name":"broken","main":"index.js"}"#,
+            ),
+            ("/app/node_modules/broken/index.js", ""),
+        ]);
+        let from = "/app/node_modules/outer/index.js";
+        assert_eq!(
+            resolve_from(&fs, "blocked/private", from),
+            Err(Error::NotExported {
+                subpath: "private".to_owned()
+            })
+        );
+        assert_eq!(resolve_from(&fs, "gone", from), Err(Error::NotFound));
+        assert!(matches!(
+            resolve_from(&fs, "broken", from),
+            Err(Error::InvalidPackage { .. })
+        ));
     }
 
     #[test]

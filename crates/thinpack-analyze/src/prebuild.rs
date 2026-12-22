@@ -1,4 +1,4 @@
-//! Target selection for `node-gyp-build` build and prebuild addons.
+//! Target selection for `node-gyp-build` and `require-addon` native addons.
 //!
 //! A package can ship `build/Release`, `build/Debug`, and
 //! `prebuilds/<platform>-<arch>[/+<arch>...]/<tags>.node`. Packing selects the
@@ -13,6 +13,8 @@ use thinpack_resolve::FileSystem;
 
 use crate::TargetPlatform;
 
+// Keep in sync with process.versions in crates/node/process/src/process.js.
+const NODE_VERSION: &str = "26.13.1";
 const NODE_MODULES_ABI: &str = "147";
 const NODE_UV_MAJOR: &str = "1";
 
@@ -140,6 +142,48 @@ pub(crate) fn select_prebuild_file(files: &[PathBuf], target: TargetPlatform) ->
         .map(|tags| tags.path.to_path_buf())
 }
 
+/// Select the `.node` addon `require-addon`/`bare-addon-resolve` loads for a
+/// package. The resolver checks `<package root>/prebuilds/<platform>-<arch>`
+/// for `<name>@<version>.node` before `<name>.node`, sanitizing a scoped package
+/// name by replacing `/` with `__` and dropping the leading `@`.
+pub(crate) fn select_require_addon_prebuild(
+    root: &Path,
+    package: &str,
+    version: Option<&str>,
+    target: TargetPlatform,
+    fs: &dyn FileSystem,
+) -> Option<PathBuf> {
+    if package.is_empty() || package.contains(['\\', '%']) {
+        return None;
+    }
+    let sanitized = package
+        .strip_prefix('@')
+        .unwrap_or(package)
+        .replace('/', "__");
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        return None;
+    }
+    let directory = root
+        .join("prebuilds")
+        .join(format!("{}-{}", target.os, target.arch));
+    if !fs.is_dir(&directory) {
+        return None;
+    }
+    let versioned = version
+        .filter(|version| {
+            !version.is_empty()
+                && !version.contains(['/', '\\'])
+                && *version != "."
+                && *version != ".."
+        })
+        .map(|version| format!("{sanitized}@{version}.node"));
+    versioned
+        .into_iter()
+        .chain([format!("{sanitized}.node")])
+        .map(|name| directory.join(name))
+        .find(|path| path.parent() == Some(directory.as_path()) && fs.is_file(path))
+}
+
 /// Select the first compatible `.node` in `build/Release` or `build/Debug`.
 pub(crate) fn select_build_addon(
     entries: &[PathBuf],
@@ -155,18 +199,66 @@ pub(crate) fn select_build_addon(
         .cloned()
         .collect();
     files.sort();
-    files.into_iter().find(|path| {
-        let Ok(bytes) = fs.read(path) else {
-            return false;
-        };
-        let Ok(file) = object::File::parse(bytes.as_slice()) else {
-            // A file the object parser does not understand is left to the
-            // addon diagnostics rather than silently dropping a possible addon.
-            return true;
-        };
-        expected_format(target).is_some_and(|format| file.format() == format)
-            && file.architecture() == expected_arch(target)
-    })
+    files
+        .into_iter()
+        .find(|path| addon_matches_target(path, target, fs))
+}
+
+/// Select the first existing addon from the `bindings` loader's search list
+/// for a package root and binding file name.
+pub(crate) fn select_bindings_addon(
+    root: &Path,
+    binding: &str,
+    target: TargetPlatform,
+    fs: &dyn FileSystem,
+) -> Option<PathBuf> {
+    if binding.is_empty() || binding.contains(['/', '\\', '\0']) || matches!(binding, "." | "..") {
+        return None;
+    }
+    let binding = if Path::new(binding)
+        .extension()
+        .is_some_and(|extension| extension == "node")
+    {
+        binding.to_owned()
+    } else {
+        format!("{binding}.node")
+    };
+    let node_pre_gyp = format!("node-v{NODE_MODULES_ABI}-{}-{}", target.os, target.arch);
+    let candidates = [
+        root.join("build").join(&binding),
+        root.join("build/Debug").join(&binding),
+        root.join("build/Release").join(&binding),
+        root.join("out/Debug").join(&binding),
+        root.join("Debug").join(&binding),
+        root.join("out/Release").join(&binding),
+        root.join("Release").join(&binding),
+        root.join("build/default").join(&binding),
+        root.join("compiled")
+            .join(NODE_VERSION)
+            .join(target.os)
+            .join(target.arch)
+            .join(&binding),
+        root.join("addon-build/release/install-root").join(&binding),
+        root.join("addon-build/debug/install-root").join(&binding),
+        root.join("addon-build/default/install-root").join(&binding),
+        root.join("lib/binding").join(node_pre_gyp).join(&binding),
+    ];
+    candidates
+        .into_iter()
+        .find(|path| fs.is_file(path) && addon_matches_target(path, target, fs))
+}
+
+fn addon_matches_target(path: &Path, target: TargetPlatform, fs: &dyn FileSystem) -> bool {
+    let Ok(bytes) = fs.read(path) else {
+        return false;
+    };
+    let Ok(file) = object::File::parse(bytes.as_slice()) else {
+        // A file the object parser does not understand is left to the
+        // addon diagnostics rather than silently dropping a possible addon.
+        return true;
+    };
+    expected_format(target).is_some_and(|format| file.format() == format)
+        && file.architecture() == expected_arch(target)
 }
 
 fn expected_format(target: TargetPlatform) -> Option<BinaryFormat> {
@@ -190,11 +282,14 @@ fn expected_arch(target: TargetPlatform) -> Architecture {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use crate::TargetPlatform;
 
-    use super::{select_prebuild_directory, select_prebuild_file};
+    use super::{
+        select_bindings_addon, select_prebuild_directory, select_prebuild_file,
+        select_require_addon_prebuild,
+    };
 
     const LINUX_X64_GNU: TargetPlatform = TargetPlatform::new("linux", "x64", Some("glibc"));
     const LINUX_ARM64_MUSL: TargetPlatform = TargetPlatform::new("linux", "arm64", Some("musl"));
@@ -238,6 +333,81 @@ mod tests {
             Some(PathBuf::from(
                 "/pkg/prebuilds/linux-x64/node.napi.musl.node"
             ))
+        );
+    }
+
+    #[test]
+    fn bindings_selects_the_first_search_path_and_node_pre_gyp_layout() {
+        let fs = crate::tests::MemoryFs::new(&[
+            ("/pkg/build/Debug/widget.node", "debug addon"),
+            ("/pkg/build/Release/widget.node", "release addon"),
+            (
+                "/pkg/lib/binding/node-v147-linux-x64/widget.node",
+                "node-pre-gyp addon",
+            ),
+            (
+                "/pkg/compiled/26.13.1/linux/x64/widget.node",
+                "compiled addon",
+            ),
+        ]);
+        assert_eq!(
+            select_bindings_addon(Path::new("/pkg"), "widget.node", LINUX_X64_GNU, &fs),
+            Some(PathBuf::from("/pkg/build/Debug/widget.node"))
+        );
+
+        let pre_gyp = crate::tests::MemoryFs::new(&[(
+            "/pkg/lib/binding/node-v147-linux-x64/widget.node",
+            "node-pre-gyp addon",
+        )]);
+        assert_eq!(
+            select_bindings_addon(Path::new("/pkg"), "widget", LINUX_X64_GNU, &pre_gyp),
+            Some(PathBuf::from(
+                "/pkg/lib/binding/node-v147-linux-x64/widget.node"
+            ))
+        );
+
+        let compiled = crate::tests::MemoryFs::new(&[(
+            "/pkg/compiled/26.13.1/linux/x64/widget.node",
+            "compiled addon",
+        )]);
+        assert_eq!(
+            select_bindings_addon(Path::new("/pkg"), "widget.node", LINUX_X64_GNU, &compiled),
+            Some(PathBuf::from("/pkg/compiled/26.13.1/linux/x64/widget.node"))
+        );
+    }
+
+    #[test]
+    fn selects_a_require_addon_prebuild_by_scoped_package_and_version() {
+        let fs = crate::tests::MemoryFs::new(&[
+            ("/pkg/prebuilds/linux-x64/scope__native.node", "unversioned"),
+            (
+                "/pkg/prebuilds/linux-x64/scope__native@1.2.3.node",
+                "versioned",
+            ),
+            ("/pkg/prebuilds/linux-x64/other.node", "other"),
+            ("/pkg/prebuilds/darwin-x64/scope__native.node", "darwin"),
+        ]);
+        assert_eq!(
+            select_require_addon_prebuild(
+                Path::new("/pkg"),
+                "@scope/native",
+                Some("1.2.3"),
+                LINUX_X64_GNU,
+                &fs,
+            ),
+            Some(PathBuf::from(
+                "/pkg/prebuilds/linux-x64/scope__native@1.2.3.node"
+            ))
+        );
+        assert_eq!(
+            select_require_addon_prebuild(
+                Path::new("/pkg"),
+                "@scope/native",
+                Some("2.0.0"),
+                LINUX_X64_GNU,
+                &fs,
+            ),
+            Some(PathBuf::from("/pkg/prebuilds/linux-x64/scope__native.node"))
         );
     }
 }

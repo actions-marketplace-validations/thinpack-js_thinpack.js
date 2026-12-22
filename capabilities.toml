@@ -10,6 +10,9 @@
 #
 # Fields:
 #   builtins       Node builtin names provided by this module, without the `node:` prefix; unique repo-wide.
+#   node_prefixed_only
+#                  The module's builtins exist only with the `node:` prefix in Node.js
+#                  (for example `node:test` and `node:sqlite`); bare names are package specifiers.
 #   js_only        The module lives in `crates/node/builtins/src/<name>` and has its own feature there.
 #   deps           Hard dependencies: enabling this module enables them as well. Must be acyclic.
 #   optional_deps  Lazy dependencies: used by a single API only, excluded from the capability
@@ -79,6 +82,14 @@ js_only = true
 builtins = ["module"]
 deps = ["path"]
 
+# Runtime half of node:module's stripTypeScriptTypes; selected only when that
+# API is referenced so SWC is not linked into every module-capability runtime.
+[modules.ts_strip]
+js_only = true
+builtins = []
+deps = []
+globals = ["stripTypeScriptTypes"]
+
 [modules.os]
 builtins = ["os"]
 deps = ["process"]
@@ -115,7 +126,7 @@ deps = []
 [modules.worker_threads]
 builtins = ["worker_threads"]
 deps = ["events", "path"]
-globals = ["MessageChannel", "MessagePort", "Worker"]
+globals = ["BroadcastChannel", "MessageChannel", "MessagePort", "Worker"]
 
 [modules.child_process]
 builtins = ["child_process"]
@@ -131,7 +142,7 @@ optional_deps = ["readline"]
 [modules.v8]
 js_only = true
 builtins = ["v8"]
-deps = ["buffer"]
+deps = ["buffer", "stream"]
 
 [modules.vm]
 builtins = ["vm"]
@@ -156,7 +167,7 @@ deps = ["stream", "net", "events"]
 
 [modules.http]
 js_only = true
-builtins = ["http"]
+builtins = ["_http_common", "http"]
 deps = ["stream", "net"]
 optional_deps = ["https", "crypto", "buffer"]
 
@@ -274,17 +285,21 @@ globals = ["WebAssembly"]
 [modules.sea]
 builtins = ["sea"]
 deps = ["buffer"]
+node_prefixed_only = true
 
 [modules.test]
 js_only = true
 builtins = ["test", "test/reporters"]
 deps = ["assert", "async_hooks", "fs", "stream", "url", "vm"]
+node_prefixed_only = true
 
 [modules.sqlite]
 builtins = ["sqlite"]
 deps = []
 optional = true
+node_prefixed_only = true
 
 [modules.ffi]
 builtins = ["ffi"]
 deps = []
+node_prefixed_only = true

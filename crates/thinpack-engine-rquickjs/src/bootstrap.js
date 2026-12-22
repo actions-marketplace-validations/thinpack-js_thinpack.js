@@ -63,24 +63,33 @@
   }
   const nativeCaptureStackTrace = Error.captureStackTrace;
   if (typeof nativeCaptureStackTrace === "function") {
+    const captureStackTrace = function captureStackTrace(target, constructorOpt) {
+      // QuickJS records C-function frames with a null filename and exposes
+      // every frame above the native capture unless a filter matches. With no
+      // function constructorOpt, filter at this wrapper so the native skip
+      // drops the wrapper and its `.call` frame from the top of user stacks,
+      // matching Node where captureStackTrace itself is skipped.
+      const filter = typeof constructorOpt === "function"
+        ? constructorOpt
+        : captureStackTrace;
+      const result = nativeCaptureStackTrace.call(this, target, filter);
+      if (target !== null &&
+          (typeof target === "object" || typeof target === "function")) {
+        const descriptor = Object.getOwnPropertyDescriptor(target, "stack");
+        if (descriptor !== undefined && "value" in descriptor) {
+          const normalized = normalizeErrorStack(target, descriptor.value);
+          if (normalized !== descriptor.value) {
+            Object.defineProperty(target, "stack", { ...descriptor, value: normalized });
+          }
+        }
+      }
+      return result;
+    };
     Object.defineProperty(Error, "captureStackTrace", {
       configurable: true,
       enumerable: false,
       writable: true,
-      value: function captureStackTrace(target, constructorOpt) {
-        const result = nativeCaptureStackTrace.call(this, target, constructorOpt);
-        if (target !== null &&
-            (typeof target === "object" || typeof target === "function")) {
-          const descriptor = Object.getOwnPropertyDescriptor(target, "stack");
-          if (descriptor !== undefined && "value" in descriptor) {
-            const normalized = normalizeErrorStack(target, descriptor.value);
-            if (normalized !== descriptor.value) {
-              Object.defineProperty(target, "stack", { ...descriptor, value: normalized });
-            }
-          }
-        }
-        return result;
-      },
+      value: captureStackTrace,
     });
   }
   const applyErrorProperties = (error, properties) => {
@@ -644,6 +653,120 @@
   Object.defineProperty(globalThis, "RegExp", {
     value: ThinpackRegExp, writable: true, enumerable: false, configurable: true,
   });
+
+  // Node/V8 expose legacy RegExp static properties backed by the last
+  // successful match. QuickJS does not implement them, so update them from
+  // every successful native exec, which also covers test, match, matchAll,
+  // replace, and split through RegExpExec.
+  const NativeRegExpExec = NativeRegExp.prototype.exec;
+  const stringSlice = String.prototype.slice;
+  const regexpLegacyState = {
+    input: "",
+    matchInput: "",
+    matchIndex: 0,
+    lastMatch: "",
+    lastParen: "",
+    captures: ["", "", "", "", "", "", "", "", ""],
+  };
+  const captureText = (value) => (typeof value === "string" ? value : "");
+  const updateRegExpLegacyState = (result) => {
+    const state = regexpLegacyState;
+    const input = result.input;
+    state.input = input;
+    state.matchInput = input;
+    state.matchIndex = result.index;
+    state.lastMatch = result[0];
+    const captureCount = result.length - 1;
+    state.lastParen = captureCount > 0 ? captureText(result[captureCount]) : "";
+    for (let index = 0; index < state.captures.length; index++) {
+      state.captures[index] = captureText(result[index + 1]);
+    }
+  };
+  const regexpExec = function exec(string) {
+    const result = Reflect.apply(NativeRegExpExec, this, arguments);
+    if (result !== null) updateRegExpLegacyState(result);
+    return result;
+  };
+  Object.defineProperty(NativeRegExp.prototype, "exec", {
+    value: regexpExec, writable: true, enumerable: false, configurable: true,
+  });
+  const defineRegExpLegacyProperty = (name, get, set) => {
+    Object.defineProperty(NativeRegExp, name, {
+      get, set, enumerable: false, configurable: true,
+    });
+  };
+  const setRegExpInput = function setInput(value) {
+    regexpLegacyState.input = `${value}`;
+  };
+  const ignoreRegExpStaticSet = function setStatic() {};
+  for (const name of ["input", "$_"]) {
+    defineRegExpLegacyProperty(
+      name,
+      () => regexpLegacyState.input,
+      setRegExpInput,
+    );
+  }
+  defineRegExpLegacyProperty(
+    "lastMatch",
+    () => regexpLegacyState.lastMatch,
+    ignoreRegExpStaticSet,
+  );
+  defineRegExpLegacyProperty(
+    "$&",
+    () => regexpLegacyState.lastMatch,
+    ignoreRegExpStaticSet,
+  );
+  defineRegExpLegacyProperty(
+    "lastParen",
+    () => regexpLegacyState.lastParen,
+    ignoreRegExpStaticSet,
+  );
+  defineRegExpLegacyProperty(
+    "$+",
+    () => regexpLegacyState.lastParen,
+    ignoreRegExpStaticSet,
+  );
+  defineRegExpLegacyProperty(
+    "leftContext",
+    () => stringSlice.call(
+      regexpLegacyState.matchInput,
+      0,
+      regexpLegacyState.matchIndex,
+    ),
+    ignoreRegExpStaticSet,
+  );
+  defineRegExpLegacyProperty(
+    "$`",
+    () => stringSlice.call(
+      regexpLegacyState.matchInput,
+      0,
+      regexpLegacyState.matchIndex,
+    ),
+    ignoreRegExpStaticSet,
+  );
+  defineRegExpLegacyProperty(
+    "rightContext",
+    () => stringSlice.call(
+      regexpLegacyState.matchInput,
+      regexpLegacyState.matchIndex + regexpLegacyState.lastMatch.length,
+    ),
+    ignoreRegExpStaticSet,
+  );
+  defineRegExpLegacyProperty(
+    "$'",
+    () => stringSlice.call(
+      regexpLegacyState.matchInput,
+      regexpLegacyState.matchIndex + regexpLegacyState.lastMatch.length,
+    ),
+    ignoreRegExpStaticSet,
+  );
+  for (let index = 0; index < regexpLegacyState.captures.length; index++) {
+    defineRegExpLegacyProperty(
+      `$${index + 1}`,
+      () => regexpLegacyState.captures[index],
+      ignoreRegExpStaticSet,
+    );
+  }
 
   // Track live ArrayBuffer/SharedArrayBuffer storage for `process.memoryUsage`
   // and `v8.getHeapStatistics`. Node gets these from V8's ArrayBuffer backing

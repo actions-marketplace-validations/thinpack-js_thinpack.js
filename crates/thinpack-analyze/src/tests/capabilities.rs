@@ -5,6 +5,33 @@ use crate::{Analysis, Error, analyze};
 use super::{MemoryFs, capabilities};
 
 #[test]
+fn strip_typescript_types_selects_its_runtime_capability() {
+    for source in [
+        "import { stripTypeScriptTypes } from 'node:module';\nstripTypeScriptTypes('let x: number = 1;');\n",
+        "const Module = require('node:module');\nModule.stripTypeScriptTypes('let x: number = 1;');\n",
+        "const { stripTypeScriptTypes: strip } = require('node:module');\nstrip('let x: number = 1;');\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        let capabilities = capabilities(&analysis);
+        assert!(
+            capabilities.iter().any(|name| name == "ts_strip"),
+            "{source} did not select ts_strip: {capabilities:?}"
+        );
+    }
+    let fs = MemoryFs::new(&[(
+        "/app/main.js",
+        "const Module = require('node:module');\nModule._findPath('x', []);\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    let capabilities = capabilities(&analysis);
+    assert!(
+        !capabilities.iter().any(|name| name == "ts_strip"),
+        "unrelated module use selected ts_strip: {capabilities:?}"
+    );
+}
+
+#[test]
 fn detects_websocket_global() {
     let fs = MemoryFs::new(&[("/app/main.js", "new WebSocket('ws://127.0.0.1:1');\n")]);
     let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
@@ -115,6 +142,34 @@ fn shadowed_fetch_globals_do_not_pull_fetch() {
             "{source} pulled fetch: {capabilities:?}"
         );
     }
+}
+
+#[test]
+fn detects_broadcast_channel_global() {
+    for source in [
+        "new BroadcastChannel('updates');\n",
+        "globalThis.BroadcastChannel;\n",
+        "const { BroadcastChannel } = globalThis;\nnew BroadcastChannel('updates');\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            analysis.global_modules.contains("worker_threads"),
+            "{source} did not select worker_threads: {:?}",
+            analysis.global_modules
+        );
+        assert!(
+            analysis.builtins.contains_key("worker_threads"),
+            "{source} did not include worker_threads: {:?}",
+            analysis.builtins
+        );
+    }
+    let shadowed = MemoryFs::new(&[(
+        "/app/main.js",
+        "function BroadcastChannel() {}\nnew BroadcastChannel();\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.js"), &shadowed).unwrap();
+    assert!(!analysis.global_modules.contains("worker_threads"));
 }
 
 #[test]
@@ -268,6 +323,42 @@ fn selects_repl_with_or_without_the_node_prefix() {
 }
 
 #[test]
+fn node_scheme_only_builtins_resolve_as_packages_without_the_prefix() {
+    for name in ["ffi", "sea", "sqlite", "test"] {
+        let main = format!("require('{name}');\n");
+        let manifest = format!(r#"{{"name":"{name}","main":"index.js"}}"#);
+        let package_dir = format!("/app/node_modules/{name}");
+        let package_json = format!("{package_dir}/package.json");
+        let index = format!("{package_dir}/index.js");
+        let fs = MemoryFs::new(&[
+            ("/app/package.json", "{}"),
+            ("/app/main.js", main.as_str()),
+            (package_json.as_str(), manifest.as_str()),
+            (index.as_str(), "module.exports = 1;\n"),
+        ]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            !analysis.builtins.contains_key(name),
+            "bare {name} was recorded as a builtin: {:?}",
+            analysis.builtins
+        );
+        assert!(
+            analysis.files.contains(&PathBuf::from(&index)),
+            "bare {name} did not resolve to its package: {:?}",
+            analysis.files
+        );
+    }
+
+    let fs = MemoryFs::new(&[("/app/main.js", "require('node:sqlite');\n")]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(
+        analysis.builtins.contains_key("sqlite"),
+        "{:?}",
+        analysis.builtins
+    );
+}
+
+#[test]
 fn bare_unsupported_node_builtins_are_not_reported_as_missing_packages() {
     let fs = MemoryFs::new(&[("/app/main.js", "require('wasi');\n")]);
     let error = analyze(Path::new("/app/main.js"), &fs).unwrap_err();
@@ -293,6 +384,24 @@ fn bare_unsupported_node_builtins_are_not_reported_as_missing_packages() {
         "{:?}",
         analysis.warnings
     );
+}
+
+#[test]
+fn http_common_selects_the_http_capability() {
+    let fs = MemoryFs::new(&[(
+        "/app/main.js",
+        "const common = require('_http_common');\nrequire('node:_http_common');\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(
+        analysis.builtins.contains_key("_http_common"),
+        "{:?}",
+        analysis.builtins
+    );
+    let capabilities = capabilities(&analysis);
+    assert!(capabilities.iter().any(|name| name == "http"));
+    assert!(!capabilities.iter().any(|name| name == "fetch"));
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }
 
 /// Analyze `/app/main.mjs` with a worker that imports a helper.
@@ -432,6 +541,41 @@ fn a_direct_worker_path_is_a_module() {
 }
 
 #[test]
+fn a_destructured_worker_threads_binding_follows_a_static_worker_path() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const { join } = require('path');\nconst { Worker } = require('worker_threads');\nconst toExecute = globalThis.override || join(__dirname, 'lib', 'worker.js');\nnew Worker(toExecute, { workerData: 1 });\n",
+        ),
+        ("/app/lib/worker.js", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .files
+            .iter()
+            .any(|path| path == Path::new("/app/lib/worker.js")),
+        "{analysis:?}"
+    );
+
+    let mutated = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const path = require('path');\nlet { Worker } = require('worker_threads');\nWorker = class {};\nnew Worker(path.join(__dirname, 'worker.js'));\n",
+        ),
+        ("/app/worker.js", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &mutated).unwrap();
+    assert!(
+        analysis
+            .files
+            .iter()
+            .all(|path| path != Path::new("/app/worker.js")),
+        "{analysis:?}"
+    );
+}
+
+#[test]
 fn a_lazy_worker_namespace_wrapper_is_followed() {
     let fs = MemoryFs::new(&[
         (
@@ -536,4 +680,64 @@ fn a_rewritten_importer_url_leaves_no_worker_proof() {
         "import { Worker } from 'node:worker_threads';\nimport { URL } from 'node:url';\nimport { fileURLToPath } from 'node:url';\nconsole.log(fileURLToPath(import.meta.url));\nnew Worker(new URL('./worker.mjs', import.meta.url));\n",
     );
     assert!(worker_followed(&analysis), "{analysis:?}");
+}
+
+#[test]
+fn threads_worker_scripts_join_the_module_graph() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "require('@matrixai/demo');\n"),
+        (
+            "/app/node_modules/@matrixai/demo/package.json",
+            r#"{"name":"@matrixai/demo","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@matrixai/demo/index.js",
+            "module.exports = require('./dist/lib/workers/test-workers.js');\n",
+        ),
+        (
+            "/app/node_modules/@matrixai/demo/dist/lib/workers/test-workers.js",
+            r"const threads_1 = require('threads');
+async function testWorkers() {
+  const pool = threads_1.Pool(() => threads_1.spawn(new threads_1.Worker('./worker')), 1);
+  await pool.completed();
+}
+module.exports = testWorkers;
+",
+        ),
+        (
+            "/app/node_modules/@matrixai/demo/dist/lib/workers/worker.js",
+            r"const worker_1 = require('threads/worker');
+const helper = require('./worker-helper');
+worker_1.expose({ helloWorld() { return helper; } });
+",
+        ),
+        (
+            "/app/node_modules/@matrixai/demo/dist/lib/workers/worker-helper.js",
+            "module.exports = 'Hello Worker!';\n",
+        ),
+        (
+            "/app/node_modules/threads/package.json",
+            r#"{"name":"threads","main":"dist/index.js"}"#,
+        ),
+        (
+            "/app/node_modules/threads/dist/index.js",
+            "exports.Pool = () => ({});\nexports.spawn = () => {};\nexports.Worker = class Worker {};\n",
+        ),
+        (
+            "/app/node_modules/threads/worker.js",
+            "exports.expose = () => {};\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    for path in [
+        "/app/node_modules/@matrixai/demo/dist/lib/workers/worker.js",
+        "/app/node_modules/@matrixai/demo/dist/lib/workers/worker-helper.js",
+    ] {
+        let path = PathBuf::from(path);
+        assert!(
+            analysis.files.contains(&path) && analysis.required.contains(&path),
+            "missing {path:?}: {analysis:?}"
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }

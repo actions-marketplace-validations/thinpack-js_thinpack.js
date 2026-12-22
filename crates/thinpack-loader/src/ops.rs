@@ -36,6 +36,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_require_resolve_paths(),
     op_module_lookup_paths(),
     op_module_global_paths(),
+    op_module_find_path(),
     op_esm_resolve_default(),
     op_esm_load_default(),
     op_esm_format(),
@@ -265,8 +266,7 @@ fn classify_builtin<'a>(builtins: &BuiltinSources, specifier: &'a str) -> Builti
     if specifier.is_empty()
         || specifier.starts_with(['.', '/', '@', '#'])
         || specifier.starts_with("thinpack/")
-        || matches!(specifier, "ffi" | "sea" | "sqlite" | "test")
-        || thinpack_caps::module_of_builtin(specifier).is_none()
+        || thinpack_caps::module_of_specifier(specifier).is_none()
     {
         return Builtin::Absent;
     }
@@ -361,6 +361,32 @@ fn parent_directory(parent: &str) -> PathBuf {
 #[string]
 fn op_module_global_paths() -> String {
     module_global_paths().join("\0")
+}
+
+#[op2]
+#[string]
+fn op_module_find_path(
+    state: Rc<RefCell<OpState>>,
+    #[string] specifier: &str,
+    #[string] directory: &str,
+) -> Result<String, JsErrorBox> {
+    let op_state = state.borrow();
+    let fs = op_state.borrow::<ModuleFs>();
+    let normalized = normalize_packed_specifier(fs, specifier);
+    let directory = search_path(directory);
+    match thinpack_resolve::resolve_from_directory(
+        normalized.as_ref(),
+        &directory,
+        fs,
+        fs.conditions(false),
+    ) {
+        Ok(resolved) => Ok(fs.js_path(&resolved.path)),
+        Err(thinpack_resolve::Error::NotFound) => Ok(String::new()),
+        Err(error) => Err(JsErrorBox::from_err(LoaderError::new(
+            resolve_code(&error),
+            error.message(|path| fs.js_path(path)),
+        ))),
+    }
 }
 
 fn module_global_paths() -> Vec<String> {

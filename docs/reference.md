@@ -183,6 +183,35 @@ Other platform binaries and non-`.node` build artifacts stay out. A statically n
 or the expected prebuild path with no usable addon produces a warning; dynamically computed
 directories stay unanalyzed.
 
+Package manifests that declare runtime assets are followed automatically. Legacy
+`pkg.assets` / `@yao-pkg/pkg` glob patterns are expanded relative to the declaring package
+root (other legacy pkg fields such as `pkg.scripts` are not interpreted). An oclif package's
+`oclif.commands`, `oclif.helpClass`, `oclif.hooks`, and `oclif.plugins` entries carry the
+command modules, custom help, hooks, and plugin packages without `--include`. Explicit asset
+patterns can still pull in files the code never names; use `--allow-missing`/`--without` for
+unwanted optional capabilities.
+
+Literal pino transport targets such as `pino({ transport: { target: 'pino-pretty' } })` or
+`pino.transport({ targets: [{ target: 'pino-pretty' }] })` are packed as module edges even
+though pino resolves them through `createRequire` at run time; a literal target that is not
+installed produces a non-strict warning naming it. A deferred `require` or dynamic `import()`
+of a non-JavaScript file (for example a `.woff2` font inside a function or concise arrow body
+that is not called at startup) is packed as data instead of being parsed as JavaScript. A
+deferred dynamic `import()` gives its target subtree optional reachability, so a missing
+dependency reached only through that lazy import warns instead of failing the pack. A
+dependency that cannot be resolved inside a function body or catch handler only warns,
+matching Node's lazy resolution; top-level missing dependencies still fail the pack.
+
+A bundled non-JavaScript helper file named by a rooted `path.join`/`path.resolve` binding
+(for example node-jq's `path.join(__dirname, '..', 'bin', 'jq')`) is carried as data even when
+another module spawns it. A filesystem `existsSync` probe of a literal suffix beneath a
+module-directory function parameter, such as `@apiscope/collector`'s search for its vendored
+`proto/opentelemetry` tree, includes the matching existing ancestor directory. A computed
+`require.resolve` inside an installed package that declares platform-specific
+`optionalDependencies` matching the pack target includes those packages automatically and
+warns non-strictly. `createRequire` aliases through a `module` namespace follow literal
+module loads, including statically concatenated sources such as `'u' + 'rl'`.
+
 Use the narrowest include paths that cover the files the app loads. An included file appears
 under `/app` at its path relative to the project root. A directory include also packs its other
 files and analyzes their imports. To check that a packed CLI is standalone, copy it and its
@@ -312,10 +341,12 @@ merely pulls `worker_threads` into the closure, such as the `fetch` bundle, does
 A zero-argument same-file class method called as `new Worker(this.getWorkerPath())` is
 followed when its return expression is `new URL` over a template built from
 `import.meta.url`, `path.dirname`/`path.extname`, and stable literal bindings (npkill's
-worker script). A worker script selected by runtime state, or built from a path the
-analyzer cannot evaluate, can leave no static edge to follow; packing then emits no
-warning about it. Add it with `--include`; the file lands at the `/app` path the worker
-opens.
+worker script). A relative literal or rooted path passed to `new threads.Worker('./worker')`
+(or a `Worker` named import from `threads`) joins the module graph, following the caller
+module's directory as `threads` does at run time. A worker script selected by runtime state,
+or built from a path the analyzer cannot evaluate, can leave no static edge to follow;
+packing then emits no warning about it. Add it with `--include`; the file lands at the
+`/app` path the worker opens.
 
 A dependency's `package.json` loaded through `require` is metadata: a missing file is a
 warning, because version checks and feature detection own the failure. The app's own relative
@@ -361,13 +392,16 @@ parser's own diagnostic. The runtime keeps the same check for modules that reach
 
 TypeScript follows the same format rules: `.mts` and `.cts` fix the format, and `.ts` reads the
 package scope like `.js`. Packing strips the types with Node's strip-only pass (the SWC engine
-behind `amaro`), so the executable carries JavaScript and links no TypeScript parser. Only
+behind `amaro`), so the executable carries JavaScript and links no TypeScript parser unless the
+`ts_strip` capability is selected for `module.stripTypeScriptTypes` (a static reference selects it;
+dynamic access can request it with `--with ts_strip`). Only
 erasable syntax is accepted: `enum`, `namespace`, parameter properties, `import x = require()`,
 `export =` and `.tsx` fail at pack time, as they do in Node without
 `--experimental-transform-types`. TypeScript under `node_modules` is not stripped either: Node
 refuses it with `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`, so packing rejects it instead of
 building an artifact that behaves differently. TypeScript outside the payload is not stripped at
-run time unless a `require.extensions` handler compiles it (for example `ts-node`). A declaration
+run time unless a `require.extensions` handler compiles it (for example `ts-node`) or the code
+calls `module.stripTypeScriptTypes` explicitly. A declaration
 file that a packed module names and that sits beside it joins the payload
 as data, so the TypeScript compiler finds its standard library without `--include`.
 
@@ -421,6 +455,8 @@ On demand: `assert`, `async_hooks`, `child_process`, `constants`, `crypto`, `dgr
 `sea`, `sqlite`, `stream`, `string_decoder`, `test`, `tls`, `tty`, `util`, `v8`, `vm`,
 `worker_threads`, `zlib`.
 Subpaths (`fs/promises`, `stream/web`, `path/posix`, `util/types`, …) ship with their module.
+`_http_common` is a compatibility subset of Node.js' private builtin that ships with `http` and
+exposes `_checkIsHttpToken` and `_checkInvalidHeaderChar`.
 
 `http2` and `sqlite` are optional: a package probing for them does not fail the pack. A module
 that was not compiled in throws `ERR_UNKNOWN_BUILTIN_MODULE` on `require`, matching Node.
@@ -578,28 +614,39 @@ limits are:
 - Resolution is lexical (Node's `--preserve-symlinks` semantics): the payload
   records the path a symlink names, so linked package lookups and
   `require.resolve` see the link location. Run Node with `--preserve-symlinks`
-  when comparing a pnpm/workspace layout. Legacy `pkg`/`@yao-pkg/pkg`
-  `package.json` config is not interpreted; assets must be statically traceable
-  from code (including `||`/`??` fallbacks rooted at `__dirname`) or added with
+  when comparing a pnpm/workspace layout. Legacy `pkg.assets` /
+  `@yao-pkg/pkg` asset globs are honored relative to the declaring package root;
+  other legacy pkg fields (such as `pkg.scripts`) are not interpreted. Assets
+  that are not statically traceable (including `||`/`??` fallbacks rooted at
+  `__dirname`) or declared by `pkg.assets` can still be added with
   `--include`/`--asset`.
 - Cross-target packing (`--target`) requires a compatible target link kit; `run` and
   `warm-cache` are host-only, and target-specific native addons or optional dependencies
   must already be present in the host project tree.
 - The artifact's `process.argv` is `[execPath, entryPath, ...args]`, matching
-  Node's `[execPath, scriptPath, ...args]` shape; every argument goes to the
-  app. Node CLI options (`--require`, `--import`, `--loader`) are not runtime
-  flags, and a nested self-execution through `process.execPath` carrying them
-  fails fast ([Compatibility gaps](gaps.md#child-processes)).
+  Node's `[execPath, scriptPath, ...args]` shape. Arguments go to the app except
+  when the first one names an existing JavaScript file: a payload `/app/...`
+  script is executed as the main module, and a self-spawn through
+  `process.execPath` also accepts a host script path (so commander external
+  subcommands and wrapper launchers dispatch to their script). Node CLI options
+  (`--require`, `--import`, `--loader`) are still not runtime flags, and a
+  nested self-execution through `process.execPath` carrying them fails fast
+  ([Compatibility gaps](gaps.md#child-processes)).
 - `child_process` and worker gaps are documented in
   [Compatibility gaps](gaps.md#child-processes): Windows extra stdio slots and
   loopback IPC do not interoperate with native Node peers, advanced IPC uses
   the QuickJS serializer and interoperates only between Thinpack processes,
   handle passing is unsupported, packed executables do not interpret Node CLI
   flags, packed workers resolve relative filenames against the host cwd, and
-  eval workers parse module syntax without `type` as CommonJS.
+  eval workers parse module syntax without `type` as CommonJS. Payload
+  executables referenced directly by absolute `/app/...` path are staged to a
+  private temporary file before spawning, and payload files report executable
+  mode bits so launchers skip `chmod` on the read-only mount; shell command
+  lines are not rewritten.
 - `require.extensions` handlers are invoked for required files (a custom handler
-  replaces the default compile/parse path); `require.main` and `require.cache`
-  are available.
+  replaces the default compile/parse path); `require.main`, `process.mainModule`
+  and `require.cache` are available. `require.cache` contains only file modules,
+  as in Node.
 
 ### Tooling
 

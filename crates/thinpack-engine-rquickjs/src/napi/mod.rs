@@ -380,7 +380,7 @@ mod tests {
     use super::env::{
         CallbackInfo, HandleSlot, NAPI_AUTO_LENGTH, NAPI_INVALID_ARG, NAPI_OK, NapiEnv,
     };
-    use super::functions::{napi_create_function, napi_get_cb_info};
+    use super::functions::{napi_create_function, napi_define_class, napi_get_cb_info};
     use super::objects::{napi_create_object, napi_set_named_property};
     use super::values::{
         napi_create_int32, napi_create_string_utf8, napi_get_global, napi_get_value_int32,
@@ -486,6 +486,83 @@ mod tests {
                 NAPI_OK
             );
             assert_eq!(latin1_len, 2);
+            state.clear();
+        });
+    }
+
+    #[test]
+    fn function_and_class_names_stop_at_a_nul_byte() {
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+            let mut global = ptr::null_mut();
+            assert_eq!(napi_get_global(env, &raw mut global), NAPI_OK);
+
+            let trailing_nul = b"decompress\0";
+            let mut function = ptr::null_mut();
+            assert_eq!(
+                napi_create_function(
+                    env,
+                    trailing_nul.as_ptr().cast(),
+                    trailing_nul.len(),
+                    Some(add_callback),
+                    ptr::null_mut(),
+                    &raw mut function,
+                ),
+                NAPI_OK
+            );
+            assert_eq!(
+                napi_set_named_property(env, global, c"decompress".as_ptr(), function),
+                NAPI_OK
+            );
+            let function_name: String = ctx.eval("decompress.name").expect("read function name");
+            assert_eq!(function_name, "decompress");
+
+            let embedded_nul = b"com\0press";
+            let mut truncated = ptr::null_mut();
+            assert_eq!(
+                napi_create_function(
+                    env,
+                    embedded_nul.as_ptr().cast(),
+                    embedded_nul.len(),
+                    Some(add_callback),
+                    ptr::null_mut(),
+                    &raw mut truncated,
+                ),
+                NAPI_OK
+            );
+            assert_eq!(
+                napi_set_named_property(env, global, c"truncated".as_ptr(), truncated),
+                NAPI_OK
+            );
+            let truncated_name: String = ctx.eval("truncated.name").expect("read truncated name");
+            assert_eq!(truncated_name, "com");
+
+            let class_name = b"Widget\0";
+            let mut class = ptr::null_mut();
+            assert_eq!(
+                napi_define_class(
+                    env,
+                    class_name.as_ptr().cast(),
+                    class_name.len(),
+                    Some(add_callback),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null(),
+                    &raw mut class,
+                ),
+                NAPI_OK
+            );
+            assert_eq!(
+                napi_set_named_property(env, global, c"Widget".as_ptr(), class),
+                NAPI_OK
+            );
+            let evaluated_class: String = ctx.eval("Widget.name").expect("read class name");
+            assert_eq!(evaluated_class, "Widget");
             state.clear();
         });
     }
@@ -1759,6 +1836,78 @@ mod tests {
             assert_eq!(finalized.load(Ordering::Relaxed), 1);
             assert_eq!(first.load(Ordering::Relaxed), 1);
             assert_eq!(second.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn external_finalizer_can_release_reference_to_itself_during_teardown() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+        use super::env::{
+            NAPI_OK, NapiEnv, RefSlot, napi_close_handle_scope, napi_open_handle_scope,
+        };
+        use super::external::napi_create_external;
+        use super::wrap::{napi_create_reference, napi_delete_reference};
+
+        struct FinalizerData {
+            reference: *mut RefSlot,
+            calls: AtomicUsize,
+            status: AtomicI32,
+        }
+
+        unsafe extern "C" fn finalize_self_reference(
+            env: *mut NapiEnv,
+            data: *mut c_void,
+            _hint: *mut c_void,
+        ) {
+            let data = unsafe { &*data.cast::<FinalizerData>() };
+            data.calls.fetch_add(1, Ordering::Relaxed);
+            let status = napi_delete_reference(env, data.reference);
+            data.status.store(status, Ordering::Relaxed);
+        }
+
+        let runtime = rquickjs::Runtime::new().expect("QuickJS runtime");
+        let context = rquickjs::Context::full(&runtime).expect("QuickJS context");
+        context.with(|ctx| {
+            let mut state = NativeAddonState::default();
+            let env = state
+                .create_env(&ctx, "/app/test.node")
+                .expect("Node-API environment");
+            let data = Box::into_raw(Box::new(FinalizerData {
+                reference: ptr::null_mut(),
+                calls: AtomicUsize::new(0),
+                status: AtomicI32::new(-1),
+            }));
+            let mut scope = ptr::null_mut();
+            assert_eq!(napi_open_handle_scope(env, &raw mut scope), NAPI_OK);
+            let mut external = ptr::null_mut();
+            assert_eq!(
+                napi_create_external(
+                    env,
+                    data.cast(),
+                    Some(finalize_self_reference),
+                    ptr::null_mut(),
+                    &raw mut external,
+                ),
+                NAPI_OK
+            );
+            let mut reference = ptr::null_mut();
+            assert_eq!(
+                napi_create_reference(env, external, 1, &raw mut reference),
+                NAPI_OK
+            );
+            unsafe {
+                (*data).reference = reference;
+            }
+            // Drop the creation handle so the reference is the only owner of the
+            // external value when teardown runs its finalizer.
+            assert_eq!(napi_close_handle_scope(env, scope), NAPI_OK);
+
+            state.clear();
+            let data = unsafe { Box::from_raw(data) };
+            assert_eq!(data.status.load(Ordering::Relaxed), NAPI_OK);
+            assert_eq!(data.calls.load(Ordering::Relaxed), 1);
         });
     }
 

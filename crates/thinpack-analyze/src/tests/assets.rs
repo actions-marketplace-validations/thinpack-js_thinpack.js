@@ -1338,6 +1338,116 @@ fn a_computed_module_load_records_its_candidate_directory() {
 }
 
 #[test]
+fn a_concat_computed_module_load_records_a_sibling_directory() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/gluegun/package.json",
+            r#"{"name":"gluegun","main":"build/index.js"}"#,
+        ),
+        (
+            "/app/node_modules/gluegun/build/runtime/runtime.js",
+            "const extension = process.argv[2];\n\
+             module.exports = require(\"../core-extensions/\".concat(extension, \"-extension\"));\n",
+        ),
+        (
+            "/app/node_modules/gluegun/build/core-extensions/meta-extension.js",
+            "module.exports = {};\n",
+        ),
+        (
+            "/app/node_modules/gluegun/build/core-extensions/http-extension.js",
+            "module.exports = {};\n",
+        ),
+        (
+            "/app/node_modules/gluegun/build/core-extensions/README.md",
+            "not a module\n",
+        ),
+    ]);
+    let entry = Path::new("/app/node_modules/gluegun/build/runtime/runtime.js");
+    let analysis = analyze_roots_with_directories(
+        entry,
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    let directory = Path::new("/app/node_modules/gluegun/build/core-extensions");
+    let filter = &analysis.static_dirs[directory];
+    assert!(filter.accepts(&directory.join("meta-extension.js")));
+    assert!(!filter.accepts(&directory.join("README.md")));
+    for path in [
+        "/app/node_modules/gluegun/build/core-extensions/meta-extension.js",
+        "/app/node_modules/gluegun/build/core-extensions/http-extension.js",
+    ] {
+        assert!(
+            analysis.files.contains(&PathBuf::from(path)),
+            "{path} was not packed: {:?}",
+            analysis.files
+        );
+    }
+    assert!(!analysis.files.contains(&PathBuf::from(
+        "/app/node_modules/gluegun/build/core-extensions/README.md"
+    )));
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn esm_file_url_package_root_data_assets_are_included() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/@scope/pkg/package.json",
+            r#"{"name":"@scope/pkg","type":"module"}"#,
+        ),
+        (
+            "/app/node_modules/@scope/pkg/bin/cli.js",
+            "import { read } from '../lib/data.js';\nconsole.log(read());\n",
+        ),
+        (
+            "/app/node_modules/@scope/pkg/lib/data.js",
+            "import fs from 'node:fs';\n\
+             import path from 'node:path';\n\
+             import { fileURLToPath } from 'node:url';\n\
+             const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');\n\
+             export function read() {\n\
+               return fs.readFileSync(path.join(root, 'data', 'table.csv'), 'utf8');\n\
+             }\n",
+        ),
+        ("/app/node_modules/@scope/pkg/data/table.csv", "a,b\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/node_modules/@scope/pkg/bin/cli.js"), &fs).unwrap();
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/node_modules/@scope/pkg/data/table.csv")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn esm_file_url_package_root_assets_require_a_stable_import_meta_url() {
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"name":"app","type":"module"}"#),
+        (
+            "/app/lib/data.js",
+            "import fs from 'node:fs';\n\
+             import path from 'node:path';\n\
+             import { fileURLToPath } from 'node:url';\n\
+             import.meta.url = '/app/other.js';\n\
+             const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');\n\
+             export function read() {\n\
+               return fs.readFileSync(path.join(root, 'data', 'table.csv'), 'utf8');\n\
+             }\n",
+        ),
+        ("/app/data/table.csv", "a,b\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/lib/data.js"), &fs).unwrap();
+    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
+}
+
+#[test]
 fn direct_eval_keeps_a_computed_manifest_dynamic() {
     let fs = MemoryFs::new(&[
         (
@@ -1903,4 +2013,694 @@ fn file_url_to_path_assets_include_package_configs() {
             .data_files
             .contains(Path::new("/app/node_modules/pkg/lib/options.js"))
     );
+}
+
+#[test]
+fn computed_font_path_records_the_font_directory() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const loadFontSync = require('figlet');\nmodule.exports = loadFontSync('Standard');\n",
+        ),
+        (
+            "/app/node_modules/figlet/package.json",
+            r#"{"name":"figlet","main":"./lib/node-figlet.js"}"#,
+        ),
+        (
+            "/app/node_modules/figlet/lib/node-figlet.js",
+            "const fs = require('fs');\n\
+             const path = require('path');\n\
+             const fontDir = path.join(__dirname, '/../fonts/');\n\
+             module.exports = function loadFontSync(name) {\n\
+               return fs.readFileSync(path.join(fontDir, name + '.flf'), 'utf8');\n\
+             };\n",
+        ),
+        ("/app/node_modules/figlet/fonts/Standard.flf", "flf\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let filter = analysis
+        .static_dirs
+        .get(Path::new("/app/node_modules/figlet/fonts"))
+        .unwrap_or_else(|| panic!("missing font directory: {:?}", analysis.static_dirs));
+    assert!(filter.is_enumerated());
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn computed_font_path_with_a_static_module_dirname_condition_records_fonts() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "module.exports = require('figlet');\n"),
+        (
+            "/app/node_modules/figlet/package.json",
+            r#"{"name":"figlet","main":"./dist/node-figlet.cjs"}"#,
+        ),
+        (
+            "/app/node_modules/figlet/dist/node-figlet.cjs",
+            r"const fs = require('fs');
+const path = require('path');
+const url = require('url');
+const moduleDirname = {}.url ? path.dirname((0, url.fileURLToPath)({}.url)) : __dirname;
+const fontPath = path.join(moduleDirname, '/../fonts/');
+const nodeFiglet = { defaults(options) { return options || { fontPath: './fonts' }; } };
+nodeFiglet.defaults({ fontPath });
+module.exports = function loadFontSync(name) {
+  return fs.readFileSync(path.join(nodeFiglet.defaults().fontPath, name + '.flf'), 'utf8');
+};
+",
+        ),
+        ("/app/node_modules/figlet/fonts/Standard.flf", "flf\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .static_dirs
+            .contains_key(Path::new("/app/node_modules/figlet/fonts")),
+        "{:?}",
+        analysis.static_dirs
+    );
+}
+
+#[test]
+fn computed_template_directory_scan_records_the_root_directory() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "module.exports = require('@jakzo/aoc');\n"),
+        (
+            "/app/node_modules/@jakzo/aoc/package.json",
+            r#"{"name":"@jakzo/aoc","main":"dist/index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@jakzo/aoc/dist/templates.js",
+            r#"const __importDefault = (mod) => mod && mod.__esModule ? mod : { default: mod };
+const fs_1 = __importDefault(require("fs"));
+const path_1 = __importDefault(require("path"));
+exports.builtinTemplates = Object.assign({}, ...["assembly-x86-mac", "c"].map((name) => {
+    const templatePath = path_1.default.join(__dirname, "..", "templates", name);
+    return { [name]: { path: templatePath, files: fs_1.default.readdirSync(templatePath) } };
+}));
+"#,
+        ),
+        (
+            "/app/node_modules/@jakzo/aoc/dist/index.js",
+            "module.exports = require('./templates.js');\n",
+        ),
+        (
+            "/app/node_modules/@jakzo/aoc/templates/assembly-x86-mac/wip.asm",
+            "nasm\n",
+        ),
+        (
+            "/app/node_modules/@jakzo/aoc/templates/c/wip.c",
+            "int main;\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let filter = analysis
+        .static_dirs
+        .get(Path::new("/app/node_modules/@jakzo/aoc/templates"))
+        .unwrap_or_else(|| panic!("missing template directory: {:?}", analysis.static_dirs));
+    assert!(filter.is_enumerated());
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn computed_directory_scan_through_nested_helper_falls_back_to_package_runtime() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const serve = require('hfs');\nserve('/frontend/');\n",
+        ),
+        (
+            "/app/node_modules/hfs/package.json",
+            r#"{"name":"hfs","main":"src/index.js"}"#,
+        ),
+        (
+            "/app/node_modules/hfs/src/index.js",
+            r"const path = require('path');
+const promises = require('fs/promises');
+module.exports = function serveGuiFiles(uri) {
+    const folder = (process.env.DEV ? 'dist/' : '') + uri.slice(2, -1);
+    const root = (0, path.join)(__dirname, '..', folder);
+    prewarmGuiAssets(root).catch(() => {});
+    async function prewarmGuiAssets(dir) {
+        for (const entry of await (0, promises.readdir)(dir, { withFileTypes: true })) {
+            const fullPath = (0, path.join)(dir, entry.name);
+            if (entry.isDirectory()) {
+                await prewarmGuiAssets(fullPath);
+                continue;
+            }
+        }
+    }
+};
+",
+        ),
+        ("/app/node_modules/hfs/admin/index.html", "<html></html>\n"),
+        (
+            "/app/node_modules/hfs/frontend/index.html",
+            "<html></html>\n",
+        ),
+        (
+            "/app/node_modules/hfs/tests/skip.cjs",
+            "module.exports = 1;\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let root = PathBuf::from("/app/node_modules/hfs");
+    let filter = analysis
+        .static_dirs
+        .get(&root)
+        .unwrap_or_else(|| panic!("missing package fallback: {:?}", analysis.static_dirs));
+    assert!(filter.is_runtime_package());
+    assert!(filter.accepts_runtime_entry(&root, &root.join("admin/index.html"), false));
+    assert!(!filter.accepts_runtime_entry(&root, &root.join("tests/skip.cjs"), false));
+    assert!(
+        analysis.warnings.iter().any(|warning| {
+            warning.strict
+                && warning.message.contains("computed asset directory")
+                && warning
+                    .message
+                    .contains("including the runtime files of package")
+        }),
+        "{:?}",
+        analysis.warnings
+    );
+}
+
+#[test]
+fn package_manifest_assets_include_globbed_runtime_trees() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/parley-deck-skill/package.json",
+            r#"{
+                "name": "parley-deck-skill",
+                "main": "bin/parley-deck-skill.js",
+                "pkg": {
+                    "assets": [
+                        "skills/parley-deck/SKILL.md",
+                        "skills/**/*",
+                        "plugin.json",
+                        "gemini-extension.json"
+                    ]
+                }
+            }"#,
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/bin/parley-deck-skill.js",
+            "require('../lib/installer');\n",
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/lib/installer.js",
+            "module.exports = () => 'installed';\n",
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/skills/parley-deck/SKILL.md",
+            "# skill\n",
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/skills/parley-deck/agents/manifest.yaml",
+            "skills: []\n",
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/skills/parley-extra/SKILL.md",
+            "# addon\n",
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/plugin.json",
+            "{\"name\":\"parley\"}\n",
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/gemini-extension.json",
+            "{\"name\":\"parley\"}\n",
+        ),
+        (
+            "/app/node_modules/parley-deck-skill/unlisted.txt",
+            "not declared\n",
+        ),
+    ]);
+    let analysis = analyze(
+        Path::new("/app/node_modules/parley-deck-skill/bin/parley-deck-skill.js"),
+        &fs,
+    )
+    .unwrap();
+    for expected in [
+        "/app/node_modules/parley-deck-skill/skills/parley-deck/SKILL.md",
+        "/app/node_modules/parley-deck-skill/skills/parley-deck/agents/manifest.yaml",
+        "/app/node_modules/parley-deck-skill/skills/parley-extra/SKILL.md",
+        "/app/node_modules/parley-deck-skill/plugin.json",
+        "/app/node_modules/parley-deck-skill/gemini-extension.json",
+    ] {
+        assert!(
+            analysis.data_files.contains(Path::new(expected)),
+            "missing {expected}: {:?}",
+            analysis.data_files
+        );
+    }
+    assert!(!analysis.data_files.contains(Path::new(
+        "/app/node_modules/parley-deck-skill/unlisted.txt"
+    )));
+}
+
+#[test]
+fn package_manifest_assets_keep_single_segment_globs_bounded() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/@diva.exchange/explorer/package.json",
+            r#"{
+                "name": "@diva.exchange/explorer",
+                "main": "dist/main.js",
+                "pkg": {"assets": ["static/**/*", "view/*"]}
+            }"#,
+        ),
+        (
+            "/app/node_modules/@diva.exchange/explorer/dist/main.js",
+            "module.exports = 'server';\n",
+        ),
+        (
+            "/app/node_modules/@diva.exchange/explorer/static/version",
+            "3.4.4-0.34.1\n",
+        ),
+        (
+            "/app/node_modules/@diva.exchange/explorer/static/media/logo.png",
+            "png\n",
+        ),
+        (
+            "/app/node_modules/@diva.exchange/explorer/view/about.pug",
+            "p about\n",
+        ),
+        (
+            "/app/node_modules/@diva.exchange/explorer/view/nested/extra.pug",
+            "p extra\n",
+        ),
+        (
+            "/app/node_modules/@diva.exchange/explorer/other.txt",
+            "other\n",
+        ),
+    ]);
+    let analysis = analyze(
+        Path::new("/app/node_modules/@diva.exchange/explorer/dist/main.js"),
+        &fs,
+    )
+    .unwrap();
+    for expected in [
+        "/app/node_modules/@diva.exchange/explorer/static/version",
+        "/app/node_modules/@diva.exchange/explorer/static/media/logo.png",
+        "/app/node_modules/@diva.exchange/explorer/view/about.pug",
+    ] {
+        assert!(
+            analysis.data_files.contains(Path::new(expected)),
+            "missing {expected}: {:?}",
+            analysis.data_files
+        );
+    }
+    for excluded in [
+        "/app/node_modules/@diva.exchange/explorer/view/nested/extra.pug",
+        "/app/node_modules/@diva.exchange/explorer/other.txt",
+    ] {
+        assert!(
+            !analysis.data_files.contains(Path::new(excluded)),
+            "unexpected {excluded}: {:?}",
+            analysis.data_files
+        );
+    }
+}
+
+#[test]
+fn a_package_root_member_path_is_followed_for_assets() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/diva-explorer/package.json",
+            r#"{"name":"diva-explorer","main":"dist/main.js"}"#,
+        ),
+        (
+            "/app/node_modules/diva-explorer/dist/main.js",
+            "module.exports = new (require('./config').Config)();\n",
+        ),
+        (
+            "/app/node_modules/diva-explorer/dist/config.js",
+            "const fs = require('fs');\nconst path = require('path');\nclass Config {\n  constructor() {\n    this.path_app = path.join(__dirname, '/../');\n    this.version = fs.readFileSync(path.join(this.path_app, '/static/version')).toString();\n  }\n}\nmodule.exports = { Config };\n",
+        ),
+        (
+            "/app/node_modules/diva-explorer/static/version",
+            "3.4.4-0.34.1\n",
+        ),
+    ]);
+    let analysis = analyze(
+        Path::new("/app/node_modules/diva-explorer/dist/main.js"),
+        &fs,
+    )
+    .unwrap();
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/node_modules/diva-explorer/static/version")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn figlet_namespace_interop_alias_includes_every_font() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "module.exports = require('figlet');\n"),
+        (
+            "/app/node_modules/figlet/package.json",
+            r#"{"name":"figlet","main":"./dist/node-figlet.cjs"}"#,
+        ),
+        (
+            "/app/node_modules/figlet/dist/node-figlet.cjs",
+            r#"var __toESM = (mod, isNodeMode, target) => mod;
+let fs = require("fs");
+fs = __toESM(fs, 1);
+let path = require("path");
+path = __toESM(path, 1);
+let url = require("url");
+var moduleDirname = {}.url ? path.dirname((0, url.fileURLToPath)({}.url)) : __dirname;
+var fontPath = path.join(moduleDirname, "/../fonts/");
+var nodeFiglet = { defaults(options) { return options || { fontPath: './fonts' }; } };
+nodeFiglet.defaults({ fontPath });
+nodeFiglet.loadFontSync = function(font) {
+  return fs.readFileSync(path.join(nodeFiglet.defaults().fontPath, font + ".flf"), "utf8");
+};
+nodeFiglet.fontsSync = function() {
+  return fs.readdirSync(nodeFiglet.defaults().fontPath);
+};
+module.exports = nodeFiglet;
+"#,
+        ),
+        (
+            "/app/node_modules/figlet/fonts/Standard.flf",
+            "flf standard\n",
+        ),
+        ("/app/node_modules/figlet/fonts/Ghost.flf", "flf ghost\n"),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.cjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    let filter = analysis
+        .static_dirs
+        .get(Path::new("/app/node_modules/figlet/fonts"))
+        .unwrap_or_else(|| panic!("missing font directory: {:?}", analysis.static_dirs));
+    assert!(filter.is_enumerated());
+    for font in ["Standard.flf", "Ghost.flf"] {
+        assert!(
+            analysis.data_files.contains(&PathBuf::from(format!(
+                "/app/node_modules/figlet/fonts/{font}"
+            ))),
+            "missing {font}: {:?}",
+            analysis.data_files
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn fs_probe_finds_vendored_proto_tree_in_a_package_ancestor() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.mjs", "import '@apiscope/collector';\n"),
+        (
+            "/app/node_modules/@apiscope/collector/package.json",
+            r#"{"name":"@apiscope/collector","type":"module","main":"dist/index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@apiscope/collector/dist/index.js",
+            r"import { dirname, join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+function findProtoRootDirectory(startDirectory) {
+  let candidate = startDirectory;
+  for (let depth = 0; depth < 6; depth += 1) {
+    const protoCandidate = join(candidate, 'proto');
+    if (existsSync(join(protoCandidate, 'opentelemetry'))) return protoCandidate;
+    const parent = dirname(candidate);
+    if (parent === candidate) break;
+    candidate = parent;
+  }
+  throw new Error('unable to locate the vendored otlp proto directory');
+}
+const protoRootDirectory = findProtoRootDirectory(dirname(fileURLToPath(import.meta.url)));
+export function loadTrace() {
+  return readFileSync(join(protoRootDirectory, 'opentelemetry', 'proto', 'trace', 'v1', 'trace.proto'), 'utf8');
+}
+",
+        ),
+        (
+            "/app/node_modules/@apiscope/collector/proto/opentelemetry/proto/collector/trace/v1/trace_service.proto",
+            "service TraceService {}\n",
+        ),
+        (
+            "/app/node_modules/@apiscope/collector/proto/opentelemetry/proto/trace/v1/trace.proto",
+            "message Span {}\n",
+        ),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.mjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    let proto_dir = Path::new("/app/node_modules/@apiscope/collector/proto/opentelemetry");
+    let filter = analysis
+        .static_dirs
+        .get(proto_dir)
+        .unwrap_or_else(|| panic!("missing proto directory: {:?}", analysis.static_dirs));
+    assert!(filter.is_enumerated());
+    for proto in [
+        "/app/node_modules/@apiscope/collector/proto/opentelemetry/proto/collector/trace/v1/trace_service.proto",
+        "/app/node_modules/@apiscope/collector/proto/opentelemetry/proto/trace/v1/trace.proto",
+    ] {
+        assert!(
+            analysis.data_files.contains(Path::new(proto)),
+            "missing {proto}: {:?}",
+            analysis.data_files
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "fixture exercises the complete UMD/candidate loop probe layout in one analysis"
+)]
+fn fs_probe_finds_candidate_loop_migration_and_registry_assets() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import { registry } from '@scope/tool/dist/cli/index.mjs';\nconsole.log(registry);\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/package.json",
+            r#"{"name":"@scope/tool","type":"module","main":"dist/cli/index.mjs"}"#,
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/cli/index.mjs",
+            r#"import { existsSync } from 'node:fs';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+function resolveMigrationsDir() {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "../db/migrations"),
+    resolve(here, "../../src/db/migrations"),
+    resolve(process.cwd(), "src/db/migrations"),
+    resolve(process.cwd(), "dist/db/migrations")
+  ];
+  for (const c of candidates) {
+    if (existsSync(resolve(c, "meta", "_journal.json"))) return c;
+  }
+  throw new Error("missing migrations");
+}
+function resolveBundledRegistryPath() {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "..", "..", "..", "registry", "agents.json"),
+    resolve(here, "..", "..", "registry", "agents.json"),
+    resolve(here, "..", "registry", "agents.json"),
+    resolve(process.cwd(), "registry", "agents.json")
+  ];
+  for (const c of candidates) if (existsSync(c)) return c;
+  return null;
+}
+function resolveBundledTemplatePath(projectRootRelative) {
+  const registryPath = resolveBundledRegistryPath();
+  if (!registryPath) return null;
+  const registryRoot = registryPath.replace(/agents\.json$/, "");
+  const candidate = resolve(registryRoot, "..", projectRootRelative);
+  return existsSync(candidate) ? candidate : null;
+}
+export const migrations = resolveMigrationsDir();
+export const registry = resolveBundledRegistryPath();
+export const template = resolveBundledTemplatePath("registry/templates/openclaw.json");
+"#,
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/db/migrations/meta/_journal.json",
+            r#"{"version":"7","entries":[]}"#,
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/db/migrations/meta/0000_snapshot.json",
+            "{}\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/db/migrations/0000_init.sql",
+            "create table agents (id text);\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/registry/agents.json",
+            r#"{"agents":[]}"#,
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/registry/providers.json",
+            r#"{"providers":[]}"#,
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/registry/services.json",
+            r#"{"services":[]}"#,
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/registry/snippets/hermes.yaml",
+            "mcp: {}\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/registry/templates/openclaw.json",
+            "{}\n",
+        ),
+        (
+            "/app/node_modules/@scope/tool/dist/unrelated/other.txt",
+            "not probed\n",
+        ),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/main.mjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    for directory in [
+        "/app/node_modules/@scope/tool/dist/db/migrations",
+        "/app/node_modules/@scope/tool/dist/registry",
+    ] {
+        let filter = analysis
+            .static_dirs
+            .get(Path::new(directory))
+            .unwrap_or_else(|| panic!("missing {directory}: {:?}", analysis.static_dirs));
+        assert!(filter.is_enumerated());
+    }
+    for asset in [
+        "/app/node_modules/@scope/tool/dist/db/migrations/meta/_journal.json",
+        "/app/node_modules/@scope/tool/dist/db/migrations/meta/0000_snapshot.json",
+        "/app/node_modules/@scope/tool/dist/db/migrations/0000_init.sql",
+        "/app/node_modules/@scope/tool/dist/registry/agents.json",
+        "/app/node_modules/@scope/tool/dist/registry/providers.json",
+        "/app/node_modules/@scope/tool/dist/registry/services.json",
+        "/app/node_modules/@scope/tool/dist/registry/snippets/hermes.yaml",
+        "/app/node_modules/@scope/tool/dist/registry/templates/openclaw.json",
+    ] {
+        assert!(
+            analysis.data_files.contains(Path::new(asset)),
+            "missing {asset}: {:?}",
+            analysis.data_files
+        );
+    }
+    assert!(
+        !analysis.data_files.contains(Path::new(
+            "/app/node_modules/@scope/tool/dist/unrelated/other.txt"
+        )),
+        "unrelated package file included: {:?}",
+        analysis.data_files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn a_looped_fs_probe_does_not_include_its_package_root() {
+    let fs = MemoryFs::new(&[
+        ("/app/main.cjs", "module.exports = require('widget');\n"),
+        (
+            "/app/node_modules/widget/package.json",
+            r#"{"name":"widget","main":"bin/index.cjs"}"#,
+        ),
+        (
+            "/app/node_modules/widget/bin/index.cjs",
+            "const { existsSync } = require('node:fs');\n\
+             const { join, resolve } = require('node:path');\n\
+             const candidates = [resolve(__dirname, '..')];\n\
+             for (const c of candidates) {\n\
+               if (existsSync(join(c, 'index.cjs'))) module.exports = require('../../root-entry.cjs');\n\
+             }\n",
+        ),
+        (
+            "/app/node_modules/widget/index.cjs",
+            "module.exports = 1;\n",
+        ),
+        ("/app/root-entry.cjs", "module.exports = 2;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        !analysis
+            .static_dirs
+            .contains_key(Path::new("/app/node_modules/widget")),
+        "{:?}",
+        analysis.static_dirs
+    );
+}
+
+#[test]
+fn a_bundled_helper_binary_built_from_dirname_is_packed_as_data() {
+    let mut fs = MemoryFs::new(&[
+        ("/app/main.cjs", "module.exports = require('node-jq');\n"),
+        (
+            "/app/node_modules/node-jq/package.json",
+            r#"{"name":"node-jq","main":"lib/jq.js"}"#,
+        ),
+        (
+            "/app/node_modules/node-jq/lib/command.js",
+            r#"function _interop_require_wildcard(obj, nodeInterop) { return obj; }
+const _nodepath = _interop_require_wildcard(require("node:path"), 1);
+const JQ_PATH = process.env.JQ_PATH ?? process.env.npm_config_jq_path ?? _nodepath.join(__dirname, '..', 'bin', 'jq');
+const commandFactory = () => ({ command: JQ_PATH, args: [] });
+module.exports = { commandFactory };
+"#,
+        ),
+        (
+            "/app/node_modules/node-jq/lib/exec.js",
+            r#"const cp = require("node:child_process");
+module.exports = (command, args) => cp.spawn(command, args);
+"#,
+        ),
+        (
+            "/app/node_modules/node-jq/lib/jq.js",
+            r"const { commandFactory } = require('./command');
+const exec = require('./exec');
+module.exports = () => {
+  const { command } = commandFactory();
+  return exec(command, []);
+};
+",
+        ),
+    ]);
+    fs.insert_bytes(
+        "/app/node_modules/node-jq/bin/jq",
+        &[0x7f, b'E', b'L', b'F', 0, 1, 2],
+    );
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/node_modules/node-jq/bin/jq")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }

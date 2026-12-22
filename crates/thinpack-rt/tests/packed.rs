@@ -4,8 +4,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,7 @@ const STARTUP_MARKER: &str = "startup complete";
 const BYTECODE_CACHE_TEST_NAME: &str = "packed::bytecode-cache-env";
 const PROCESS_ARGV_TEST_NAME: &str = "packed::process-argv";
 const SELF_EXEC_GUARD_TEST_NAME: &str = "packed::self-exec-guard";
+const SELF_SCRIPT_TEST_NAME: &str = "packed::self-spawn-script";
 const SELF_EXEC_GUARD_ERROR: &[&str] = &["nested self-re-exec", "Node CLI options"];
 
 struct PackedTest {
@@ -153,6 +154,72 @@ assert.throws(() => new RegExp('[--]', 'v'), SyntaxError);
         error: None,
     },
     PackedTest {
+        name: "packed::regexp-legacy-statics",
+        directory: "regexp-legacy-statics",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r#"
+const assert = require('node:assert/strict');
+
+assert.equal(RegExp.input, '');
+assert.equal(RegExp.$1, '');
+
+const match = '--config'.match(/^\-+(.+)$/);
+assert.ok(match);
+assert.equal(RegExp.$1, 'config');
+assert.equal(RegExp.$2, '');
+assert.equal(RegExp.$9, '');
+assert.equal(RegExp.input, '--config');
+assert.equal(RegExp.$_, '--config');
+assert.equal(RegExp.lastMatch, '--config');
+assert.equal(RegExp['$&'], '--config');
+assert.equal(RegExp.lastParen, 'config');
+assert.equal(RegExp['$+'], 'config');
+assert.equal(RegExp.leftContext, '');
+assert.equal(RegExp['$`'], '');
+assert.equal(RegExp.rightContext, '');
+assert.equal(RegExp["$'"], '');
+
+/(a)(b)?/.exec('xa');
+assert.equal(RegExp.$1, 'a');
+assert.equal(RegExp.$2, '');
+assert.equal(RegExp.lastParen, '');
+assert.equal(RegExp.leftContext, 'x');
+assert.equal(RegExp.rightContext, '');
+
+/(z)/.exec('abc');
+assert.equal(RegExp.input, 'xa');
+assert.equal(RegExp.$1, 'a');
+
+'a1b2'.replace(/(\d)/g, 'x');
+assert.equal(RegExp.input, 'a1b2');
+assert.equal(RegExp.lastMatch, '2');
+assert.equal(RegExp.$1, '2');
+assert.equal(RegExp.leftContext, 'a1b');
+assert.equal(RegExp.rightContext, '');
+
+'xa'.split(/(a)/);
+assert.equal(RegExp.input, 'xa');
+assert.equal(RegExp.$1, 'a');
+assert.equal(RegExp.leftContext, 'x');
+assert.equal(RegExp.rightContext, '');
+
+RegExp.input = 'manual';
+assert.equal(RegExp.input, 'manual');
+assert.equal(RegExp.$_, 'manual');
+assert.equal(RegExp.lastMatch, 'a');
+assert.equal(RegExp.leftContext, 'x');
+RegExp.$_ = 42;
+assert.equal(RegExp.input, '42');
+RegExp.$1 = 'ignored';
+assert.equal(RegExp.$1, 'a');
+"#,
+        )],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::stat-mode-birthtime",
         directory: "stat-mode-birthtime",
         entry: "/app/main.js",
@@ -167,11 +234,12 @@ const fileStats = fs.statSync('/app/main.js');
 assert.deepEqual(
   {
     directoryMode: directoryStats.mode,
+    fileMode: fileStats.mode,
     birthtimeValid:
       fileStats.birthtime instanceof Date &&
       !Number.isNaN(fileStats.birthtime.getTime()),
   },
-  { directoryMode: 0o40755, birthtimeValid: true },
+  { directoryMode: 0o40755, fileMode: 0o100755, birthtimeValid: true },
 );
 ",
         )],
@@ -1116,6 +1184,118 @@ export default 'esm-default';
         error: None,
     },
     PackedTest {
+        name: "packed::callsite-capture-stack",
+        directory: "callsite-capture-stack",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+const {
+  captureCallSites,
+  captureSkippingInner,
+  captureStringStack,
+  getCallerFile,
+} = require('./lib/bindings.js');
+
+// bindings@1.5.0 reads st[i].getFileName() with Error.captureStackTrace and
+// assumes the top frame is the current script rather than a null native frame
+// from the runtime's captureStackTrace wrapper.
+const frames = captureCallSites();
+assert.equal(frames[0].getFileName(), '/app/lib/bindings.js');
+assert.equal(frames[0].getFunctionName(), 'captureCallSites');
+assert.equal(frames[0].isNative(), false);
+assert.equal(frames.some((frame) => frame.getFileName() === 'eval_script'), false);
+assert.equal(getCallerFile(), '/app/main.js');
+
+const skipped = captureSkippingInner();
+assert.equal(skipped[0].getFileName(), '/app/lib/bindings.js');
+assert.equal(skipped[0].getFunctionName(), 'captureSkippingInner');
+
+const stringStack = captureStringStack();
+assert.equal(stringStack.startsWith('Error\n'), true);
+assert.equal(stringStack.includes('eval_script'), false);
+assert.equal(stringStack.includes('/app/lib/bindings.js'), true);
+console.log('callsite capture stack ok');
+",
+            ),
+            (
+                "/app/lib/bindings.js",
+                r"
+function captureCallSites() {
+  const dummy = {};
+  const previous = Error.prepareStackTrace;
+  Error.prepareStackTrace = (_, frames) => frames;
+  try {
+    Error.captureStackTrace(dummy);
+    return dummy.stack;
+  } finally {
+    Error.prepareStackTrace = previous;
+  }
+}
+exports.captureCallSites = captureCallSites;
+
+// Mirrors bindings@1.5.0 getFileName(): walk past frames from the same file
+// and return the first caller from another module.
+function getFileName() {
+  let fileName;
+  const dummy = {};
+  const previous = Error.prepareStackTrace;
+  const previousLimit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 10;
+  Error.prepareStackTrace = function (_, frames) {
+    for (let index = 0; index < frames.length; index++) {
+      fileName = frames[index].getFileName();
+      if (fileName !== __filename) return;
+    }
+  };
+  try {
+    Error.captureStackTrace(dummy);
+    void dummy.stack;
+  } finally {
+    Error.prepareStackTrace = previous;
+    Error.stackTraceLimit = previousLimit;
+  }
+  return fileName;
+}
+
+function innerBindingCaller() {
+  return getFileName();
+}
+exports.getCallerFile = function getCallerFile() {
+  return innerBindingCaller();
+};
+
+function captureSkipping(target) {
+  Error.captureStackTrace(target, captureSkipping);
+}
+function captureSkippingInner() {
+  const dummy = {};
+  const previous = Error.prepareStackTrace;
+  Error.prepareStackTrace = (_, frames) => frames;
+  try {
+    captureSkipping(dummy);
+    return dummy.stack;
+  } finally {
+    Error.prepareStackTrace = previous;
+  }
+}
+exports.captureSkippingInner = captureSkippingInner;
+
+function captureStringStack() {
+  const dummy = {};
+  Error.captureStackTrace(dummy);
+  return dummy.stack;
+}
+exports.captureStringStack = captureStringStack;
+",
+            ),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::esm-link-error",
         directory: "esm-link-error",
         entry: "/app/main.mjs",
@@ -1655,6 +1835,19 @@ assert.equal(x509.verify(x509.publicKey), true);
 assert.equal(x509.raw[0], 0x30);
 assert.ok(x509.toString().startsWith('-----BEGIN CERTIFICATE-----\n'));
 assert.equal(x509.toLegacyObject().subject.CN, 'rich.example.com');
+for (const width of [64, 72, 76, 80]) {
+  const body = fs.readFileSync('/app/cert.pem', 'utf8')
+    .split(/\r?\n/)
+    .filter((line) => line && !line.startsWith('-----'))
+    .join('');
+  const lines = ['-----BEGIN CERTIFICATE-----'];
+  for (let index = 0; index < body.length; index += width) {
+    lines.push(body.slice(index, index + width));
+  }
+  lines.push('-----END CERTIFICATE-----');
+  const wrapped = new crypto.X509Certificate(lines.join('\n') + '\n');
+  assert.equal(wrapped.fingerprint256, x509.fingerprint256);
+}
 console.log('crypto X509Certificate packed ok');
 ",
             ),
@@ -1950,6 +2143,45 @@ process.on('exit', () => {
 ",
         )],
         capabilities: &["assert", "crypto", "stream"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::crypto-random-bytes-alias",
+        directory: "crypto-random-bytes-alias",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+
+const initial = Object.getOwnPropertyDescriptor(crypto, 'pseudoRandomBytes');
+assert.equal(typeof initial.get, 'function');
+assert.equal(typeof initial.set, 'function');
+assert.equal(initial.enumerable, false);
+assert.equal(initial.configurable, true);
+assert.equal(typeof crypto.pseudoRandomBytes, 'function');
+assert.equal(crypto.pseudoRandomBytes, crypto.randomBytes);
+assert.equal(Object.keys(crypto).includes('pseudoRandomBytes'), false);
+const bytes = crypto.pseudoRandomBytes(16);
+assert.ok(Buffer.isBuffer(bytes));
+assert.equal(bytes.length, 16);
+const own = Object.getOwnPropertyDescriptor(crypto, 'pseudoRandomBytes');
+assert.equal(own.enumerable, false);
+assert.equal(own.writable, true);
+assert.equal(own.value, crypto.randomBytes);
+crypto.pseudoRandomBytes(8, (error, value) => {
+  assert.equal(error, null);
+  assert.ok(Buffer.isBuffer(value));
+  assert.equal(value.length, 8);
+  const replacement = () => 'replaced';
+  crypto.pseudoRandomBytes = replacement;
+  assert.equal(crypto.pseudoRandomBytes, replacement);
+  console.log('crypto pseudoRandomBytes alias ok');
+});
+",
+        )],
+        capabilities: &["assert", "crypto"],
         error: None,
     },
     PackedTest {
@@ -3032,6 +3264,60 @@ const { spawn, spawnSync } = require('node:child_process');
         error: None,
     },
     PackedTest {
+        name: "packed::child-process-payload-executable",
+        directory: "child-process-payload-executable",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
+
+if (process.platform === 'win32') {
+  console.log('child_process payload executable ok');
+} else {
+  const tool = '/app/bin/echo-tool';
+  // Platform package loaders such as ghusage restore a missing execute bit
+  // with chmod before spawning; the virtual payload mode must skip that path.
+  if ((fs.statSync(tool).mode & 0o111) === 0) {
+    fs.chmodSync(tool, 0o755);
+  }
+  const sync = spawnSync(tool, ['alpha', 'two words'], { encoding: 'utf8' });
+  assert.equal(sync.status, 0, sync.stderr);
+  assert.equal(sync.stdout, 'tool:alpha:two words');
+  assert.equal(execFileSync(tool, ['beta'], { encoding: 'utf8' }), 'tool:beta:');
+  // A second spawn reuses the staged file for the same payload path.
+  assert.equal(execFileSync(tool, ['gamma'], { encoding: 'utf8' }), 'tool:gamma:');
+  const child = spawn(tool, ['delta'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  child.on('error', (error) => {
+    console.error(error);
+    process.exit(1);
+  });
+  child.on('close', (code) => {
+    assert.equal(code, 0, stderr);
+    assert.equal(stdout, 'tool:delta:');
+    console.log('child_process payload executable ok');
+  });
+}
+",
+            ),
+            (
+                "/app/bin/echo-tool",
+                "#!/bin/sh\nprintf 'tool:%s:%s' \"$1\" \"$2\"\n",
+            ),
+        ],
+        capabilities: &["assert", "child_process", "fs"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::child-process-advanced-ipc",
         directory: "child-process-advanced-ipc",
         entry: "/app/main.cjs",
@@ -3340,8 +3626,7 @@ if (cluster.isPrimary) {
 } else {
   assert.equal(cluster.isWorker, true);
   assert.equal(process.argv[1], '/app/main.cjs');
-  process.send('worker-ok');
-  process.disconnect();
+  process.send('worker-ok', () => process.disconnect());
 }
 ",
         )],
@@ -3639,6 +3924,85 @@ if (process.argv[2] === '--require' && process.argv[3] === 'fork-owned') {
             ),
         ],
         capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: SELF_SCRIPT_TEST_NAME,
+        directory: "self-spawn-script",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn, spawnSync } = require('node:child_process');
+
+if (process.argv.includes('--direct-arg')) {
+  console.log('MAIN_ARGS', process.argv.slice(2).join(' '));
+} else {
+  const sub = path.join(__dirname, 'sub.cjs');
+  const sync = spawnSync(process.argv[0], [sub, 'hello', 'two words'], { encoding: 'utf8' });
+  assert.equal(sync.status, 0, sync.stderr);
+  assert.equal(sync.stdout.trim(), 'SUB_RAN hello two words');
+
+  const collect = (args) => new Promise((resolve, reject) => {
+    const child = spawn(process.argv[0], args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+  });
+
+  (async () => {
+    const esm = await collect([path.join(__dirname, 'sub.mjs'), 'esm']);
+    assert.equal(esm.code, 0, esm.stderr);
+    assert.equal(esm.stdout.trim(), 'ESM_SUB esm');
+
+    fs.writeFileSync('host-sub.cjs', `
+      const assert = require('node:assert/strict');
+      const path = require('node:path');
+      assert.equal(path.isAbsolute(process.argv[1]), true);
+      assert.equal(path.basename(process.argv[1]), 'host-sub.cjs');
+      console.log('HOST_SUB', process.argv.slice(2).join(' '));
+    `);
+    const host = await collect(['./host-sub.cjs', 'host']);
+    assert.equal(host.code, 0, host.stderr);
+    assert.equal(host.stdout.trim(), 'HOST_SUB host');
+    console.log('self spawn script ok');
+  })().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
+",
+            ),
+            (
+                "/app/sub.cjs",
+                r"
+const assert = require('node:assert/strict');
+assert.equal(process.argv[1], '/app/sub.cjs');
+assert.equal(__filename, '/app/sub.cjs');
+assert.equal(__dirname, '/app');
+assert.equal(require.main, module);
+console.log('SUB_RAN', process.argv.slice(2).join(' '));
+",
+            ),
+            (
+                "/app/sub.mjs",
+                r"
+import assert from 'node:assert/strict';
+assert.equal(process.argv[1], '/app/sub.mjs');
+console.log('ESM_SUB', process.argv.slice(2).join(' '));
+",
+            ),
+        ],
+        capabilities: &["assert", "child_process", "fs", "path"],
         error: None,
     },
     PackedTest {
@@ -5559,6 +5923,79 @@ const http = require('node:http');
         error: None,
     },
     PackedTest {
+        name: "packed::http-common-header-validation",
+        directory: "http-common-header-validation",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r#"
+const assert = require('node:assert/strict');
+const httpCommon = require('_http_common');
+const nodeHttpCommon = require('node:_http_common');
+assert.equal(httpCommon, nodeHttpCommon);
+
+const { _checkIsHttpToken, _checkInvalidHeaderChar } = httpCommon;
+assert.equal(typeof _checkIsHttpToken, 'function');
+assert.equal(typeof _checkInvalidHeaderChar, 'function');
+
+for (const token of [
+  'GET',
+  'content-type',
+  "!#$%&'*+-.^_`|~",
+  'a'.repeat(10),
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789',
+]) {
+  assert.equal(_checkIsHttpToken(token), true, JSON.stringify(token));
+}
+for (const token of [
+  '',
+  'a b',
+  'a:b',
+  'a/b',
+  'a(b)',
+  'a\n',
+  'é',
+  '\u0100',
+  `${'a'.repeat(10)} `,
+]) {
+  assert.equal(_checkIsHttpToken(token), false, JSON.stringify(token));
+}
+
+assert.equal(_checkInvalidHeaderChar(''), false);
+assert.equal(_checkInvalidHeaderChar('text/plain; charset=utf-8'), false);
+assert.equal(_checkInvalidHeaderChar('tab\there'), false);
+assert.equal(_checkInvalidHeaderChar('\x80\xff'), false);
+for (const invalid of [
+  'bad\x00value',
+  'bad\nvalue',
+  'bad\rvalue',
+  'bad\x1fvalue',
+  'bad\x7fvalue',
+  'bad\u0100value',
+]) {
+  assert.equal(_checkInvalidHeaderChar(invalid), true, JSON.stringify(invalid));
+}
+
+assert.equal(_checkInvalidHeaderChar('bad\x1fvalue', true), false);
+assert.equal(_checkInvalidHeaderChar('bad\x7fvalue', true), false);
+assert.equal(_checkInvalidHeaderChar('bad\x00value', true), true);
+assert.equal(_checkInvalidHeaderChar('bad\nvalue', true), true);
+assert.equal(_checkInvalidHeaderChar('bad\rvalue', true), true);
+assert.equal(_checkInvalidHeaderChar('bad\u0100value', true), true);
+
+// pixl-request requires these helpers before sending headers.
+const validHeader = (name, value) =>
+  _checkIsHttpToken(name) && !_checkInvalidHeaderChar(value);
+assert.equal(validHeader('content-type', 'application/json'), true);
+assert.equal(validHeader('bad name', 'value'), false);
+assert.equal(validHeader('x-test', 'bad\r\nvalue'), false);
+console.log('http common header validation ok');
+"#,
+        )],
+        capabilities: &["assert", "http"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::https-global-agent-surface",
         directory: "https-global-agent-surface",
         entry: "/app/main.cjs",
@@ -5686,15 +6123,171 @@ const readLines = async (createInterface) => {
         error: None,
     },
     PackedTest {
-        name: "packed::node-scheme-only-builtin-aliases",
-        directory: "node-scheme-only-builtin-aliases",
+        name: "packed::readline-public-api",
+        directory: "readline-public-api",
         entry: "/app/main.js",
         files: &[(
             "/app/main.js",
             r"
 const assert = require('node:assert/strict');
+const readline = require('node:readline');
+const readlinePromises = require('node:readline/promises');
+const { PassThrough } = require('node:stream');
 
-for (const name of ['sqlite', 'test', 'sea']) {
+(async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const rl = readline.createInterface({ input, output });
+
+  assert.equal(rl.input, input, 'public input identity');
+  assert.equal(rl.output, output, 'public output identity');
+  for (const property of ['input', 'output']) {
+    const descriptor = Object.getOwnPropertyDescriptor(rl, property);
+    assert.equal(descriptor.writable, true, `${property} writable`);
+    assert.equal(descriptor.enumerable, true, `${property} enumerable`);
+    assert.equal(descriptor.configurable, true, `${property} configurable`);
+  }
+  assert.deepEqual(rl.getCursorPos(), { cols: 2, rows: 0 });
+  assert.equal(typeof rl._getCursorPos, 'function');
+  assert.equal(rl._getCursorPos, rl.getCursorPos);
+
+  const noOutput = readline.createInterface({ input: new PassThrough() });
+  assert.equal(noOutput.output, undefined);
+  noOutput.close();
+
+  let written = '';
+  output.on('data', (chunk) => { written += chunk; });
+  rl.setPrompt('P> ');
+  assert.equal(rl.getPrompt(), 'P> ');
+  assert.equal(rl._prompt, 'P> ');
+  rl.prompt();
+  assert.equal(written, 'P> ');
+
+  rl.line = 'abcdef';
+  rl.cursor = 3;
+  assert.deepEqual(rl.getCursorPos(), { cols: 6, rows: 0 });
+  rl.setPrompt('\x1b[31m红\x1b[0m');
+  assert.deepEqual(rl.getCursorPos(), { cols: 5, rows: 0 });
+  rl.setPrompt('p\nq');
+  rl.line = 'rs';
+  rl.cursor = 1;
+  assert.deepEqual(rl.getCursorPos(), { cols: 2, rows: 1 });
+  output.columns = 4;
+  rl.setPrompt('abcd');
+  rl.line = 'ef';
+  rl.cursor = 2;
+  assert.deepEqual(rl.getCursorPos(), { cols: 2, rows: 1 });
+
+  rl.setPrompt = function (prompt) {
+    this._prompt = prompt;
+  };
+  rl.setPrompt('H> ');
+  assert.equal(rl.getPrompt(), 'H> ');
+  assert.equal(rl._prompt, 'H> ');
+  written = '';
+  rl.prompt();
+  assert.equal(written, 'H> ');
+
+  written = '';
+  const answer = new Promise((resolve) => rl.question('Q: ', resolve));
+  assert.equal(rl.getPrompt(), 'Q: ');
+  assert.equal(rl._prompt, 'Q: ');
+  assert.equal(written, 'Q: ');
+  input.write('yes\n');
+  assert.equal(await answer, 'yes');
+  assert.equal(rl.getPrompt(), 'H> ');
+  assert.equal(written, 'Q: ');
+  rl.close();
+
+  const originalSetPrompt = readline.Interface.prototype.setPrompt;
+  readline.Interface.prototype.setPrompt = function (prompt) {
+    this._prompt = prompt;
+  };
+  try {
+    const protoInput = new PassThrough();
+    const protoOutput = new PassThrough();
+    let protoWritten = '';
+    protoOutput.on('data', (chunk) => { protoWritten += chunk; });
+    const protoRl = readline.createInterface({
+      input: protoInput,
+      output: protoOutput,
+      terminal: false,
+      prompt: 'INIT> ',
+    });
+    assert.equal(protoRl.getPrompt(), 'INIT> ');
+    assert.equal(protoRl._prompt, 'INIT> ');
+    protoRl.prompt();
+    assert.equal(protoWritten, 'INIT> ');
+    const protoAnswer = new Promise((resolve) =>
+      protoRl.question('ASK> ', resolve));
+    assert.equal(protoRl.getPrompt(), 'ASK> ');
+    assert.equal(protoWritten, 'INIT> ASK> ');
+    protoInput.write('ok\n');
+    assert.equal(await protoAnswer, 'ok');
+    assert.equal(protoRl.getPrompt(), 'INIT> ');
+    protoRl.close();
+  } finally {
+    readline.Interface.prototype.setPrompt = originalSetPrompt;
+  }
+
+  const promiseInput = new PassThrough();
+  const promiseOutput = new PassThrough();
+  let promiseWritten = '';
+  promiseOutput.on('data', (chunk) => { promiseWritten += chunk; });
+  const promiseRl = readlinePromises.createInterface({
+    input: promiseInput,
+    output: promiseOutput,
+    terminal: false,
+  });
+  assert.equal(promiseRl.input, promiseInput);
+  assert.equal(promiseRl.output, promiseOutput);
+  assert.deepEqual(promiseRl.getCursorPos(), { cols: 2, rows: 0 });
+  const promiseAnswer = promiseRl.question('P? ');
+  assert.equal(promiseRl.getPrompt(), 'P? ');
+  assert.equal(promiseWritten, 'P? ');
+  promiseInput.write('done\n');
+  assert.equal(await promiseAnswer, 'done');
+  assert.equal(promiseRl.getPrompt(), '> ');
+  promiseRl.close();
+
+  const terminalInput = new PassThrough();
+  const terminalOutput = new PassThrough();
+  const terminalRl = readline.createInterface({
+    input: terminalInput,
+    output: terminalOutput,
+    terminal: true,
+  });
+  assert.equal(terminalRl.input, terminalInput);
+  assert.equal(terminalRl.output, terminalOutput);
+  assert.deepEqual(terminalRl.getCursorPos(), { cols: 2, rows: 0 });
+  terminalRl.setPrompt('T> ');
+  terminalRl.line = 'x';
+  terminalRl.cursor = 1;
+  assert.deepEqual(terminalRl.getCursorPos(), { cols: 4, rows: 0 });
+  terminalRl.close();
+
+  console.log('readline public api and prompt override ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+        )],
+        capabilities: &["assert", "readline", "stream"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::node-scheme-only-builtin-aliases",
+        directory: "node-scheme-only-builtin-aliases",
+        entry: "/app/main.js",
+        files: &[
+            (
+                "/app/main.js",
+                r"
+const assert = require('node:assert/strict');
+
+assert.equal(require('sqlite').name, 'npm-sqlite');
+for (const name of ['test', 'sea']) {
   assert.throws(() => require(name), { code: 'MODULE_NOT_FOUND' }, `bare ${name} alias`);
 }
 assert.equal(typeof require('node:sqlite').DatabaseSync, 'function');
@@ -5702,7 +6295,16 @@ assert.equal(typeof require('node:test'), 'function');
 assert.equal(typeof require('node:sea'), 'object');
 console.log('node scheme only builtins ok');
 ",
-        )],
+            ),
+            (
+                "/app/node_modules/sqlite/package.json",
+                r#"{ "name": "sqlite", "main": "index.js" }"#,
+            ),
+            (
+                "/app/node_modules/sqlite/index.js",
+                "module.exports = { name: 'npm-sqlite' };\n",
+            ),
+        ],
         capabilities: &["assert", "sea", "sqlite", "test"],
         error: None,
     },
@@ -6516,7 +7118,7 @@ console.log('undici version omitted ok');
 const assert = require('node:assert/strict');
 const expected = {
   node: '26.13.1',
-  thinpack: '0.8.1',
+  thinpack: '0.8.6',
   acorn: '8.19.0',
   ada: '4.0.0',
   amaro: '1.1.11',
@@ -7620,6 +8222,497 @@ async function streamRoundTrip(compressFactory, decompressFactory, input, chunkS
         capabilities: &["assert", "stream", "util", "zlib"],
         error: None,
     },
+    PackedTest {
+        name: "packed::http-exports-and-https-isolation",
+        directory: "http-exports-and-https-isolation",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const https = require('node:https');
+
+assert.equal(typeof http.ClientRequest, 'function');
+assert.equal(typeof http.OutgoingMessage, 'function');
+assert.equal(Object.getPrototypeOf(http.ClientRequest), http.OutgoingMessage);
+assert.equal(Object.getPrototypeOf(http.ServerResponse), http.OutgoingMessage);
+assert.ok(http.ClientRequest.prototype instanceof http.OutgoingMessage);
+assert.ok(http.ServerResponse.prototype instanceof http.OutgoingMessage);
+assert.ok(http.OutgoingMessage.prototype instanceof require('node:stream'));
+const outgoing = new http.OutgoingMessage();
+outgoing.setHeader('X-Test', 'value');
+assert.equal(outgoing.getHeader('x-test'), 'value');
+assert.deepEqual({ ...outgoing.getHeaders() }, { 'x-test': 'value' });
+assert.equal(outgoing.headersSent, false);
+outgoing.destroy();
+
+(async () => {
+  const server = https.createServer({
+    key: fs.readFileSync('/app/server.key'),
+    cert: fs.readFileSync('/app/server.pem'),
+  }, (req, res) => res.end(req.url));
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const originalRequest = http.request;
+  const originalGet = http.get;
+  http.request = () => { throw new Error('patched http.request was called'); };
+  http.get = () => { throw new Error('patched http.get was called'); };
+  try {
+    assert.notEqual(https.get, http.get);
+    const port = server.address().port;
+    const body = await new Promise((resolve, reject) => {
+      const req = https.get({
+        host: '127.0.0.1',
+        port,
+        path: '/secure',
+        servername: 'localhost',
+        ca: fs.readFileSync('/app/ca.pem'),
+      }, (res) => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { text += chunk; });
+        res.on('end', () => resolve(text));
+      });
+      req.on('error', reject);
+    });
+    assert.equal(body, '/secure');
+  } finally {
+    http.request = originalRequest;
+    http.get = originalGet;
+    await new Promise((resolve) => server.close(resolve));
+  }
+  console.log('packed http exports and https isolation ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+            ),
+            (
+                "/app/ca.pem",
+                include_str!("../../../tests/fixtures/tls/ca.pem"),
+            ),
+            (
+                "/app/server.pem",
+                include_str!("../../../tests/fixtures/tls/server.pem"),
+            ),
+            (
+                "/app/server.key",
+                include_str!("../../../tests/fixtures/tls/server.key"),
+            ),
+        ],
+        capabilities: &["assert", "fs", "http", "https", "stream"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::readline-keypress-and-tty-binding",
+        directory: "readline-keypress-and-tty-binding",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const readline = require('node:readline');
+const { PassThrough } = require('node:stream');
+
+assert.equal(typeof readline.emitKeypressEvents, 'function');
+const input = new PassThrough();
+const events = [];
+readline.emitKeypressEvents(input, { escapeCodeTimeout: 20 });
+input.on('keypress', (str, key) => {
+  events.push([str, key.name, key.ctrl, key.shift]);
+});
+input.write('\x1b[A');
+input.write('\r');
+input.write('\x03');
+input.write('a');
+input.write('A');
+input.write('\x1b[1;5C');
+
+const binding = process.binding('tty_wrap');
+assert.equal(typeof binding.TTY, 'function');
+assert.equal(typeof binding.isTTY, 'function');
+assert.equal(binding.UV_TTY_MODE_NORMAL, 0);
+assert.equal(binding.UV_TTY_MODE_IO, 2);
+assert.equal(binding.UV_TTY_MODE_RAW_VT, 3);
+assert.equal(binding.isTTY(-1), false);
+assert.equal(binding.isTTY(process.stdout.fd), Boolean(process.stdout.isTTY));
+const tty = new binding.TTY(process.stdout.fd, false);
+assert.equal(tty.setBlocking(true), 0);
+const size = [0, 0];
+assert.equal(tty.getWindowSize(size), 0);
+assert.equal(typeof tty.setRawMode(false), 'number');
+tty.close();
+
+setTimeout(() => {
+  assert.deepEqual(events, [
+    [undefined, 'up', false, false],
+    ['\r', 'return', false, false],
+    ['\x03', 'c', true, false],
+    ['a', 'a', false, false],
+    ['A', 'a', false, true],
+    [undefined, 'right', true, false],
+  ]);
+  console.log('packed readline keypress and tty binding ok');
+}, 20);
+",
+        )],
+        capabilities: &["assert", "process", "readline", "stream"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::broadcast-channel-global",
+        directory: "broadcast-channel-global",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const { BroadcastChannel, Worker } = require('node:worker_threads');
+
+assert.equal(typeof BroadcastChannel, 'function');
+assert.equal(globalThis.BroadcastChannel, BroadcastChannel);
+assert.ok(BroadcastChannel.prototype instanceof EventTarget);
+
+(async () => {
+  const first = new BroadcastChannel('packed-broadcast');
+  const second = new BroadcastChannel('packed-broadcast');
+  const messages = [];
+  first.onmessage = () => messages.push('self');
+  second.onmessage = (event) => messages.push(event.data);
+  first.unref();
+  second.unref();
+  first.postMessage({ value: 42 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(messages, [{ value: 42 }]);
+  first.close();
+  second.close();
+
+  const main = new BroadcastChannel('packed-worker-broadcast');
+  main.unref();
+  const worker = new Worker(`
+    const { BroadcastChannel, parentPort } = require('node:worker_threads');
+    const channel = new BroadcastChannel('packed-worker-broadcast');
+    channel.onmessage = (event) => {
+      parentPort.postMessage(event.data);
+      channel.close();
+    };
+    parentPort.postMessage('ready');
+  `, { eval: true });
+  const reply = new Promise((resolve, reject) => {
+    worker.once('error', reject);
+    worker.on('message', (message) => {
+      if (message === 'ready') main.postMessage({ from: 'main' });
+      else resolve(message);
+    });
+  });
+  assert.deepEqual(await reply, { from: 'main' });
+  await worker.terminate();
+  main.close();
+  console.log('packed broadcast channel ok');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+",
+        )],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::require-cache-excludes-builtins",
+        directory: "require-cache-excludes-builtins",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+assert.equal('node:fs' in require.cache, false);
+assert.equal('fs' in require.cache, false);
+assert.equal('node:path' in require.cache, false);
+for (const key of Object.keys(require.cache)) {
+  assert.ok(key.startsWith('/app/'), key);
+  delete require.cache[key];
+}
+assert.equal(require('node:fs'), fs);
+assert.equal(require('node:path'), path);
+assert.equal(typeof fs.readFileSync, 'function');
+console.log('builtin cache separation ok');
+",
+        )],
+        capabilities: &["assert", "fs", "path"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-main-module",
+        directory: "process-main-module",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+assert.ok(process.mainModule);
+assert.equal(process.mainModule, require.main);
+assert.equal(process.mainModule.filename, '/app/main.cjs');
+assert.equal(process.mainModule.id, '/app/main.cjs');
+assert.equal(require('./child.cjs'), '/app/main.cjs');
+console.log('process.mainModule ok');
+",
+            ),
+            (
+                "/app/child.cjs",
+                "module.exports = require.main ? require.main.filename : null;\n",
+            ),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::os-freemem-memavailable",
+        directory: "os-freemem-memavailable",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+if (process.platform === 'linux') {
+  const meminfo = fs.readFileSync('/proc/meminfo', 'utf8');
+  const match = /^MemAvailable:\s+(\d+)\s+kB/m.exec(meminfo);
+  assert.ok(match, 'MemAvailable is present in /proc/meminfo');
+  const available = Number(match[1]) * 1024;
+  const free = os.freemem();
+  const tolerance = Math.max(64 * 1024 * 1024, os.totalmem() * 0.02);
+  assert.ok(
+    Math.abs(free - available) <= tolerance,
+    `os.freemem() ${free} differs from MemAvailable ${available}`,
+  );
+}
+console.log('os.freemem ok');
+",
+        )],
+        capabilities: &["assert", "fs", "os"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::v8-heap-snapshot",
+        directory: "v8-heap-snapshot",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import { getHeapSnapshot } from 'node:v8';
+import { Readable } from 'node:stream';
+const stream = getHeapSnapshot();
+assert.ok(stream instanceof Readable);
+let text = '';
+for await (const chunk of stream) text += chunk.toString('utf8');
+const snapshot = JSON.parse(text);
+assert.equal(snapshot.snapshot.node_count, 1);
+assert.equal(snapshot.snapshot.edge_count, 0);
+assert.equal(snapshot.nodes.length, 6);
+assert.equal(snapshot.edges.length, 0);
+assert.ok(Array.isArray(snapshot.strings));
+assert.throws(() => getHeapSnapshot(null), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(
+  () => getHeapSnapshot({ exposeInternals: 1 }),
+  { code: 'ERR_INVALID_ARG_TYPE' },
+);
+getHeapSnapshot({ exposeInternals: true });
+console.log('v8 heap snapshot ok');
+",
+        )],
+        capabilities: &["assert", "v8"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::module-named-exports",
+        directory: "module-named-exports",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+import Module, {
+  _findPath,
+  _pathCache,
+  _resolveLookupPaths,
+  constants,
+  stripTypeScriptTypes,
+} from 'node:module';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const cjs = require('module');
+assert.equal(Module, cjs);
+assert.equal(Module._findPath, _findPath);
+assert.equal(Module._pathCache, _pathCache);
+assert.equal(Module._resolveLookupPaths, _resolveLookupPaths);
+assert.equal(Module.constants, constants);
+assert.equal(Module.stripTypeScriptTypes, stripTypeScriptTypes);
+assert.equal(Object.getPrototypeOf(constants), null);
+assert.deepEqual({ ...constants.compileCacheStatus }, {
+  FAILED: 0,
+  ENABLED: 1,
+  ALREADY_ENABLED: 2,
+  DISABLED: 3,
+});
+
+assert.equal(_resolveLookupPaths('node:fs', {}), null);
+assert.deepEqual(_resolveLookupPaths('./sibling.js', {}), ['.']);
+assert.deepEqual(
+  _resolveLookupPaths('./sibling.js', { id: '/app/main.mjs', filename: '/app/main.mjs' }),
+  ['/app'],
+);
+const lookup = _resolveLookupPaths('lodash', { id: '/app/sub/main.cjs', filename: '/app/sub/main.cjs' });
+assert.ok(Array.isArray(lookup));
+assert.equal(lookup[0], '/app/sub/node_modules');
+
+assert.equal(_findPath('./fixture.cjs', ['/app']), '/app/fixture.cjs');
+assert.equal(_findPath('/app/fixture.cjs', []), '/app/fixture.cjs');
+assert.equal(_findPath('./missing.cjs', ['/app']), false);
+assert.equal(_findPath('./fixture.cjs', []), false);
+assert.ok(Object.keys(_pathCache).length > 0);
+assert.throws(() => _findPath('./fixture.cjs', [7]), { code: 'ERR_INVALID_ARG_TYPE' });
+
+const originalEmitWarning = process.emitWarning;
+process.emitWarning = () => {};
+try {
+  assert.equal(stripTypeScriptTypes('let value: number = 1;'), 'let value         = 1;');
+  assert.equal(
+    stripTypeScriptTypes('let value: number = 1;', { sourceUrl: 'value.ts' }),
+    'let value         = 1;\n\n//# sourceURL=value.ts',
+  );
+  assert.throws(
+    () => stripTypeScriptTypes('enum Choice { A }'),
+    (error) => error instanceof SyntaxError &&
+      error.code === 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX',
+  );
+  assert.throws(
+    () => stripTypeScriptTypes('const value: number = ;'),
+    (error) => error instanceof SyntaxError && error.code === 'ERR_INVALID_TYPESCRIPT_SYNTAX',
+  );
+  assert.throws(() => stripTypeScriptTypes('let value: number = 1;', { mode: 'transform' }),
+    { code: 'ERR_INVALID_ARG_VALUE' });
+  assert.throws(() => stripTypeScriptTypes('let value: number = 1;', { sourceUrl: 1 }),
+    { code: 'ERR_INVALID_ARG_TYPE' });
+  assert.throws(() => stripTypeScriptTypes('let value: number = 1;', { sourceMap: true }),
+    { code: 'ERR_INVALID_ARG_VALUE' });
+} finally {
+  process.emitWarning = originalEmitWarning;
+}
+console.log('module named exports ok');
+",
+            ),
+            ("/app/fixture.cjs", "module.exports = 42;\n"),
+        ],
+        capabilities: &["assert", "module", "ts_strip"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::require-esm-esmodule-interop",
+        directory: "require-esm-esmodule-interop",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+
+const envPaths = require('./env-paths.mjs');
+const __importDefault = (mod) => mod && mod.__esModule ? mod : { default: mod };
+const wrapped = __importDefault(envPaths);
+assert.equal(typeof wrapped.default, 'function');
+assert.equal(wrapped.default('cache'), '/tmp/cache');
+assert.deepEqual(
+  Object.keys(envPaths),
+  ['__esModule', 'bump', 'count', 'default', 'named'],
+);
+assert.deepEqual(
+  Object.getOwnPropertyDescriptor(envPaths, '__esModule'),
+  { value: true, writable: true, enumerable: true, configurable: false },
+);
+assert.equal(Object.getPrototypeOf(envPaths), null);
+assert.equal(Object.isExtensible(envPaths), false);
+assert.equal(Object.prototype.toString.call(envPaths), '[object Module]');
+assert.equal(envPaths.count, 0);
+envPaths.bump();
+assert.equal(envPaths.count, 1);
+
+const noDefault = require('./no-default.mjs');
+assert.deepEqual(Object.keys(noDefault), ['value']);
+assert.equal(Object.hasOwn(noDefault, '__esModule'), false);
+
+const override = require('./override.mjs');
+assert.equal(override.__esModule, false);
+assert.deepEqual(Object.keys(override), ['__esModule', 'default']);
+
+const direct = require('./direct.mjs');
+assert.deepEqual(direct, { answer: 9 });
+
+console.log('require(esm) esModule interop ok');
+",
+            ),
+            (
+                "/app/env-paths.mjs",
+                r"
+export let count = 0;
+export function bump() { count += 1; }
+export const named = 'named';
+export default function envPaths(name) { return '/tmp/' + name; }
+",
+            ),
+            ("/app/no-default.mjs", "export const value = 7;\n"),
+            (
+                "/app/override.mjs",
+                "export const __esModule = false;\nexport default 3;\n",
+            ),
+            (
+                "/app/direct.mjs",
+                "const value = { answer: 9 };\nexport { value as 'module.exports' };\nexport default 1;\n",
+            ),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::stdin-non-tty-surface",
+        directory: "stdin-non-tty-surface",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const readline = require('node:readline');
+
+assert.notEqual(process.stdin.isTTY, true);
+assert.equal(Object.hasOwn(process.stdin, 'setRawMode'), false);
+assert.equal('setRawMode' in process.stdin, false);
+assert.equal(typeof process.stdin.setRawMode, 'undefined');
+assert.equal(Object.hasOwn(process.stdin, 'isRaw'), false);
+assert.equal('isRaw' in process.stdin, false);
+assert.equal(typeof process.stdin.isRaw, 'undefined');
+
+const rl = readline.createInterface({ input: process.stdin });
+assert.equal(rl.terminal, false);
+rl.close();
+console.log('non-TTY stdin surface ok');
+",
+        )],
+        capabilities: &["assert", "readline"],
+        error: None,
+    },
 ];
 /// Packed startup cases whose source is generated because the payload is large.
 struct StartupTest {
@@ -7709,16 +8802,13 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
     );
     let mut passed = 0;
     let mut failed = 0;
-    for test in selected {
-        let started = Instant::now();
-        report(test.name, run_test(test), started, &mut passed, &mut failed);
-    }
+    run_parallel_tests(&selected, cli.threads, &mut passed, &mut failed);
     for test in startup {
         let started = Instant::now();
         report(
             test.name,
             run_startup_test(test),
-            started,
+            started.elapsed(),
             &mut passed,
             &mut failed,
         );
@@ -7731,7 +8821,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         report(
             test.name,
             tty::run_test(test),
-            started,
+            started.elapsed(),
             &mut passed,
             &mut failed,
         );
@@ -7741,7 +8831,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         report(
             test.name(),
             stdin::run_test(test),
-            started,
+            started.elapsed(),
             &mut passed,
             &mut failed,
         );
@@ -7751,7 +8841,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         report(
             warm_cache::NAME,
             warm_cache::run_test(),
-            started,
+            started.elapsed(),
             &mut passed,
             &mut failed,
         );
@@ -7761,7 +8851,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         report(
             require_extensions::NAME,
             require_extensions::run_test(),
-            started,
+            started.elapsed(),
             &mut passed,
             &mut failed,
         );
@@ -7771,10 +8861,54 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
     failed == 0
 }
 
+fn run_parallel_tests(
+    selected: &[&PackedTest],
+    threads: usize,
+    passed: &mut usize,
+    failed: &mut usize,
+) {
+    if selected.is_empty() {
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::with_capacity(selected.len()));
+    let workers = threads.min(selected.len());
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(test) = selected.get(index) else {
+                        break;
+                    };
+                    let started = Instant::now();
+                    let outcome = run_test(test);
+                    results.lock().expect("packed result lock").push((
+                        index,
+                        outcome,
+                        started.elapsed(),
+                    ));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().expect("packed result lock");
+    results.sort_unstable_by_key(|(index, _, _)| *index);
+    for (index, outcome, took) in results {
+        report(selected[index].name, outcome, took, passed, failed);
+    }
+}
+
 fn run_intl_tests(cli: &super::Cli, passed: &mut usize, failed: &mut usize) {
     for test in intl::selected(cli) {
         let started = Instant::now();
-        report(test.name, intl::run_test(test), started, passed, failed);
+        report(
+            test.name,
+            intl::run_test(test),
+            started.elapsed(),
+            passed,
+            failed,
+        );
     }
 }
 
@@ -7782,28 +8916,31 @@ fn run_intl_tests(cli: &super::Cli, passed: &mut usize, failed: &mut usize) {
 fn run_signals(cli: &super::Cli, passed: &mut usize, failed: &mut usize) {
     for test in signals::selected(cli) {
         let started = Instant::now();
-        report(test.name, signals::run_test(test), started, passed, failed);
+        report(
+            test.name,
+            signals::run_test(test),
+            started.elapsed(),
+            passed,
+            failed,
+        );
     }
 }
 
 fn report(
     name: &str,
     outcome: super::Outcome,
-    started: Instant,
+    took: Duration,
     passed: &mut usize,
     failed: &mut usize,
 ) {
     match outcome {
         super::Outcome::Passed => {
             *passed += 1;
-            println!("ok {name} ({:.2}s)", started.elapsed().as_secs_f64());
+            println!("ok {name} ({:.2}s)", took.as_secs_f64());
         }
         super::Outcome::Failed(report) => {
             *failed += 1;
-            println!(
-                "FAILED {name} ({:.2}s)\n{report}",
-                started.elapsed().as_secs_f64()
-            );
+            println!("FAILED {name} ({:.2}s)\n{report}", took.as_secs_f64());
         }
     }
 }
@@ -7832,6 +8969,9 @@ fn run_test(test: &PackedTest) -> super::Outcome {
     }
     if test.name == SELF_EXEC_GUARD_TEST_NAME {
         return run_self_exec_guard_test(&binary, directory.path());
+    }
+    if test.name == SELF_SCRIPT_TEST_NAME {
+        return run_self_script_test(&binary, directory.path());
     }
     run_binary(&binary, directory.path(), test.error, None)
 }
@@ -7882,6 +9022,41 @@ fn run_self_exec_guard_test(binary: &Path, directory: &Path) -> super::Outcome {
             super::Outcome::Failed(format!("nested self-exec run failed:\n{report}"))
         }
     }
+}
+
+fn run_self_script_test(binary: &Path, directory: &Path) -> super::Outcome {
+    if let super::Outcome::Failed(report) =
+        run_binary_with_args(binary, directory, &[], None, Some("self spawn script ok"))
+    {
+        return super::Outcome::Failed(format!("self-spawn run failed:\n{report}"));
+    }
+    if let super::Outcome::Failed(report) = run_binary_with_args(
+        binary,
+        directory,
+        &["/app/sub.cjs", "direct"],
+        None,
+        Some("SUB_RAN direct"),
+    ) {
+        return super::Outcome::Failed(format!("direct payload script run failed:\n{report}"));
+    }
+    let host_script = directory.join("host-arg.cjs");
+    if let Err(error) = fs::write(&host_script, "console.log('HOST_SHOULD_NOT_RUN');\n") {
+        return super::Outcome::Failed(format!("cannot write host script: {error}"));
+    }
+    let Some(host_script) = host_script.to_str() else {
+        return super::Outcome::Failed("host script path is not UTF-8".to_owned());
+    };
+    let expected = format!("MAIN_ARGS {host_script} --direct-arg");
+    if let super::Outcome::Failed(report) = run_binary_with_args(
+        binary,
+        directory,
+        &[host_script, "--direct-arg"],
+        None,
+        Some(&expected),
+    ) {
+        return super::Outcome::Failed(format!("host script argument run failed:\n{report}"));
+    }
+    super::Outcome::Passed
 }
 
 fn cache_stamps(directory: &Path) -> io::Result<Vec<(PathBuf, std::time::SystemTime)>> {
@@ -8136,6 +9311,22 @@ fn run_binary_with_args(
 
 type StdinWriter = Box<dyn FnOnce(ChildStdin) -> io::Result<()> + Send>;
 
+fn spawn_test_command(command: &mut Command) -> io::Result<std::process::Child> {
+    // Another worker may be writing a different packed executable while this
+    // thread forks; the forked child briefly inherits that writable descriptor
+    // until exec, which can make execve return ETXTBSY. Retry the short race.
+    for attempt in 0..200 {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 199 => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("the retry loop returns on the final attempt")
+}
+
 fn run_command(
     mut command: Command,
     expected: Option<&[&str]>,
@@ -8144,7 +9335,7 @@ fn run_command(
 ) -> super::Outcome {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     super::configure_process_group(&mut command);
-    let mut child = match command.spawn() {
+    let mut child = match spawn_test_command(&mut command) {
         Ok(child) => child,
         Err(error) => {
             return super::Outcome::Failed(format!("cannot spawn packed executable: {error}"));

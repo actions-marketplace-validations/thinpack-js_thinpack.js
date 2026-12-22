@@ -631,3 +631,381 @@ fn a_dynamic_node_gyp_build_directory_is_not_guessed_or_warned() {
         analysis.warnings
     );
 }
+
+fn bindings_fixture(binding: &str, addon_files: &[(&str, &str)]) -> MemoryFs {
+    let mut fixtures = vec![
+        ("/app/main.cjs", "require('widget');\n"),
+        (
+            "/app/node_modules/widget/package.json",
+            r#"{"name":"widget","main":"index.cjs"}"#,
+        ),
+        ("/app/node_modules/widget/index.cjs", binding),
+        (
+            "/app/node_modules/bindings/package.json",
+            r#"{"name":"bindings","main":"bindings.js"}"#,
+        ),
+        (
+            "/app/node_modules/bindings/bindings.js",
+            "module.exports = (name) => name;\n",
+        ),
+    ];
+    for file in addon_files {
+        fixtures.push(*file);
+    }
+    MemoryFs::new(&fixtures)
+}
+
+#[test]
+fn bindings_includes_the_package_build_addon() {
+    let addon = "/app/node_modules/widget/build/Release/widget.node";
+    let fs = bindings_fixture(
+        "module.exports = require('bindings')('widget.node');\n",
+        &[(addon, "release addon")],
+    );
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        analysis.files.contains(&PathBuf::from(addon)),
+        "{addon} was not packed: {:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn missing_bindings_addon_warns_with_the_package_root() {
+    let fs = bindings_fixture(
+        "module.exports = require('bindings')('widget.node');\n",
+        &[],
+    );
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let warning = analysis
+        .warnings
+        .iter()
+        .find(|warning| warning.message.contains("bindings package"))
+        .unwrap_or_else(|| panic!("expected bindings warning: {:?}", analysis.warnings));
+    assert!(!warning.strict, "{warning:?}");
+    assert!(
+        warning
+            .message
+            .replace('\\', "/")
+            .contains("/app/node_modules/widget"),
+        "{warning:?}"
+    );
+}
+
+#[test]
+fn a_dynamic_bindings_name_is_not_guessed_or_warned() {
+    let fs = bindings_fixture(
+        "const load = require('bindings');\nmodule.exports = load(process.argv[2]);\n",
+        &[],
+    );
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        !analysis
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("bindings package")),
+        "{:?}",
+        analysis.warnings
+    );
+}
+
+fn require_addon_fixture(binding: &str, prebuild_files: &[(&str, &str)]) -> MemoryFs {
+    let mut fixtures = vec![
+        ("/app/main.cjs", "require('widget');\n"),
+        (
+            "/app/node_modules/widget/package.json",
+            r#"{"name":"widget","version":"1.2.3","main":"index.cjs"}"#,
+        ),
+        ("/app/node_modules/widget/index.cjs", binding),
+        (
+            "/app/node_modules/require-addon/package.json",
+            r#"{"name":"require-addon","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/require-addon/index.js",
+            "module.exports = (specifier, parent) => parent;\n",
+        ),
+    ];
+    for file in prebuild_files {
+        fixtures.push(*file);
+    }
+    MemoryFs::new(&fixtures)
+}
+
+#[test]
+fn require_addon_includes_only_the_target_package_prebuild() {
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
+    let fs = require_addon_fixture(
+        "require.addon = require('require-addon');\nmodule.exports = require.addon('.', __filename);\n",
+        &[
+            (
+                "/app/node_modules/widget/prebuilds/linux-x64/widget.node",
+                "matching prebuild",
+            ),
+            (
+                "/app/node_modules/widget/prebuilds/linux-x64/other.node",
+                "other addon",
+            ),
+            (
+                "/app/node_modules/widget/prebuilds/darwin-arm64/widget.node",
+                "darwin prebuild",
+            ),
+        ],
+    );
+    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    let matching = PathBuf::from("/app/node_modules/widget/prebuilds/linux-x64/widget.node");
+    assert!(analysis.files.contains(&matching), "{:?}", analysis.files);
+    for omitted in [
+        "/app/node_modules/widget/prebuilds/linux-x64/other.node",
+        "/app/node_modules/widget/prebuilds/darwin-arm64/widget.node",
+    ] {
+        assert!(
+            !analysis.files.contains(&PathBuf::from(omitted)),
+            "{omitted} was packed: {:?}",
+            analysis.files
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn direct_require_addon_call_includes_the_package_prebuild() {
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
+    let addon = "/app/node_modules/widget/prebuilds/linux-x64/widget.node";
+    let fs = require_addon_fixture(
+        "module.exports = require('require-addon')('.', __filename);\n",
+        &[(addon, "matching prebuild")],
+    );
+    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    assert!(
+        analysis.files.contains(&PathBuf::from(addon)),
+        "{addon} was not packed: {:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn missing_require_addon_prebuild_warns_with_the_expected_path() {
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
+    let fs = require_addon_fixture(
+        "require.addon = require('require-addon');\nmodule.exports = require.addon('.', __filename);\n",
+        &[],
+    );
+    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    let warning = analysis
+        .warnings
+        .iter()
+        .find(|warning| warning.message.contains("require-addon"))
+        .unwrap_or_else(|| panic!("expected require-addon warning: {:?}", analysis.warnings));
+    assert!(!warning.strict, "{warning:?}");
+    assert!(
+        warning
+            .message
+            .replace('\\', "/")
+            .contains("/app/node_modules/widget/prebuilds/linux-x64"),
+        "{warning:?}"
+    );
+}
+
+#[test]
+fn a_dynamic_require_addon_parent_is_not_guessed_or_warned() {
+    let linux_x64_glibc = TargetPlatform::new("linux", "x64", Some("glibc"));
+    let fs = require_addon_fixture(
+        "require.addon = require('require-addon');\nmodule.exports = require.addon('.', process.argv[2]);\n",
+        &[(
+            "/app/node_modules/widget/prebuilds/linux-x64/widget.node",
+            "matching prebuild",
+        )],
+    );
+    let analysis = analyze_target(Path::new("/app/main.cjs"), &fs, linux_x64_glibc).unwrap();
+    assert!(
+        !analysis
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("require-addon")),
+        "{:?}",
+        analysis.warnings
+    );
+    assert!(!analysis.files.contains(&PathBuf::from(
+        "/app/node_modules/widget/prebuilds/linux-x64/widget.node"
+    )));
+}
+
+#[test]
+fn package_root_directory_scans_follow_nested_same_file_helpers() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/scanner/package.json",
+            r#"{"name":"scanner","main":"lib/index.js"}"#,
+        ),
+        (
+            "/app/node_modules/scanner/lib/index.js",
+            "const fs = require('node:fs');\nconst path = require('node:path');\nconst PACKAGE_ROOT = path.resolve(__dirname, '..');\nconst ADDONS_DIR = 'skills';\nfunction discover(packageRoot) {\n  const addonsRoot = path.join(packageRoot, ADDONS_DIR);\n  return listEntries(addonsRoot);\n}\nfunction listEntries(dir) {\n  try { return fs.readdirSync(dir); } catch { return []; }\n}\nconst names = discover(PACKAGE_ROOT);\nmodule.exports = names;\n",
+        ),
+        ("/app/node_modules/scanner/skills/one/SKILL.md", "# one\n"),
+    ]);
+    let analysis = analyze_roots_with_directories(
+        Path::new("/app/node_modules/scanner/lib/index.js"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+    )
+    .unwrap();
+    assert!(
+        analysis
+            .static_dirs
+            .contains_key(Path::new("/app/node_modules/scanner/skills")),
+        "{:?}",
+        analysis.static_dirs
+    );
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/node_modules/scanner/skills/one/SKILL.md")),
+        "{:?}",
+        analysis.data_files
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "fixture exercises the complete oclif package layout in one analysis"
+)]
+fn oclif_manifest_includes_commands_help_hooks_and_plugins() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/node_modules/@subsquid/cli/package.json",
+            r#"{
+                "name": "@subsquid/cli",
+                "bin": {"sqd": "./bin/run.js"},
+                "dependencies": {
+                    "@oclif/core": "3.27.0",
+                    "@oclif/plugin-demo": "1.0.0"
+                },
+                "oclif": {
+                    "commands": {"strategy": "pattern", "target": "./lib/commands"},
+                    "helpClass": "./lib/help",
+                    "hooks": {"command_not_found": "./lib/hooks/command_not_found"},
+                    "plugins": ["@oclif/plugin-demo"]
+                }
+            }"#,
+        ),
+        (
+            "/app/node_modules/@subsquid/cli/bin/run.js",
+            "const oclif = require('@oclif/core');\n",
+        ),
+        (
+            "/app/node_modules/@oclif/core/package.json",
+            r#"{"name":"@oclif/core","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/@oclif/core/index.js",
+            "module.exports = { execute() {} };\n",
+        ),
+        (
+            "/app/node_modules/@subsquid/cli/lib/commands/hello.js",
+            "module.exports = require('../shared.js');\n",
+        ),
+        (
+            "/app/node_modules/@subsquid/cli/lib/commands/hello.spec.js",
+            "module.exports = require('./missing-spec-dependency');\n",
+        ),
+        (
+            "/app/node_modules/@subsquid/cli/lib/commands/types.d.ts",
+            "declare const command: unknown;\n",
+        ),
+        (
+            "/app/node_modules/@subsquid/cli/lib/shared.js",
+            "module.exports = 1;\n",
+        ),
+        (
+            "/app/node_modules/@subsquid/cli/lib/help.js",
+            "module.exports = class Help {};\n",
+        ),
+        (
+            "/app/node_modules/@subsquid/cli/lib/hooks/command_not_found.js",
+            "module.exports = () => {};\n",
+        ),
+        (
+            "/app/node_modules/@oclif/plugin-demo/package.json",
+            r#"{
+                "name": "@oclif/plugin-demo",
+                "version": "1.0.0",
+                "exports": "./lib/index.js",
+                "oclif": {
+                    "commands": "./lib/commands",
+                    "hooks": {"init": ["./lib/hooks/init.js"]}
+                }
+            }"#,
+        ),
+        (
+            "/app/node_modules/@oclif/plugin-demo/oclif.manifest.json",
+            r#"{"commands":{},"version":"1.0.0"}"#,
+        ),
+        (
+            "/app/node_modules/@oclif/plugin-demo/lib/index.js",
+            "module.exports = () => {};\n",
+        ),
+        (
+            "/app/node_modules/@oclif/plugin-demo/lib/commands/demo.js",
+            "module.exports = require('./extra.js');\n",
+        ),
+        (
+            "/app/node_modules/@oclif/plugin-demo/lib/commands/extra.js",
+            "module.exports = 1;\n",
+        ),
+        (
+            "/app/node_modules/@oclif/plugin-demo/lib/hooks/init.js",
+            "module.exports = () => {};\n",
+        ),
+        ("/app/node_modules/@oclif/plugin-demo/README.md", "docs\n"),
+        (
+            "/app/node_modules/@oclif/plugin-demo/lib/demo.test.js",
+            "require('missing-plugin-test-dependency');\n",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/node_modules/@subsquid/cli/bin/run.js"), &fs).unwrap();
+    for expected in [
+        "/app/node_modules/@subsquid/cli/lib/commands/hello.js",
+        "/app/node_modules/@subsquid/cli/lib/shared.js",
+        "/app/node_modules/@subsquid/cli/lib/help.js",
+        "/app/node_modules/@subsquid/cli/lib/hooks/command_not_found.js",
+        "/app/node_modules/@oclif/plugin-demo/lib/commands/demo.js",
+        "/app/node_modules/@oclif/plugin-demo/lib/commands/extra.js",
+        "/app/node_modules/@oclif/plugin-demo/lib/hooks/init.js",
+    ] {
+        assert!(
+            analysis.files.contains(&PathBuf::from(expected)),
+            "missing {expected}: {:?}",
+            analysis.files
+        );
+    }
+    for expected_data in [
+        "/app/node_modules/@oclif/plugin-demo/oclif.manifest.json",
+        "/app/node_modules/@oclif/plugin-demo/package.json",
+    ] {
+        assert!(
+            analysis.data_files.contains(&PathBuf::from(expected_data)),
+            "missing {expected_data}: {:?}",
+            analysis.data_files
+        );
+    }
+    for excluded in [
+        "/app/node_modules/@subsquid/cli/lib/commands/hello.spec.js",
+        "/app/node_modules/@subsquid/cli/lib/commands/types.d.ts",
+        "/app/node_modules/@oclif/plugin-demo/README.md",
+        "/app/node_modules/@oclif/plugin-demo/lib/demo.test.js",
+    ] {
+        assert!(
+            !analysis.files.contains(&PathBuf::from(excluded))
+                && !analysis.data_files.contains(&PathBuf::from(excluded)),
+            "packed excluded {excluded}: {analysis:?}"
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
