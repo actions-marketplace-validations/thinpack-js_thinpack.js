@@ -1307,6 +1307,84 @@ fn follows_exported_create_require_alias_for_builtin_calls() {
 }
 
 #[test]
+fn follows_a_create_require_result_alias_from_a_factory() {
+    for (source, expected) in [
+        (
+            "import { createRequire } from 'node:module';\nvar __require = (() => createRequire(import.meta.url))();\nconsole.log(typeof __require('constants'));\nconsole.log(typeof __require('node:dns').lookup);\n",
+            &["constants", "dns"][..],
+        ),
+        (
+            "import { createRequire } from 'node:module';\nconst __require = (function () { return createRequire(import.meta.url); })();\n__require('node:dns');\n",
+            &["dns"][..],
+        ),
+        (
+            "import { createRequire as cr } from 'module';\nconst load = (() => { return cr(import.meta.url); })();\nload('constants');\n",
+            &["constants"][..],
+        ),
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.mjs", source)]);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        for builtin in expected {
+            assert!(
+                analysis.builtins.contains_key(*builtin),
+                "{source} did not include {builtin}: {:?}",
+                analysis.builtins
+            );
+        }
+        assert!(
+            analysis.warnings.is_empty(),
+            "{source}: {:?}",
+            analysis.warnings
+        );
+    }
+
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import { createRequire } from 'node:module';\nvar __require = (() => createRequire(import.meta.url))();\n__require('./lib.cjs');\n",
+        ),
+        ("/app/lib.cjs", "module.exports = require('constants');\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis.files.contains(&PathBuf::from("/app/lib.cjs")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(analysis.builtins.contains_key("constants"));
+
+    let lookalike = MemoryFs::new(&[(
+        "/app/main.mjs",
+        "const __require = (() => (specifier) => specifier)();\n__require('node:tty');\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &lookalike).unwrap();
+    assert!(!analysis.builtins.contains_key("tty"));
+}
+
+#[test]
+fn follows_an_exported_create_require_factory_alias() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/chunks/runtime.mjs",
+            "import { createRequire as e } from 'node:module';
+             const p = (() => e(import.meta.url))();
+             export { p as i };",
+        ),
+        (
+            "/app/main.mjs",
+            "import { i as load } from './chunks/runtime.mjs';
+             load('constants');",
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis.builtins.contains_key("constants"),
+        "{:?}",
+        analysis.builtins
+    );
+}
+
+#[test]
 fn follows_type_script_umd_factory_requires() {
     let fs = MemoryFs::new(&[
         (
@@ -1556,6 +1634,8 @@ fn a_path_property_read_keeps_the_importer_url_stable() {
     for source in [
         "import { createRequire } from 'node:module';\nconsole.log(import.meta.url.includes('main'));\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
         "import { createRequire } from 'node:module';\nconst url = `${import.meta.url}`;\nconsole.log(url.endsWith('.mjs'));\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
+        "import { createRequire } from 'node:module';\nconsole.log(typeof import.meta, import.meta.resolve('node:fs'));\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
+        "import { createRequire } from 'node:module';\nfunction run(meta) { return meta; }\nrun(import.meta);\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
     ] {
         let analysis = analyze_importer(source);
         assert!(
@@ -1671,10 +1751,12 @@ fn only_a_proven_chained_create_require_resolve_of_the_importer_is_followed() {
 
 #[test]
 fn a_changed_importer_url_is_not_followed() {
-    // A write or an escape makes every `import.meta.url` read unproven.
+    // A write or a write through an alias makes every `import.meta.url` read unproven.
     for source in [
         "import { createRequire } from 'node:module';\nimport.meta.url = '/app/other.js';\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
         "import { createRequire } from 'node:module';\nconst meta = import.meta;\nmeta.url = '/app/other.js';\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
+        "import { createRequire } from 'node:module';\nconst meta = import.meta;\nconst alias = meta;\nalias['url'] = '/app/other.js';\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
+        "import { createRequire } from 'node:module';\nlet meta;\nmeta = import.meta;\nmeta.url = '/app/other.js';\ncreateRequire(import.meta.url)('./cli-runtime.js');\n",
     ] {
         let analysis = analyze_importer(source);
         assert!(
@@ -2318,5 +2400,204 @@ execFileSync(getBinaryPath(), process.argv.slice(2), { stdio: "inherit" });
         }),
         "{:?}",
         analysis.warnings
+    );
+}
+
+#[test]
+fn folds_string_raw_requires_and_imports() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const one = require(String.raw`./data.json`);\n\
+             const part = 'extra';\n\
+             const two = require(String.raw`./${part}.json`);\n",
+        ),
+        ("/app/data.json", "{}\n"),
+        ("/app/extra.json", "{}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    for path in ["/app/data.json", "/app/extra.json"] {
+        assert!(
+            analysis.files.contains(&PathBuf::from(path)),
+            "missing {path}: {:?}",
+            analysis.files
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"name":"app","type":"module"}"#),
+        ("/app/main.mjs", "await import(String.raw`./data.mjs`);\n"),
+        ("/app/data.mjs", "export default 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis.files.contains(&PathBuf::from("/app/data.mjs")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const String = { raw: (value) => './data.json' };\n\
+             require(String.raw`./data.json`);\n",
+        ),
+        ("/app/data.json", "{}\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(
+        !analysis.files.contains(&PathBuf::from("/app/data.json")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(
+        analysis
+            .warnings
+            .iter()
+            .any(|warning| { warning.strict && warning.message.contains("non-literal") }),
+        "{:?}",
+        analysis.warnings
+    );
+}
+
+#[test]
+fn a_resolved_package_manifest_bin_read_for_a_spawn_is_packed() {
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"name":"app","type":"module"}"#),
+        (
+            "/app/node_modules/@sentry/wizard/package.json",
+            r#"{"name":"@sentry/wizard","type":"module","bin":{"sentry-wizard":"./bin/sentry-wizard.js"}}"#,
+        ),
+        (
+            "/app/node_modules/@sentry/wizard/bin/sentry-wizard.js",
+            r#"import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
+function findSentryBin() {
+  let dir;
+  try {
+    dir = dirname(createRequire(import.meta.url).resolve("sentry"));
+  } catch {
+    return undefined;
+  }
+  for (;;) {
+    const manifestPath = join(dir, "package.json");
+    if (existsSync(manifestPath)) {
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      if (manifest.name === "sentry") {
+        const bin = typeof manifest.bin === "string" ? manifest.bin : manifest.bin?.["sentry"];
+        return bin === undefined ? undefined : resolve(dir, bin);
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+export const bin = findSentryBin();
+"#,
+        ),
+        (
+            "/app/node_modules/sentry/package.json",
+            r#"{"name":"sentry","type":"module","main":"./dist/index.mjs","bin":{"sentry":"./dist/bin.cjs","other":"./dist/other.cjs"}}"#,
+        ),
+        (
+            "/app/node_modules/sentry/dist/index.mjs",
+            "export default 1;\n",
+        ),
+        (
+            "/app/node_modules/sentry/dist/bin.cjs",
+            "module.exports = require('./helper.cjs');\n",
+        ),
+        (
+            "/app/node_modules/sentry/dist/helper.cjs",
+            "module.exports = 2;\n",
+        ),
+        (
+            "/app/node_modules/sentry/dist/other.cjs",
+            "module.exports = 3;\n",
+        ),
+    ]);
+    let entry = Path::new("/app/node_modules/@sentry/wizard/bin/sentry-wizard.js");
+    let analysis = analyze(entry, &fs).unwrap();
+    for path in [
+        "/app/node_modules/sentry/dist/bin.cjs",
+        "/app/node_modules/sentry/dist/helper.cjs",
+    ] {
+        assert!(
+            analysis.files.contains(&PathBuf::from(path)),
+            "missing {path}: {:?}",
+            analysis.files
+        );
+    }
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/node_modules/sentry/dist/other.cjs")),
+        "{:?}",
+        analysis.files
+    );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+}
+
+#[test]
+fn an_unreachable_unsupported_builtin_in_a_platform_optional_package_only_warns() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/package.json",
+            r#"{"name":"scriptc","type":"module","optionalDependencies":{"@scope/cli-linux-x64":"0.6.0"}}"#,
+        ),
+        (
+            "/app/launcher.mjs",
+            r#"import { createRequire } from "node:module";
+const packageName = process.platform === "linux" ? "@scope/cli-linux-x64" : "other";
+const require = createRequire(import.meta.url);
+try {
+  console.log(require.resolve(`${packageName}/package.json`));
+} catch {}
+"#,
+        ),
+        (
+            "/app/node_modules/@scope/cli-linux-x64/package.json",
+            r#"{"name":"@scope/cli-linux-x64","version":"0.6.0","os":["linux"],"cpu":["x64"]}"#,
+        ),
+        (
+            "/app/node_modules/@scope/cli-linux-x64/dist/bin/scriptc",
+            "native binary",
+        ),
+        (
+            "/app/node_modules/@scope/cli-linux-x64/dist/lib/wasi/cli/wasi-runner.js",
+            "import { WASI } from 'node:wasi';\nexport const runner = WASI;\n",
+        ),
+    ]);
+    let target = crate::TargetPlatform::new("linux", "x64", Some("glibc"));
+    let analysis = crate::analyze_roots_with_directories_for_target(
+        Path::new("/app/launcher.mjs"),
+        &[],
+        &fs,
+        &BTreeSet::new(),
+        &[],
+        &MemoryDirectories { fs: &fs },
+        target,
+    )
+    .unwrap();
+    assert!(
+        analysis.warnings.iter().any(|warning| {
+            !warning.strict
+                && warning
+                    .message
+                    .contains("unsupported Node.js builtin `node:wasi`")
+        }),
+        "{:?}",
+        analysis.warnings
+    );
+    assert!(
+        analysis.data_files.contains(Path::new(
+            "/app/node_modules/@scope/cli-linux-x64/dist/bin/scriptc"
+        )),
+        "{:?}",
+        analysis.data_files
     );
 }

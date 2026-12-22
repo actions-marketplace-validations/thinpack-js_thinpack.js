@@ -1,47 +1,101 @@
-use hmac::{Hmac, KeyInit as _, Mac as _};
-use md5::{Digest as _, Md5};
+use blake2::{Blake2b512, Blake2s256};
+use hmac::digest::{Digest, common::BlockSizeUser};
+use hmac::{KeyInit as _, Mac as _, SimpleHmac};
+use md5::Md5;
 use ring::{digest, hmac as ring_hmac};
+use sha2::Sha224;
 use thinpack_ops::{JsErrorBox, op2};
 
 use super::{ShaDigest, blocking, invalid_digest};
 
-fn digest_algorithm(name: &str) -> Option<&'static digest::Algorithm> {
-    Some(match ShaDigest::parse(name)? {
+fn digest_algorithm(digest: ShaDigest) -> Option<&'static digest::Algorithm> {
+    Some(match digest {
         ShaDigest::Sha1 => &digest::SHA1_FOR_LEGACY_USE_ONLY,
+        ShaDigest::Sha224 => return None,
         ShaDigest::Sha256 => &digest::SHA256,
         ShaDigest::Sha384 => &digest::SHA384,
         ShaDigest::Sha512 => &digest::SHA512,
     })
 }
 
-fn hmac_algorithm(name: &str) -> Option<ring_hmac::Algorithm> {
-    Some(match ShaDigest::parse(name)? {
+fn hmac_algorithm(digest: ShaDigest) -> Option<ring_hmac::Algorithm> {
+    Some(match digest {
         ShaDigest::Sha1 => ring_hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        ShaDigest::Sha224 => return None,
         ShaDigest::Sha256 => ring_hmac::HMAC_SHA256,
         ShaDigest::Sha384 => ring_hmac::HMAC_SHA384,
         ShaDigest::Sha512 => ring_hmac::HMAC_SHA512,
     })
 }
 
-fn hash(name: &str, data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+const fn is_blake2b512(name: &str) -> bool {
+    name.eq_ignore_ascii_case("blake2b512") || name.eq_ignore_ascii_case("blake2b-512")
+}
+
+const fn is_blake2s256(name: &str) -> bool {
+    name.eq_ignore_ascii_case("blake2s256") || name.eq_ignore_ascii_case("blake2s-256")
+}
+
+const fn parse_sha(name: &str) -> Option<ShaDigest> {
+    if name.eq_ignore_ascii_case("rsa-sha224") {
+        Some(ShaDigest::Sha224)
+    } else {
+        ShaDigest::parse(name)
+    }
+}
+
+pub(super) fn digest_len(name: &str) -> Option<usize> {
+    if name.eq_ignore_ascii_case("md5") {
+        Some(16)
+    } else if is_blake2b512(name) {
+        Some(64)
+    } else if is_blake2s256(name) {
+        Some(32)
+    } else {
+        parse_sha(name).map(ShaDigest::digest_len)
+    }
+}
+
+pub(super) fn hash(name: &str, data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
     if name.eq_ignore_ascii_case("md5") {
         return Ok(Md5::digest(data).to_vec());
     }
-    let algorithm = digest_algorithm(name).ok_or_else(|| invalid_digest(name))?;
+    if is_blake2b512(name) {
+        return Ok(Blake2b512::digest(data).to_vec());
+    }
+    if is_blake2s256(name) {
+        return Ok(Blake2s256::digest(data).to_vec());
+    }
+    let sha = parse_sha(name).ok_or_else(|| invalid_digest(name))?;
+    let Some(algorithm) = digest_algorithm(sha) else {
+        return Ok(Sha224::digest(data).to_vec());
+    };
     Ok(digest::digest(algorithm, data).as_ref().to_vec())
 }
 
-fn hmac_md5(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = Hmac::<Md5>::new_from_slice(key).expect("HMAC accepts keys of any length");
+fn hmac_digest<D>(key: &[u8], data: &[u8]) -> Vec<u8>
+where
+    D: Digest + BlockSizeUser,
+{
+    let mut mac = SimpleHmac::<D>::new_from_slice(key).expect("HMAC accepts keys of any length");
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
 }
 
-fn hmac(name: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+pub(super) fn hmac(name: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
     if name.eq_ignore_ascii_case("md5") {
-        return Ok(hmac_md5(key, data));
+        return Ok(hmac_digest::<Md5>(key, data));
     }
-    let algorithm = hmac_algorithm(name).ok_or_else(|| invalid_digest(name))?;
+    if is_blake2b512(name) {
+        return Ok(hmac_digest::<Blake2b512>(key, data));
+    }
+    if is_blake2s256(name) {
+        return Ok(hmac_digest::<Blake2s256>(key, data));
+    }
+    let sha = parse_sha(name).ok_or_else(|| invalid_digest(name))?;
+    let Some(algorithm) = hmac_algorithm(sha) else {
+        return Ok(hmac_digest::<Sha224>(key, data));
+    };
     let key = ring_hmac::Key::new(algorithm, key);
     Ok(ring_hmac::sign(&key, data).as_ref().to_vec())
 }
@@ -88,6 +142,15 @@ pub(super) async fn op_crypto_hmac_async(
 mod tests {
     use super::{hash, hmac};
 
+    fn hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+
+        bytes.iter().fold(String::new(), |mut output, byte| {
+            write!(&mut output, "{byte:02x}").expect("write to String");
+            output
+        })
+    }
+
     #[test]
     fn hmac_md5_matches_rfc2202_vector() {
         // RFC 2202 test case 2: key = "Jefe", data = "what do ya want for nothing?"
@@ -107,5 +170,113 @@ mod tests {
         let b = hash("sha256", b"abc").expect("sha256");
         assert_eq!(a, b);
         assert_eq!(a.len(), 32);
+    }
+
+    #[test]
+    fn blake2_hashes_and_hmac_match_node_vectors() {
+        let digest = hash("blake2b-512", b"abc").expect("blake2b512");
+        assert_eq!(
+            digest,
+            [
+                0xba, 0x80, 0xa5, 0x3f, 0x98, 0x1c, 0x4d, 0x0d, 0x6a, 0x27, 0x97, 0xb6, 0x9f, 0x12,
+                0xf6, 0xe9, 0x4c, 0x21, 0x2f, 0x14, 0x68, 0x5a, 0xc4, 0xb7, 0x4b, 0x12, 0xbb, 0x6f,
+                0xdb, 0xff, 0xa2, 0xd1, 0x7d, 0x87, 0xc5, 0x39, 0x2a, 0xab, 0x79, 0x2d, 0xc2, 0x52,
+                0xd5, 0xde, 0x45, 0x33, 0xcc, 0x95, 0x18, 0xd3, 0x8a, 0xa8, 0xdb, 0xf1, 0x92, 0x5a,
+                0xb9, 0x23, 0x86, 0xed, 0xd4, 0x00, 0x99, 0x23,
+            ]
+        );
+        let digest = hash("BLAKE2S256", b"abc").expect("blake2s256");
+        assert_eq!(
+            digest,
+            [
+                0x50, 0x8c, 0x5e, 0x8c, 0x32, 0x7c, 0x14, 0xe2, 0xe1, 0xa7, 0x2b, 0xa3, 0x4e, 0xeb,
+                0x45, 0x2f, 0x37, 0x45, 0x8b, 0x20, 0x9e, 0xd6, 0x3a, 0x29, 0x4d, 0x99, 0x9b, 0x4c,
+                0x86, 0x67, 0x59, 0x82,
+            ]
+        );
+
+        let mac = hmac("blake2b512", b"key", b"abc").expect("hmac blake2b512");
+        assert_eq!(
+            hex(&mac),
+            "05cc4815438d5cfe68fff446b8df57828cc96189de4b4e928e3f06d815d64e5b\
+             c15124a02ffd39859b3e2476da03bc0235ca86df623af2a5631779809e9fd04a"
+        );
+        let mac = hmac("blake2s-256", b"key", b"abc").expect("hmac blake2s256");
+        assert_eq!(
+            hex(&mac),
+            "0018bfddc0c878b3e270c6e59b35af01e164a42d89499c9447a90b58a4d60eb3"
+        );
+    }
+
+    #[test]
+    fn blake2b512_matches_rfc7693_and_node_vectors() {
+        assert_eq!(
+            hex(&hash("blake2b512", b"").expect("blake2b512")),
+            "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419\
+             d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
+        );
+        assert_eq!(
+            hex(&hash("blake2b512", b"abc").expect("blake2b512")),
+            "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d\
+             17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+        );
+        assert_eq!(
+            hex(&hash("blake2b512", &[b'a'; 128]).expect("blake2b512")),
+            "fc6c71f688f43ea7d60817478808f3cac753e61571865c95adbc2d9122c943a7\
+             6b92c2cb1047ef3fe7bf6e436ec1d0a99a9e5b216780bf7fed9d7ca91d3a8f3b"
+        );
+        assert_eq!(
+            hex(&hash("blake2b512", &[b'a'; 129]).expect("blake2b512")),
+            "55e6e0eb418149a8af92fd9ddc99254781b2f522a131b4f4d984404b71a00e11\
+             67b8124d5dcddd4c6977b299392335d6edd303da6d344d74bbef2d38101b232b"
+        );
+    }
+
+    #[test]
+    fn blake2s256_matches_rfc7693_and_node_vectors() {
+        assert_eq!(
+            hex(&hash("blake2s256", b"").expect("blake2s256")),
+            "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9"
+        );
+        assert_eq!(
+            hex(&hash("blake2s256", b"abc").expect("blake2s256")),
+            "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
+        );
+        assert_eq!(
+            hex(&hash("blake2s256", &[b'a'; 64]).expect("blake2s256")),
+            "651d2f5f20952eacaea2fba2f2af2bcd633e511ea2d2e4c9ae2ac0d9ffb7b252"
+        );
+        assert_eq!(
+            hex(&hash("blake2s256", &[b'a'; 65]).expect("blake2s256")),
+            "045f8ae18932119bd051ac7ba5c73db59892055fad5c32f82d79a6543d92a497"
+        );
+        assert_eq!(
+            hex(&hash("blake2s256", &[b'a'; 128]).expect("blake2s256")),
+            "3ac477e27353f9019b81694afe60c8049403784f91a58288428ea318bfa82809"
+        );
+        assert_eq!(
+            hex(&hash("blake2s256", &[b'a'; 129]).expect("blake2s256")),
+            "94f03f8feba7e07dd91153d178bb2d254e8cfd445024a77071f9329200d9517c"
+        );
+    }
+
+    #[test]
+    fn sha224_hash_and_hmac_match_node_vectors() {
+        assert_eq!(
+            hex(&hash("sha224", b"abc").expect("sha224")),
+            "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        );
+        assert_eq!(
+            hex(&hash("SHA-224", b"abc").expect("SHA-224")),
+            "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        );
+        assert_eq!(
+            hex(&hash("RSA-SHA224", b"abc").expect("RSA-SHA224")),
+            "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        );
+        assert_eq!(
+            hex(&hmac("sha224", b"key", b"abc").expect("hmac sha224")),
+            "f524670b7e34f31467de0aa96593861cf65117d414fb2d86158d760e"
+        );
     }
 }

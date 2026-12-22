@@ -45,6 +45,7 @@ struct Module {
     ambient: bool,
     optional: bool,
     node_prefixed_only: bool,
+    analyzer_selected: bool,
 }
 
 impl Module {
@@ -67,6 +68,7 @@ impl Module {
             ambient: entry.ambient,
             optional: entry.optional,
             node_prefixed_only: entry.node_prefixed_only,
+            analyzer_selected: entry.analyzer_selected,
             name,
         }
     }
@@ -100,6 +102,8 @@ struct Entry {
     optional: bool,
     #[serde(default)]
     node_prefixed_only: bool,
+    #[serde(default)]
+    analyzer_selected: bool,
 }
 
 #[derive(Deserialize)]
@@ -200,7 +204,7 @@ fn validate<'a>(modules: &'a [Module], runtime_manifest: &str) -> Result<Vec<&'a
                 module.name
             );
         }
-        if module.builtins.is_empty() && module.globals.is_empty() {
+        if module.builtins.is_empty() && module.globals.is_empty() && !module.analyzer_selected {
             bail!("module `{}` declares no builtin or global", module.name);
         }
         for builtin in &module.builtins {
@@ -353,33 +357,7 @@ fn render_table(modules: &[Module], ordered: &[&Module]) -> String {
     // `optional_deps` stays in the manifest: xtask validates it and documents
     // the lazy dependencies, but no generated consumer reads it back.
     let mut source = String::from(
-        r"/// The runtime view of a module: every builtin it provides, whether or not the module is
-/// compiled into this template. The loader's omitted-builtin diagnostics and
-/// `--capabilities` read this table, so it never gains the packer-only columns.
-#[derive(Debug)]
-pub(crate) struct BuiltinModule {
-    pub name: &'static str,
-    pub builtins: &'static [&'static str],
-}
-
-#[rustfmt::skip]
-pub(crate) const BUILTIN_MODULES: &[BuiltinModule] = &[
-",
-    );
-
-    for module in modules {
-        let _ = writeln!(
-            source,
-            "    BuiltinModule {{ name: {:?}, builtins: &{} }},",
-            module.name,
-            string_slice(&module.builtins)
-        );
-    }
-
-    source.push_str(
-        r"];
-
-#[derive(Debug)]
+        r"#[derive(Debug)]
 pub struct Module {
     pub name: &'static str,
     pub feature: &'static str,
@@ -398,13 +376,14 @@ pub const MODULES: &[Module] = &[
 ",
     );
 
-    for (index, module) in modules.iter().enumerate() {
+    for module in modules {
         source.push_str("    Module {\n");
-        let _ = writeln!(source, "        name: BUILTIN_MODULES[{index}].name,");
+        let _ = writeln!(source, "        name: {:?},", module.name);
         let _ = writeln!(source, "        feature: {:?},", module.feature);
         let _ = writeln!(
             source,
-            "        builtins: BUILTIN_MODULES[{index}].builtins,"
+            "        builtins: &{},",
+            string_slice(&module.builtins)
         );
         let _ = writeln!(source, "        deps: &{},", string_slice(&module.deps));
         let _ = writeln!(

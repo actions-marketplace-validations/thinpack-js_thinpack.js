@@ -9,10 +9,11 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use thinpack_pack::{Compression, FileRecord, Manifest, Template};
+use thinpack_pack::{AssetRecord, Compression, FileRecord, Manifest, Template};
 
 mod intl;
 mod require_extensions;
+mod sea;
 mod stdin;
 mod warm_cache;
 
@@ -831,9 +832,10 @@ console.log('startup complete');
         capabilities: &[],
         error: None,
     },
-    // Packing strips the payload's TypeScript. A file on the host was never
-    // stripped, so the loader refuses it with a diagnostic instead of handing the engine
-    // source it cannot parse.
+    // When the ts_strip capability is linked (as in the full test template),
+    // host .ts/.mts/.cts files are stripped on load while .tsx still fails with
+    // ERR_UNKNOWN_FILE_EXTENSION. Absence of ts_strip is covered by thinpack-loader
+    // unit tests in crates/thinpack-loader/src/tests/ts_strip.rs.
     PackedTest {
         name: "packed::host-typescript-diagnostic",
         directory: "host-typescript-diagnostic",
@@ -848,19 +850,25 @@ import path from 'node:path';
 
 const require = Module.createRequire(import.meta.url);
 const { pathToFileURL } = require('node:url');
-const file = path.join(process.cwd(), 'host-typescript.ts');
-fs.writeFileSync(file, 'const value: number = 1;\nmodule.exports = value;\n');
-const check = (error) => {
+const tsFile = path.join(process.cwd(), 'host-typescript.ts');
+const mtsFile = path.join(process.cwd(), 'host-typescript.mts');
+const tsxFile = path.join(process.cwd(), 'host-typescript.tsx');
+fs.writeFileSync(tsFile, 'const value: number = 41;\nmodule.exports = value;\n');
+fs.writeFileSync(mtsFile, 'export const answer: number = 42;\n');
+fs.writeFileSync(tsxFile, 'export const x = <div />;\n');
+
+assert.equal(require(tsFile), 41);
+assert.equal((await import(pathToFileURL(mtsFile).href)).answer, 42);
+const checkTsx = (error) => {
   assert.equal(error.code, 'ERR_UNKNOWN_FILE_EXTENSION');
-  assert.match(error.message, /TypeScript outside the packed payload is not type-stripped/);
   return true;
 };
-assert.throws(() => require(file), check);
-await assert.rejects(import(pathToFileURL(file).href), check);
+assert.throws(() => require(tsxFile), checkTsx);
+await assert.rejects(import(pathToFileURL(tsxFile).href), checkTsx);
 console.log('startup complete');
 ",
         )],
-        capabilities: &["assert", "fs", "module", "path", "url"],
+        capabilities: &["assert", "fs", "module", "path", "ts_strip", "url"],
         error: None,
     },
     // A directory manifest may point outside its own directory; the payload Vfs
@@ -1461,6 +1469,111 @@ assert.equal(globalThis.dependencyEvaluated, undefined);
         error: None,
     },
     PackedTest {
+        name: "packed::import-meta-main",
+        directory: "import-meta-main",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+import { depMain, nestedMain } from './dep.mjs';
+
+assert.equal(typeof import.meta.main, 'boolean');
+assert.equal(import.meta.main, true);
+assert.equal(depMain, false);
+assert.equal(nestedMain, false);
+const dynamic = await import('./dynamic.mjs');
+assert.equal(dynamic.main, false);
+console.log('import meta main ok');
+",
+            ),
+            (
+                "/app/dep.mjs",
+                r"
+import { main as nestedMain } from './nested.mjs';
+export const depMain = import.meta.main;
+export { nestedMain };
+",
+            ),
+            ("/app/nested.mjs", "export const main = import.meta.main;\n"),
+            (
+                "/app/dynamic.mjs",
+                "export const main = import.meta.main;\n",
+            ),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::import-meta-main-cjs",
+        directory: "import-meta-main-cjs",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+
+const required = require('./dep.mjs');
+assert.equal(required.main, false);
+import('./dep.mjs').then((module) => {
+  assert.equal(module.main, false);
+  console.log('import meta cjs entry ok');
+}).catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            ("/app/dep.mjs", "export const main = import.meta.main;\n"),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::import-meta-resolve",
+        directory: "import-meta-resolve",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+
+assert.equal(import.meta.resolve('./dep.mjs'), new URL('./dep.mjs', import.meta.url).href);
+assert.equal(import.meta.resolve('./missing.mjs'), new URL('./missing.mjs', import.meta.url).href);
+assert.equal(import.meta.resolve('/abs.js'), new URL('/abs.js', import.meta.url).href);
+assert.equal(import.meta.resolve('https://example.com/a.js'), 'https://example.com/a.js');
+assert.equal(import.meta.resolve('node:fs'), 'node:fs');
+assert.equal(import.meta.resolve('fs'), 'node:fs');
+assert.equal(import.meta.resolve('pkg'), 'file:///app/node_modules/pkg/index.js');
+assert.equal(import.meta.resolve('pkg/sub'), 'file:///app/node_modules/pkg/sub.js');
+assert.equal(import.meta.resolve('pkg/package.json'), 'file:///app/node_modules/pkg/package.json');
+assert.throws(
+  () => import.meta.resolve('pkg/private'),
+  (error) => error.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED',
+);
+assert.throws(
+  () => import.meta.resolve('missing-pkg'),
+  (error) => error.code === 'ERR_MODULE_NOT_FOUND',
+);
+console.log('import meta resolve ok');
+",
+            ),
+            ("/app/dep.mjs", "export {};\n"),
+            (
+                "/app/node_modules/pkg/package.json",
+                r#"{"name":"pkg","exports":{".":"./index.js","./sub":"./sub.js","./package.json":"./package.json"}}"#,
+            ),
+            ("/app/node_modules/pkg/index.js", "export default 1;\n"),
+            ("/app/node_modules/pkg/sub.js", "export default 2;\n"),
+            ("/app/node_modules/pkg/private.js", "export default 3;\n"),
+        ],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::esm-hook-awaits-io",
         directory: "esm-hook-awaits-io",
         entry: "/app/main.mjs",
@@ -1993,6 +2106,277 @@ assert.throws(
 );
 assert.throws(() => crypto.createSecretKey(42), { code: 'ERR_INVALID_ARG_TYPE' });
 assert.throws(() => key.export({ format: 'pem' }), { code: 'ERR_INVALID_ARG_VALUE' });
+",
+        )],
+        capabilities: &["assert", "crypto"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::crypto-rsa-cipher-and-blake2",
+        directory: "crypto-rsa-cipher-and-blake2",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import {
+  constants,
+  createHash,
+  createHmac,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  getHashes,
+  hash as oneShotHash,
+  privateDecrypt,
+  privateEncrypt,
+  publicDecrypt,
+  publicEncrypt,
+  sign,
+  verify,
+} from 'node:crypto';
+
+for (const name of [
+  'privateEncrypt', 'publicDecrypt', 'publicEncrypt', 'privateDecrypt',
+]) {
+  assert.equal(typeof {
+    privateEncrypt, publicDecrypt, publicEncrypt, privateDecrypt,
+  }[name], 'function', name);
+}
+assert.equal(constants.RSA_PKCS1_PADDING, 1);
+assert.equal(constants.RSA_NO_PADDING, 3);
+assert.equal(constants.RSA_PKCS1_OAEP_PADDING, 4);
+
+const privatePem = `-----BEGIN PRIVATE KEY-----
+MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQCX3lP00fKrbDyn
+p/aww1zCKVLPyzucWr/0+ij3tcMav2EuuAy0X+7IjycYX9u4aKaa+7V6MzDsL8bJ
+94bF3Je113CZ5PPctDIA9d40xBmUHmLwwMboHCXutYIwnZfOsLFjZPgI5aykzxti
+DOQ0JufiA82r5Jcpt6v0y56SkquQyT2xdYGI8Cnj9VI5NsTGmDH+HllRZ0rp4HjA
+OzP2h25mRTZ/P6kM3hxYYsxvamr/DIv8Q1Iuh9TyQo7oa/c+SCijVajCuvI9p7tt
+kxlb9bHDtwDUEP/iRIuy25pb672Qap54cG5PIF34UZXSdD49S05R96mNTb4NnwVI
+Ob2VCfT7AgMBAAECggEASG2cfcSJJu8qaE0HLlslyGW73GURK2ruZG/QDP9PKtj+
+CLF3QakE8PqwywOgfuzOFFkaPkreuK26cUUPLhsb8XnrdkHGecoolOOtk1240zbA
+uhA+bKFMB/HhwrzOEyGaoAwd7ORYd4tchGEgjqzFZzmoI6QT4a36oPdhS4cOsrBC
+xKj3CY6l82yQoEnwI3J4RaUk1aIdIUi8mqeJuQFIVZggCjHPge0OP4BVAtwFSKOW
+J+Byke/R+Abbm8zut7kSzZZ1RFxOKr/JGli2h5skUh/jcrhbtr37afA1E2Kdj82X
+gLjjqdZPKd//+DjTSiLf2Rel5Pu/+N/tQ9/lopkpIQKBgQDRcPegiHKjE5EUH1cv
+TlFTyA+Rvti29GZkSJtJ+5uC2zHGYkemQzb/vjwbBw5Cf3XAmFDs3Zc+pQ/JytIo
+zfDEkPl+YZJ7S4h1QfuUo1emxjl2RRUGuTK9nfeVxDVE1fDxeM/akPCwwifsxWsZ
+igTzdK/ZCwHkCl3oagTsRaWa2wKBgQC5oPdlgjLXSBWMGuR/sSvxoD2mdK6rpqK5
+/LEAIIhWJPbt+pxR7VJ4FQAsNhLkeXjFA62j+6s1swMxqvtW5Gtv5Lpwp++psrk5
+nPJVD9EVPycC8UXGXJxzDF0DSiFXqe7mkDU3Wf/ie0C690iEiMO1HMDXpmpcn1e3
+shxyT91YYQKBgQDJMwrPzwTBoJRojksFCOmb4L8ENiCecV7Dy/RSOEGGjefdOqC2
+GjAFssyu8jJCs4t9P1XOlnkrFwp5wjvuMxiu3M6xGC7N/xvR+VcjzV7wudCNy4ON
+d/BEtDIaT+kUfan/bx3OTBrM01fjXyup1ys2bcxYZvikB0l7cg3UpHuYrQKBgQC0
+qSN+SJwAh+hophey6xTQodq+cRs6dgAzsOn3LLJj3K/yZxDSb33u3sl/PdVfRZWz
+cOQDD8HOjn3STg01wTOK//owAFGxP/8jQktbW/xqiD8IjxcQejvNgL/ZnsEal4mq
+HbmdOFtg6gHStS5/xrdqQiSw/QbRREdTweYLnwzWoQKBgQCvlj88DTFKMZJkIrrO
+kiOwyY6cp73LJ80YBY3swGW5efUtMtVATV4H08euTK13Tr0v0WD6waBpO6PFLmjz
+F8wHXjpdV/CFbzH81s9Y+E0v0d+mWZSUvQOPHhr59+pqhNSBeNvmnQY8afDZ9BBa
+vPTVNeWw9fheH4XJ8ES6vvxDvA==
+-----END PRIVATE KEY-----`;
+const publicPem = `-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAl95T9NHyq2w8p6f2sMNc
+wilSz8s7nFq/9Poo97XDGr9hLrgMtF/uyI8nGF/buGimmvu1ejMw7C/GyfeGxdyX
+tddwmeTz3LQyAPXeNMQZlB5i8MDG6Bwl7rWCMJ2XzrCxY2T4COWspM8bYgzkNCbn
+4gPNq+SXKber9MuekpKrkMk9sXWBiPAp4/VSOTbExpgx/h5ZUWdK6eB4wDsz9odu
+ZkU2fz+pDN4cWGLMb2pq/wyL/ENSLofU8kKO6Gv3Pkgoo1WowrryPae7bZMZW/Wx
+w7cA1BD/4kSLstuaW+u9kGqeeHBuTyBd+FGV0nQ+PUtOUfepjU2+DZ8FSDm9lQn0
++wIDAQAB
+-----END PUBLIC KEY-----`;
+
+const message = Buffer.from('thinpack rsa compatibility vector');
+const privateKey = createPrivateKey(privatePem);
+const publicKey = createPublicKey(publicPem);
+const encrypted = privateEncrypt(privateKey, message);
+assert.equal(
+  encrypted.toString('base64'),
+  'VQ1pg+lVCfQVytkA7qm/oDUA1AlXWi16DXb9c8TcTX7TpeNF17wojXjFVaLVnavt4ag2UQ8jx139nr2d2vhbb6k61PjNTKZ9Ux8g8wgF3trPCpo+L4gQozitCjfb/+Qsb+PPtU+Ih4lhNTJgFCE5Hups5WMQX/pRhD3NHnSs+/dSO6j6IsHAGO8VYFPvYYxRTnWyOXCSmZc0/60rjqyZzlANSiZYM0bB2HsBmmqBAVpq2mjrPrbYnhN5NsURN7cfu2HdVztYVeDcOkGnaWz28pEEMpiIdgGhNlzGa5m9/que+bWWYGK5kxklxG2ySZI8xlA/f0EtJHoVWhr/4YGa9Q==',
+);
+assert.deepEqual(publicDecrypt(publicKey, encrypted), message);
+assert.deepEqual(publicDecrypt(privateKey, encrypted), message);
+assert.deepEqual(
+  publicDecrypt(publicKey, privateEncrypt(
+    { key: privateKey, padding: constants.RSA_PKCS1_PADDING },
+    message,
+  )),
+  message,
+);
+
+// Ciphertexts produced by Node for the same key.
+const nodePkcs1 = 'LhnY9o6dTnEna+TxN6aRGZt25YrJm1VfOP/f33OcvnPR7sdttOMKnxlJwyZAHymSicm8cLCda5l5hAeMYZ5RPDtZBF/05wM6vLIVPXRrb6ZBGXLFxuqJyDiWGx4BV0V4EjNZTbAr1WVV3KfDPE4djOPN1bZMRqbxvQPAut4G1ldj5lHsxxSriiYvEgoHGwkMPveyrWV+zFc0LeRTBxWQxi84ALVKggK9e7FYHQQX2Pu+A5kILjFgD2ojzvcGi2tKiAfsxL8m6BDbP14IxvO4M/fLfwXPS4g+APN90um+wH6sICI2lJjOQf2+EXr28ru2NuNC4qQjoVzcQqF1PXZ0yg==';
+const nodeOaep = 'XMvBjUvi/CxKVywpRVg3ttzCi2V9dkH59f6rLB5xuuJ2TYZMA3PWkrONteiydDikRkvPJcfgx5WpUWg6I3mtaBtMG2vXB4EgUme/vlHrzud4R2qqQSgI3uBSiE+wqg8U8HLds3GmQ7srNE/yCXNBgLrhtYE++qVuDPsHH47yciDNf9JUnWgMYG95lop58fC43R+mCTWmYNEF6Uvv5vzX39uYKUGnlVYHeL9CYxwcHl0Mt2HqxolJsmFWAGj8LELy+WGc/wI6ocDurVgTcvYmv8lGl298O/utJ8CsO70vuI6ZVpmt8VqNjO6sjKv4FsfstgzZe1UcloYMyvreXQBVEg==';
+assert.deepEqual(
+  privateDecrypt({ key: privateKey, padding: constants.RSA_PKCS1_PADDING }, Buffer.from(nodePkcs1, 'base64')),
+  message,
+);
+assert.deepEqual(privateDecrypt(privateKey, Buffer.from(nodeOaep, 'base64')), message);
+assert.deepEqual(
+  privateDecrypt({
+    key: privateKey,
+    oaepHash: 'sha256',
+    mgf1Hash: 'sha1',
+  }, Buffer.from(
+    'lghP/4NvvZMcdHMDHzx8Cx1UJStL1E7WKqBxVLzCyzhH5gtWRKOZCmjzKVS5DwWmwUpY/v48+N3lj03rC22Lv5bi0J2teUDmWh5x5g6jgwN+vaeFt9pDS2oGBsPsnQ4/nn/o49LuoHYzJKmBhiyQfcaUoact8h3TrZ8I/HNSBPuj2H4udG0r/ii9xhI2hIRaWmCsGJJ+lvOzid5EnQ2zZTBpNlBv9SDD2BNyKK0Vn0JDdyKpHiVGr10+uO12Vh3xbgUhjH1JgqTRJqASbSd8nNEFL1446WFqNedfv+XdR1OrnntQ4F4od7yIoV50ZhSDsgPxXU7htRtsHVpWuCs7uQ==',
+    'base64',
+  )),
+  message,
+);
+assert.deepEqual(
+  privateDecrypt({
+    key: privateKey,
+    oaepHash: 'blake2b512',
+  }, Buffer.from(
+    'ZsqKCTK7X8qDs8Fd1MpEYwG6EsTpbdSRbN56//YuEvsefBjeemwzct3cva+wasfBZMxjkWHxxCeRorYGO290lmxLqF10f6yFwERhktIUNufKrKA6HPKXmT0pAB08G4iLpRLnOWPU3YOk8+xdZ9poXDjYN3bq9hXHDEsU1i+y2aIFlLbVVN/FT8NyiK1nSTl+TzJjcZHVDXLQB3i7ECJKibPX6esxb/hRePZGR7ZGwQtHEbLJBsxP8hPlCsfbbkxenEP5VqLYvyQZJFqsMZP5QJsGVuLuKihxiS/HW5p5vxSBWZMDr1RjjHwOd1VsVBA24hU9TnCDgsD6CAGdVGb8+g==',
+    'base64',
+  )),
+  message,
+);
+
+// Roundtrips in every padding mode.
+assert.deepEqual(
+  privateDecrypt(
+    { key: privateKey, padding: constants.RSA_PKCS1_PADDING },
+    publicEncrypt({ key: publicKey, padding: constants.RSA_PKCS1_PADDING }, message),
+  ),
+  message,
+);
+assert.deepEqual(
+  privateDecrypt(
+    { key: privateKey, oaepHash: 'sha256', mgf1Hash: 'sha512', oaepLabel: 'label' },
+    publicEncrypt(
+      { key: publicKey, oaepHash: 'sha256', mgf1Hash: 'sha512', oaepLabel: 'label' },
+      message,
+    ),
+  ),
+  message,
+);
+const modulusBytes = 256;
+const block = Buffer.concat([
+  Buffer.from([0, 1]),
+  Buffer.alloc(modulusBytes - 3 - message.length, 0xff),
+  Buffer.from([0]),
+  message,
+]);
+const noPadPrivate = privateEncrypt(
+  { key: privateKey, padding: constants.RSA_NO_PADDING },
+  block,
+);
+assert.deepEqual(publicDecrypt(
+  { key: publicKey, padding: constants.RSA_NO_PADDING },
+  noPadPrivate,
+), block);
+const noPadPublic = publicEncrypt(
+  { key: publicKey, padding: constants.RSA_NO_PADDING },
+  block,
+);
+assert.deepEqual(privateDecrypt(
+  { key: privateKey, padding: constants.RSA_NO_PADDING },
+  noPadPublic,
+), block);
+
+assert.deepEqual(
+  privateEncrypt({
+    key: privateKey.export({ type: 'pkcs1', format: 'der' }),
+    format: 'der',
+    type: 'pkcs1',
+  }, message),
+  encrypted,
+);
+assert.deepEqual(
+  publicDecrypt({
+    key: publicKey.export({ type: 'pkcs1', format: 'der' }),
+    format: 'der',
+    type: 'pkcs1',
+  }, encrypted),
+  message,
+);
+
+assert.throws(() => privateEncrypt(publicKey, message), {
+  code: 'ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE',
+});
+assert.throws(() => privateDecrypt(publicKey, encrypted), {
+  code: 'ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE',
+});
+assert.throws(
+  () => publicEncrypt({ key: publicKey, padding: 999 }, message),
+  { code: 'ERR_OSSL_RSA_UNKNOWN_PADDING_TYPE' },
+);
+assert.throws(
+  () => privateEncrypt({
+    key: privateKey,
+    padding: constants.RSA_PKCS1_OAEP_PADDING,
+  }, message),
+  { code: 'ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE' },
+);
+assert.throws(
+  () => privateDecrypt({ key: privateKey, oaepHash: 'nope' }, Buffer.alloc(modulusBytes)),
+  { code: 'ERR_OSSL_EVP_INVALID_DIGEST' },
+);
+assert.throws(
+  () => publicEncrypt(publicKey, Buffer.alloc(215)),
+  { code: 'ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE' },
+);
+assert.throws(
+  () => privateDecrypt(privateKey, Buffer.alloc(10)),
+  { code: 'ERR_OSSL_RSA_OAEP_DECODING_ERROR' },
+);
+const tampered = Buffer.from(encrypted);
+tampered[modulusBytes - 1] ^= 1;
+assert.throws(() => publicDecrypt(publicKey, tampered), {
+  code: 'ERR_OSSL_RSA_INVALID_PADDING',
+});
+
+// BLAKE2 hashes and HMACs match Node's OpenSSL vectors.
+const blake2bAbc =
+  'ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d' +
+  '17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923';
+assert.equal(createHash('blake2b512').update('abc').digest('hex'), blake2bAbc);
+assert.equal(createHash('blake2b-512').update('abc').digest('hex'), blake2bAbc);
+assert.equal(createHash('BLAKE2B512').update('abc').digest('hex'), blake2bAbc);
+assert.equal(oneShotHash('blake2b512', 'abc'), blake2bAbc);
+assert.equal(
+  createHash('blake2b512').digest('hex'),
+  '786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419' +
+  'd25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce',
+);
+assert.equal(
+  createHash('blake2s256').update('abc').digest('hex'),
+  '508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982',
+);
+assert.equal(
+  createHash('blake2s-256').update('abc').digest('hex'),
+  '508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982',
+);
+assert.equal(
+  createHmac('blake2b512', 'key').update('abc').digest('hex'),
+  '05cc4815438d5cfe68fff446b8df57828cc96189de4b4e928e3f06d815d64e5b' +
+  'c15124a02ffd39859b3e2476da03bc0235ca86df623af2a5631779809e9fd04a',
+);
+assert.equal(
+  createHmac('blake2s256', 'key').update('abc').digest('hex'),
+  '0018bfddc0c878b3e270c6e59b35af01e164a42d89499c9447a90b58a4d60eb3',
+);
+assert.equal(
+  createHash('blake2b512', { outputLength: 64 }).update('abc').digest('hex'),
+  blake2bAbc,
+);
+assert.throws(
+  () => createHash('blake2b512', { outputLength: 32 }).update('abc').digest(),
+  { code: 'ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH' },
+);
+for (const name of ['blake2b512', 'blake2b-512', 'blake2s256', 'blake2s-256']) {
+  assert.ok(getHashes().includes(name), name);
+}
+
+// Minisign-style ED signature verification hashes the message with BLAKE2b-512.
+const ed = generateKeyPairSync('ed25519');
+const digest = createHash('blake2b512').update('checksums').digest();
+const signature = sign(null, digest, ed.privateKey);
+assert.equal(verify(null, digest, ed.publicKey, signature), true);
+assert.equal(verify(null, Buffer.from('other'), ed.publicKey, signature), false);
+
+console.log('crypto rsa cipher and blake2 ok');
 ",
         )],
         capabilities: &["assert", "crypto"],
@@ -3273,6 +3657,7 @@ const { spawn, spawnSync } = require('node:child_process');
                 r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 
 if (process.platform === 'win32') {
@@ -3290,6 +3675,42 @@ if (process.platform === 'win32') {
   assert.equal(execFileSync(tool, ['beta'], { encoding: 'utf8' }), 'tool:beta:');
   // A second spawn reuses the staged file for the same payload path.
   assert.equal(execFileSync(tool, ['gamma'], { encoding: 'utf8' }), 'tool:gamma:');
+
+  // A staged native child cannot read the virtual /app tree, so payload file
+  // arguments are materialized to host paths for the child.
+  const readTool = '/app/bin/read-tool';
+  const payloadData = '/app/data/input.txt';
+  const readPayload = spawnSync(readTool, [payloadData], { encoding: 'utf8' });
+  assert.equal(readPayload.status, 0, readPayload.stderr);
+  assert.equal(readPayload.stdout, 'payload file argument\n');
+
+  // Host arguments and ordinary flags keep their spelling.
+  const hostInput = path.resolve('host-input.txt');
+  fs.writeFileSync(hostInput, 'host file argument\n');
+  const readHost = spawnSync(readTool, [hostInput], { encoding: 'utf8' });
+  assert.equal(readHost.status, 0, readHost.stderr);
+  assert.equal(readHost.stdout, 'host file argument\n');
+  const echoPayloadArg = spawnSync(tool, [payloadData], { encoding: 'utf8' });
+  assert.equal(echoPayloadArg.status, 0, echoPayloadArg.stderr);
+  assert.notEqual(echoPayloadArg.stdout, `tool:${payloadData}:`);
+
+  // Staged payload paths preserve their hierarchy and carry existing ancestor
+  // package.json manifests for package-root lookups.
+  const readVersion = '/app/bin/read-version';
+  const deepScript = '/app/node_modules/payload-pkg/lib/deep/script.js';
+  const deepVersion = spawnSync(readVersion, [deepScript], { encoding: 'utf8' });
+  assert.equal(deepVersion.status, 0, deepVersion.stderr);
+  assert.equal(
+    deepVersion.stdout.trim(),
+    JSON.stringify({ name: 'payload-pkg', version: '9.8.7' }),
+  );
+  const rootVersion = spawnSync(readVersion, [payloadData], { encoding: 'utf8' });
+  assert.equal(rootVersion.status, 0, rootVersion.stderr);
+  assert.equal(
+    rootVersion.stdout.trim(),
+    JSON.stringify({ name: 'root', version: '0.0.1' }),
+  );
+
   const child = spawn(tool, ['delta'], { stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';
@@ -3304,7 +3725,22 @@ if (process.platform === 'win32') {
   child.on('close', (code) => {
     assert.equal(code, 0, stderr);
     assert.equal(stdout, 'tool:delta:');
-    console.log('child_process payload executable ok');
+    const readChild = spawn(readTool, [payloadData], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let readOut = '';
+    let readErr = '';
+    readChild.stdout.setEncoding('utf8');
+    readChild.stderr.setEncoding('utf8');
+    readChild.stdout.on('data', (chunk) => { readOut += chunk; });
+    readChild.stderr.on('data', (chunk) => { readErr += chunk; });
+    readChild.on('error', (error) => {
+      console.error(error);
+      process.exit(1);
+    });
+    readChild.on('close', (readCode) => {
+      assert.equal(readCode, 0, readErr);
+      assert.equal(readOut, 'payload file argument\n');
+      console.log('child_process payload executable ok');
+    });
   });
 }
 ",
@@ -3312,6 +3748,21 @@ if (process.platform === 'win32') {
             (
                 "/app/bin/echo-tool",
                 "#!/bin/sh\nprintf 'tool:%s:%s' \"$1\" \"$2\"\n",
+            ),
+            ("/app/bin/read-tool", "#!/bin/sh\ncat \"$1\"\n"),
+            (
+                "/app/bin/read-version",
+                "#!/bin/sh\ndir=$(dirname \"$1\")\nwhile [ \"$dir\" != \"/\" ] && [ ! -f \"$dir/package.json\" ]; do\n  dir=$(dirname \"$dir\")\ndone\ncat \"$dir/package.json\"\n",
+            ),
+            ("/app/data/input.txt", "payload file argument\n"),
+            ("/app/package.json", r#"{"name":"root","version":"0.0.1"}"#),
+            (
+                "/app/node_modules/payload-pkg/package.json",
+                r#"{"name":"payload-pkg","version":"9.8.7"}"#,
+            ),
+            (
+                "/app/node_modules/payload-pkg/lib/deep/script.js",
+                "console.log('payload pkg script');\n",
             ),
         ],
         capabilities: &["assert", "child_process", "fs"],
@@ -3999,6 +4450,83 @@ console.log('SUB_RAN', process.argv.slice(2).join(' '));
 import assert from 'node:assert/strict';
 assert.equal(process.argv[1], '/app/sub.mjs');
 console.log('ESM_SUB', process.argv.slice(2).join(' '));
+",
+            ),
+        ],
+        capabilities: &["assert", "child_process", "fs", "path"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::self-exec-script-resolution",
+        directory: "self-exec-script-resolution",
+        entry: "/app/main.cjs",
+        files: &[
+            (
+                "/app/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+if (process.argv.length > 2) {
+  console.log('MAIN_UNEXPECTED', JSON.stringify(process.argv.slice(2)));
+  process.exit(0);
+}
+
+const run = (args) => {
+  const result = spawnSync(process.execPath, args, { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
+};
+
+const child = '/app/child.js';
+const noext = '/app/child';
+const cases = [
+  [['--', child, 'HELLO'], 'CHILD|HELLO|/app/child.js|/app/child.js'],
+  [[child, 'HELLO'], 'CHILD|HELLO|/app/child.js|/app/child.js'],
+  [['--', noext, 'HELLO'], 'CHILD|HELLO|/app/child|/app/child.js'],
+  [[noext, 'HELLO'], 'CHILD|HELLO|/app/child|/app/child.js'],
+  [['--', child, 'HELLO', '--', 'TAIL'], 'CHILD|HELLO|/app/child.js|/app/child.js|--|TAIL'],
+];
+for (const [args, expected] of cases) {
+  assert.equal(run(args), expected, `spawn ${JSON.stringify(args)}`);
+}
+
+// @babel/node re-executes process.execPath with `-- <extensionless> --version`.
+const chain = run(['--', '/app/entry', '--version', '--', 'null']);
+assert.equal(chain, 'ENTRY|/app/entry|/app/entry.js|--version|--|null');
+
+// A self-spawn may also dispatch to an extensionless host script, keeping the
+// unresolved path in process.argv[1] like Node.
+fs.writeFileSync('host-noext.js', `
+  console.log(JSON.stringify({ argv1: process.argv[1], filename: __filename, arg: process.argv[2] }));
+`);
+const host = JSON.parse(run(['./host-noext', 'hostarg']));
+assert.equal(host.argv1, path.resolve('host-noext'));
+assert.equal(host.filename, path.resolve('host-noext.js'));
+assert.equal(host.arg, 'hostarg');
+console.log('self-exec script resolution ok');
+",
+            ),
+            ("/app/package.json", r#"{"type": "module"}"#),
+            (
+                "/app/child.js",
+                r"
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+console.log(
+  ['CHILD', process.argv[2], process.argv[1], fileURLToPath(import.meta.url), ...process.argv.slice(3)].join('|'),
+);
+",
+            ),
+            (
+                "/app/entry.js",
+                r"
+import { fileURLToPath } from 'node:url';
+console.log(
+  ['ENTRY', process.argv[1], fileURLToPath(import.meta.url), ...process.argv.slice(2)].join('|'),
+);
 ",
             ),
         ],
@@ -5506,6 +6034,159 @@ assert.ok(singleByte.every((byte) => byte === 0x5a));
         error: None,
     },
     PackedTest {
+        name: "packed::textdecoder-legacy-encodings",
+        directory: "textdecoder-legacy-encodings",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+
+const aliases = [
+  ['shift_jis', 'shift_jis'],
+  ['SHIFT-JIS', 'shift_jis'],
+  ['ms932', 'shift_jis'],
+  ['windows-31j', 'shift_jis'],
+  ['sjis', 'shift_jis'],
+  ['euc-jp', 'euc-jp'],
+  ['euc-kr', 'euc-kr'],
+  ['windows-949', 'euc-kr'],
+  ['gbk', 'gbk'],
+  ['gb2312', 'gbk'],
+  ['gb18030', 'gb18030'],
+  ['big5', 'big5'],
+  ['big5-hkscs', 'big5'],
+  ['iso-2022-jp', 'iso-2022-jp'],
+  ['csiso2022jp', 'iso-2022-jp'],
+  ['ibm866', 'ibm866'],
+  ['cp866', 'ibm866'],
+  ['koi8-r', 'koi8-r'],
+  ['koi8-u', 'koi8-u'],
+  ['macintosh', 'macintosh'],
+  ['x-mac-roman', 'macintosh'],
+  ['x-mac-cyrillic', 'x-mac-cyrillic'],
+  ['windows-874', 'windows-874'],
+  ['tis-620', 'windows-874'],
+  ['windows-1250', 'windows-1250'],
+  ['windows-1251', 'windows-1251'],
+  ['windows-1252', 'windows-1252'],
+  ['latin1', 'windows-1252'],
+  ['ascii', 'windows-1252'],
+  ['iso-8859-1', 'windows-1252'],
+  ['iso-8859-2', 'iso-8859-2'],
+  ['iso-8859-6', 'iso-8859-6'],
+  ['iso-8859-8-i', 'iso-8859-8-i'],
+  ['logical', 'iso-8859-8-i'],
+  ['x-user-defined', 'x-user-defined'],
+  ['utf-16be', 'utf-16be'],
+  ['unicodefffe', 'utf-16be'],
+  ['utf-16', 'utf-16le'],
+  ['ucs-2', 'utf-16le'],
+  ['unicode', 'utf-16le'],
+  ['  UTF-8\n', 'utf-8'],
+];
+for (const [label, encoding] of aliases) {
+  assert.equal(new TextDecoder(label).encoding, encoding, label);
+}
+for (const label of ['replacement', 'iso-2022-cn', 'hz-gb-2312', 'utf-32', 'windo\u212as-1252']) {
+  assert.throws(() => new TextDecoder(label), {
+    name: 'RangeError',
+    code: 'ERR_ENCODING_NOT_SUPPORTED',
+  });
+}
+
+const decode = (encoding, bytes, options) =>
+  new TextDecoder(encoding, options).decode(Uint8Array.from(bytes));
+const assertInvalidData = (callback) => assert.throws(
+  callback,
+  (error) =>
+    error instanceof TypeError &&
+    error.code === 'ERR_ENCODING_INVALID_ENCODED_DATA',
+);
+
+assert.equal(
+  decode('shift_jis', [0x82, 0xb1, 0x82, 0xf1, 0x82, 0xc9, 0x82, 0xbf, 0x82, 0xcd]),
+  'こんにちは',
+);
+assert.equal(decode('euc-jp', [0xc6, 0xfc, 0xcb, 0xdc, 0xb8, 0xec]), '日本語');
+assert.equal(decode('euc-jp', [0x8f, 0xa2, 0xaf]), '˘');
+assert.equal(decode('big5', [0xa4, 0xa4, 0xa4, 0xe5, 0xb4, 0xfa, 0xb8, 0xd5]), '中文測試');
+// `encoding_rs` implements WHATWG Encoding Standard mappings (matching browser `TextDecoder`),
+// which differ from ICU 78.3 on these four legacy non-standard/PUA byte pairs.
+assert.equal(decode('big5', [0x87, 0x40]), '䏰');
+assert.equal(decode('euc-kr', [0xc7, 0xd1, 0xb1, 0xdb]), '한글');
+assert.equal(decode('euc-kr', [0x81, 0x41]), '갂');
+assert.equal(decode('gbk', [0xd6, 0xd0, 0xce, 0xc4]), '中文');
+assert.equal(
+  decode('gb18030', [0xd6, 0xd0, 0xce, 0xc4, 0x94, 0x39, 0xfc, 0x36]),
+  '中文😀',
+);
+assert.equal(decode('gb18030', [0x90, 0x30, 0x81, 0x30]), String.fromCodePoint(0x10000));
+assert.equal(decode('gb18030', [0x84, 0x31, 0x95, 0x33]), '\ufeff');
+assert.equal(
+  decode('iso-2022-jp', [0x1b, 0x24, 0x42, 0x24, 0x22, 0x24, 0x24, 0x24, 0x26, 0x1b, 0x28, 0x42]),
+  'あいう',
+);
+assert.equal(decode('windows-874', [0xc0, 0xd2, 0xc9, 0xd2, 0xe4, 0xb7, 0xc2]), 'ภาษาไทย');
+assert.equal(decode('windows-1255', [0xf9, 0xec, 0xe5, 0xed]), 'שלום');
+assert.equal(decode('iso-8859-7', [0xc5, 0xeb, 0xeb, 0xe7, 0xed, 0xe9, 0xea, 0xdc]), 'Ελληνικά');
+assert.equal(decode('koi8-r', [0xf0, 0xd2, 0xc9, 0xd7, 0xc5, 0xd4]), 'Привет');
+assert.equal(decode('x-mac-cyrillic', [0x8f, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2]), 'Привет');
+assert.equal(decode('macintosh', [0x63, 0x61, 0x66, 0x8e]), 'café');
+assert.equal(decode('ibm866', [0x8f, 0xe0, 0xa8, 0xa2, 0xa5, 0xe2]), 'Привет');
+assert.equal(decode('x-user-defined', [0x41, 0x80, 0xff]), 'A\uf780\uf7ff');
+assert.equal(decode('utf-16be', [0xfe, 0xff, 0x00, 0x41]), 'A');
+assert.equal(
+  decode('utf-16be', [0xfe, 0xff, 0x00, 0x41], { ignoreBOM: true }),
+  '\ufeffA',
+);
+assert.equal(decode('unicodefffe', [0x00, 0x41, 0x00, 0x42]), 'AB');
+
+assert.equal(decode('shift_jis', [0x82, 0x40]), '\ufffd@');
+assert.equal(decode('shift_jis', [0x81, 0x7f]), '\ufffd\u007f');
+assert.equal(decode('iso-2022-jp', [0x1b, 0x24, 0x4a]), '\ufffd$J');
+assert.equal(decode('gb18030', [0x81, 0x30, 0x41]), '\ufffd0A');
+
+assertInvalidData(() => decode('shift_jis', [0x82, 0x40], { fatal: true }));
+assertInvalidData(() => decode('euc-jp', [0x8e, 0x41], { fatal: true }));
+assertInvalidData(() => decode('euc-kr', [0xff], { fatal: true }));
+assertInvalidData(() => decode('big5', [0x81, 0x7f], { fatal: true }));
+assertInvalidData(() => decode('gbk', [0xff], { fatal: true }));
+assertInvalidData(() => decode('gb18030', [0x81, 0x30, 0x81], { fatal: true }));
+assertInvalidData(() => decode('iso-2022-jp', [0x80], { fatal: true }));
+assertInvalidData(() => decode('iso-8859-6', [0xa1], { fatal: true }));
+assert.equal(decode('x-user-defined', [0xff], { fatal: true }), '\uf7ff');
+
+const sjis = new TextDecoder('shift_jis');
+assert.equal(sjis.decode(Uint8Array.of(0x82), { stream: true }), '');
+assert.equal(sjis.decode(Uint8Array.of(0xb1)), 'こ');
+const sjisFatal = new TextDecoder('shift_jis', { fatal: true });
+assert.equal(sjisFatal.decode(Uint8Array.of(0x82), { stream: true }), '');
+assertInvalidData(() => sjisFatal.decode());
+
+const iso = new TextDecoder('iso-2022-jp');
+assert.deepEqual([
+  iso.decode(Uint8Array.of(0x1b, 0x24), { stream: true }),
+  iso.decode(Uint8Array.of(0x42, 0x24), { stream: true }),
+  iso.decode(Uint8Array.of(0x22, 0x1b, 0x28), { stream: true }),
+  iso.decode(Uint8Array.of(0x42)),
+], ['', '', 'あ', '']);
+
+const gb = new TextDecoder('gb18030');
+assert.deepEqual([
+  gb.decode(Uint8Array.of(0x94), { stream: true }),
+  gb.decode(Uint8Array.of(0x39), { stream: true }),
+  gb.decode(Uint8Array.of(0xfc), { stream: true }),
+  gb.decode(Uint8Array.of(0x36)),
+], ['', '', '', '😀']);
+
+console.log('legacy textdecoder ok');
+",
+        )],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::http2-exports",
         directory: "http2-exports",
         entry: "/app/main.js",
@@ -5991,6 +6672,130 @@ assert.equal(validHeader('bad name', 'value'), false);
 assert.equal(validHeader('x-test', 'bad\r\nvalue'), false);
 console.log('http common header validation ok');
 "#,
+        )],
+        capabilities: &["assert", "http"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::http-writehead-headers",
+        directory: "http-writehead-headers",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const http = require('node:http');
+
+function request(server, path) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(
+      { hostname: '127.0.0.1', port: server.address().port, path },
+      (res) => {
+        res.resume();
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, rawHeaders: res.rawHeaders }));
+      },
+    );
+    req.on('error', reject);
+  });
+}
+
+(async () => {
+  const shared = ['1', '2'];
+  const server = http.createServer((req, res) => {
+    if (req.url === '/flat') {
+      res.setHeader('x-pre', '0');
+      res.setHeader('set-cookie', 'old=0');
+      res.writeHead(200, 'OK', [
+        'x-custom', 'yes',
+        'set-cookie', 'a=1',
+        'set-cookie', 'b=2',
+        'x-num', 123,
+        'x-arr', shared,
+        'x-arr', '3',
+        'x-mix', '1',
+        'x-mix', ['2', '3'],
+      ]);
+      res.end('ok');
+      return;
+    }
+    if (req.url === '/nested') {
+      res.writeHead(200, 'OK', [
+        ['x-nest', '1'],
+        ['x-nest', '2'],
+        ['set-cookie', 'c=3'],
+        ['set-cookie', 'd=4'],
+      ]);
+      res.end('ok');
+      return;
+    }
+    if (req.url === '/empty') {
+      res.writeHead(200, 'OK', []);
+      res.end('ok');
+      return;
+    }
+    if (req.url === '/odd') {
+      assert.throws(
+        () => res.writeHead(200, 'OK', ['x-odd']),
+        { code: 'ERR_INVALID_ARG_VALUE' },
+      );
+      res.writeHead(200, { 'x-obj': 'ok', 'set-cookie': ['e=5', 'f=6'] });
+      res.end('ok');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const flat = await request(server, '/flat');
+    assert.equal(flat.status, 200);
+    assert.equal(flat.headers['x-pre'], '0');
+    assert.equal(flat.headers['x-custom'], 'yes');
+    assert.equal(flat.headers['x-num'], '123');
+    assert.deepEqual(flat.headers['set-cookie'], ['a=1', 'b=2']);
+    assert.deepEqual(shared, ['1', '2']);
+    const rawPairs = [];
+    for (let i = 0; i < flat.rawHeaders.length; i += 2) {
+      rawPairs.push([flat.rawHeaders[i].toLowerCase(), flat.rawHeaders[i + 1]]);
+    }
+    assert.deepEqual(
+      rawPairs.filter(([k]) => k === 'x-arr'),
+      [['x-arr', '1'], ['x-arr', '2'], ['x-arr', '3']],
+    );
+    assert.deepEqual(
+      rawPairs.filter(([k]) => k === 'x-mix'),
+      [['x-mix', '1'], ['x-mix', '2'], ['x-mix', '3']],
+    );
+
+    const nested = await request(server, '/nested');
+    assert.equal(nested.status, 200);
+    assert.deepEqual(nested.headers['set-cookie'], ['c=3', 'd=4']);
+    const nestedRaw = [];
+    for (let i = 0; i < nested.rawHeaders.length; i += 2) {
+      nestedRaw.push([nested.rawHeaders[i].toLowerCase(), nested.rawHeaders[i + 1]]);
+    }
+    assert.deepEqual(
+      nestedRaw.filter(([k]) => k === 'x-nest'),
+      [['x-nest', '1'], ['x-nest', '2']],
+    );
+
+    const empty = await request(server, '/empty');
+    assert.equal(empty.status, 200);
+
+    const odd = await request(server, '/odd');
+    assert.equal(odd.status, 200);
+    assert.equal(odd.headers['x-obj'], 'ok');
+    assert.deepEqual(odd.headers['set-cookie'], ['e=5', 'f=6']);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  console.log('http writeHead headers ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
         )],
         capabilities: &["assert", "http"],
         error: None,
@@ -6589,6 +7394,59 @@ parentPort.on('message', (message) => parentPort.postMessage({ echo: message }))
         error: None,
     },
     PackedTest {
+        name: "packed::worker-transferred-message-port",
+        directory: "worker-transferred-message-port",
+        entry: "/app/main.mjs",
+        files: &[
+            (
+                "/app/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+import {
+  MessageChannel,
+  Worker,
+  receiveMessageOnPort,
+} from 'node:worker_threads';
+
+const signal = new Int32Array(new SharedArrayBuffer(4));
+const sub = new MessageChannel();
+const worker = new Worker(new URL('./worker.mjs', import.meta.url), { execArgv: [] });
+worker.on('error', (error) => {
+  console.error(error);
+  process.exit(1);
+});
+worker.postMessage({ signal, port: sub.port1 }, [sub.port1]);
+assert.equal(Atomics.wait(signal, 0, 0, 5000), 'ok');
+assert.deepEqual(receiveMessageOnPort(sub.port2), { message: { result: 'ok' } });
+assert.equal(receiveMessageOnPort(sub.port2), undefined);
+
+const closed = new Promise((resolve) => sub.port2.once('close', resolve));
+sub.port2.on('message', () => {
+  throw new Error('unexpected message after drain');
+});
+await closed;
+await worker.terminate();
+console.log('worker transferred message port ok');
+",
+            ),
+            (
+                "/app/worker.mjs",
+                r"
+import { parentPort } from 'node:worker_threads';
+
+parentPort.on('message', ({ signal, port }) => {
+  port.postMessage({ result: 'ok' });
+  port.close();
+  Atomics.store(signal, 0, 1);
+  Atomics.notify(signal, 0);
+});
+",
+            ),
+        ],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
         name: "packed::esm-dynamic-import-after-tla-dependency",
         directory: "esm-dynamic-import-after-tla-dependency",
         entry: "/app/main.mjs",
@@ -6941,6 +7799,210 @@ console.log('process source maps ok');
 ",
         )],
         capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-report",
+        directory: "process-report",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import process, { report as exportedReport } from 'node:process';
+
+const descriptor = Object.getOwnPropertyDescriptor(process, 'report');
+assert.equal(typeof descriptor.get, 'function');
+assert.equal(descriptor.set, undefined);
+assert.equal(descriptor.enumerable, true);
+assert.equal(descriptor.configurable, true);
+
+const report = process.report;
+assert.equal(exportedReport, report);
+assert.equal(typeof report, 'object');
+assert.deepEqual(Object.keys(report), [
+  'writeReport',
+  'getReport',
+  'directory',
+  'filename',
+  'compact',
+  'excludeNetwork',
+  'signal',
+  'reportOnFatalError',
+  'reportOnSignal',
+  'reportOnUncaughtException',
+  'excludeEnv',
+]);
+assert.equal(report.directory, '');
+assert.equal(report.filename, '');
+assert.equal(report.compact, false);
+assert.equal(report.excludeNetwork, false);
+assert.equal(report.excludeEnv, false);
+assert.equal(report.signal, 'SIGUSR2');
+assert.equal(report.reportOnFatalError, false);
+assert.equal(report.reportOnSignal, false);
+assert.equal(report.reportOnUncaughtException, false);
+
+const snapshot = report.getReport();
+assert.deepEqual(Object.keys(snapshot), [
+  'header',
+  'javascriptStack',
+  'javascriptHeap',
+  'nativeStack',
+  'resourceUsage',
+  'uvthreadResourceUsage',
+  'libuv',
+  'workers',
+  'environmentVariables',
+  'userLimits',
+  'sharedObjects',
+]);
+assert.equal(snapshot.header.reportVersion, 5);
+assert.equal(snapshot.header.event, 'JavaScript API');
+assert.equal(snapshot.header.trigger, 'GetReport');
+assert.equal(snapshot.header.filename, null);
+assert.match(snapshot.header.dumpEventTime, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+assert.match(snapshot.header.dumpEventTimeStamp, /^\d+$/);
+assert.equal(snapshot.header.processId, process.pid);
+assert.equal(snapshot.header.threadId, 0);
+assert.equal(snapshot.header.cwd, process.cwd());
+assert.deepEqual(snapshot.header.commandLine, process.argv);
+assert.equal(snapshot.header.nodejsVersion, process.version);
+assert.equal(snapshot.header.wordSize, 64);
+assert.equal(snapshot.header.arch, process.arch);
+assert.equal(snapshot.header.platform, process.platform);
+assert.deepEqual(snapshot.header.componentVersions, { ...process.versions });
+assert.deepEqual(snapshot.header.release, { ...process.release });
+assert.equal(typeof snapshot.header.osName, 'string');
+assert.equal(typeof snapshot.header.osMachine, 'string');
+assert.equal(typeof snapshot.header.host, 'string');
+assert.ok(Array.isArray(snapshot.header.cpus));
+assert.ok(snapshot.header.cpus.length > 0);
+assert.ok(Array.isArray(snapshot.header.networkInterfaces));
+if (process.platform === 'linux') {
+  assert.equal(typeof snapshot.header.glibcVersionRuntime === 'string' ||
+    snapshot.header.glibcVersionRuntime === undefined, true);
+  assert.ok(Array.isArray(snapshot.sharedObjects));
+}
+assert.equal(snapshot.javascriptStack.message,
+  'Error [ERR_SYNTHETIC]: JavaScript Callstack');
+assert.ok(Array.isArray(snapshot.javascriptStack.stack));
+assert.ok(snapshot.javascriptStack.stack.length > 0);
+assert.deepEqual(snapshot.javascriptStack.errorProperties, { code: 'ERR_SYNTHETIC' });
+assert.equal(typeof snapshot.javascriptHeap.totalMemory, 'number');
+assert.ok(snapshot.javascriptHeap.memoryLimit >= snapshot.javascriptHeap.usedMemory);
+assert.equal(typeof snapshot.javascriptHeap.heapSpaces, 'object');
+assert.ok(Array.isArray(snapshot.nativeStack));
+assert.equal(typeof snapshot.resourceUsage.userCpuSeconds, 'number');
+assert.ok(snapshot.resourceUsage.total_memory > 0);
+assert.ok(snapshot.resourceUsage.rss > 0);
+assert.equal(typeof snapshot.resourceUsage.pageFaults, 'object');
+assert.equal(typeof snapshot.resourceUsage.fsActivity, 'object');
+assert.equal(typeof snapshot.uvthreadResourceUsage.cpuConsumptionPercent, 'number');
+assert.ok(Array.isArray(snapshot.libuv));
+assert.ok(Array.isArray(snapshot.workers));
+assert.equal(typeof snapshot.environmentVariables, 'object');
+assert.deepEqual(snapshot.environmentVariables, { ...process.env });
+assert.equal(typeof snapshot.userLimits, 'object');
+assert.ok(Array.isArray(snapshot.sharedObjects));
+
+const error = new Error('boom');
+error.code = 'EBOOM';
+const errorSnapshot = report.getReport(error);
+assert.equal(errorSnapshot.javascriptStack.message, 'Error: boom');
+assert.ok(errorSnapshot.javascriptStack.stack.length > 0);
+assert.deepEqual(errorSnapshot.javascriptStack.errorProperties, { code: 'EBOOM' });
+assert.deepEqual(report.getReport({}).javascriptStack, {
+  message: 'No stack.',
+  stack: ['Unavailable.'],
+  errorProperties: {},
+});
+
+report.excludeEnv = true;
+report.excludeNetwork = true;
+report.compact = true;
+const excluded = report.getReport();
+assert.equal(Object.hasOwn(excluded, 'environmentVariables'), false);
+assert.equal(Object.hasOwn(excluded.header, 'networkInterfaces'), false);
+assert.equal(Object.keys(excluded).includes('environmentVariables'), false);
+report.excludeEnv = false;
+report.excludeNetwork = false;
+report.compact = false;
+
+const reports = path.join(process.cwd(), 'reports');
+fs.mkdirSync(reports);
+report.directory = reports;
+report.filename = 'configured.json';
+assert.equal(report.writeReport(), 'configured.json');
+const configured = JSON.parse(
+  fs.readFileSync(path.join(reports, 'configured.json'), 'utf8'),
+);
+assert.equal(configured.header.filename, 'configured.json');
+assert.equal(configured.header.event, 'JavaScript API');
+assert.equal(configured.header.trigger, 'API');
+assert.equal(configured.header.processId, process.pid);
+assert.equal(configured.javascriptStack.message,
+  'Error [ERR_SYNTHETIC]: JavaScript Callstack');
+assert.equal(report.writeReport('argument.json'), 'argument.json');
+assert.ok(fs.existsSync(path.join(reports, 'argument.json')));
+
+report.filename = '';
+const generated = report.writeReport();
+assert.match(generated, /^report\.\d{8}\.\d{6}\.\d+\.0\.\d{3}\.json$/);
+const generatedReport = JSON.parse(
+  fs.readFileSync(path.join(reports, generated), 'utf8'),
+);
+assert.equal(generatedReport.header.filename, generated);
+
+report.compact = true;
+assert.equal(report.writeReport('compact.json'), 'compact.json');
+const compact = fs.readFileSync(path.join(reports, 'compact.json'), 'utf8');
+assert.equal(compact.includes('\n  '), false);
+report.compact = false;
+assert.equal(report.writeReport('pretty.json'), 'pretty.json');
+assert.ok(fs.readFileSync(path.join(reports, 'pretty.json'), 'utf8').includes('\n  '));
+
+report.filename = 'errored.json';
+assert.equal(report.writeReport(error), 'errored.json');
+const errored = JSON.parse(
+  fs.readFileSync(path.join(reports, 'errored.json'), 'utf8'),
+);
+assert.equal(errored.javascriptStack.message, 'Error: boom');
+report.filename = '';
+
+report.directory = path.join(reports, 'missing');
+assert.equal(report.writeReport('missing.json'), '');
+report.directory = '';
+const absolute = path.join(reports, 'absolute.json');
+assert.equal(report.writeReport(absolute), absolute);
+assert.ok(fs.existsSync(absolute));
+
+assert.throws(() => report.getReport(null), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => report.writeReport(null), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => report.writeReport('x.json', null), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => { report.directory = 1; }, { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => { report.filename = null; }, { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => { report.compact = 1; }, { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => { report.excludeEnv = 1; }, { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => { report.reportOnSignal = 1; }, { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => { report.signal = 'bogus'; }, { code: 'ERR_UNKNOWN_SIGNAL' });
+assert.throws(() => { report.signal = 7; }, { code: 'ERR_INVALID_ARG_TYPE' });
+
+report.reportOnFatalError = true;
+assert.equal(report.reportOnFatalError, true);
+report.reportOnFatalError = false;
+report.reportOnSignal = true;
+assert.equal(report.reportOnSignal, true);
+report.reportOnSignal = false;
+report.reportOnUncaughtException = true;
+assert.equal(report.reportOnUncaughtException, true);
+report.reportOnUncaughtException = false;
+console.log('process report ok');
+",
+        )],
+        capabilities: &["assert", "fs", "path"],
         error: None,
     },
     PackedTest {
@@ -8713,6 +9775,934 @@ console.log('non-TTY stdin surface ok');
         capabilities: &["assert", "readline"],
         error: None,
     },
+    PackedTest {
+        name: "packed::navigator-global",
+        directory: "navigator-global",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+'use strict';
+const assert = require('node:assert/strict');
+
+const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+assert.equal(typeof navigatorDescriptor.get, 'function');
+assert.equal(navigatorDescriptor.get.name, 'get navigator');
+assert.equal(navigatorDescriptor.get.length, 0);
+assert.equal(navigatorDescriptor.set, undefined);
+assert.equal(navigatorDescriptor.enumerable, true);
+assert.equal(navigatorDescriptor.configurable, true);
+
+const NavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'Navigator');
+assert.equal(NavigatorDescriptor.value, Navigator);
+assert.equal(NavigatorDescriptor.writable, true);
+assert.equal(NavigatorDescriptor.enumerable, false);
+assert.equal(NavigatorDescriptor.configurable, true);
+
+// Loading navigator must not read mutable process properties like Node's
+// internal/navigator.
+const saved = {};
+let processRead = false;
+for (const name of ['platform', 'arch', 'version']) {
+  saved[name] = Object.getOwnPropertyDescriptor(process, name);
+  const original = process[name];
+  Object.defineProperty(process, name, {
+    configurable: true,
+    get() { processRead = true; return original; },
+  });
+}
+try {
+  void navigator;
+} finally {
+  for (const name of ['platform', 'arch', 'version']) {
+    Object.defineProperty(process, name, saved[name]);
+  }
+}
+assert.equal(processRead, false);
+
+assert.equal(typeof navigator, 'object');
+assert.equal(navigator instanceof Navigator, true);
+assert.equal(Object.getPrototypeOf(navigator), Navigator.prototype);
+assert.deepEqual(Reflect.ownKeys(navigator), []);
+assert.equal(Object.prototype.toString.call(navigator), '[object Object]');
+assert.equal(typeof navigator.userAgent, 'string');
+assert.equal(navigator.userAgent, `Node.js/${process.versions.node.split('.')[0]}`);
+assert.equal(typeof navigator.platform, 'string');
+let expectedPlatform;
+if (process.platform === 'darwin') expectedPlatform = 'MacIntel';
+else if (process.platform === 'win32') expectedPlatform = 'Win32';
+else if (process.platform === 'linux') {
+  expectedPlatform = process.arch === 'ia32' ? 'Linux i686'
+    : process.arch === 'x64' ? 'Linux x86_64'
+    : `Linux ${process.arch}`;
+} else expectedPlatform = navigator.platform;
+assert.equal(navigator.platform, expectedPlatform);
+assert.equal(typeof navigator.hardwareConcurrency, 'number');
+assert.equal(Number.isInteger(navigator.hardwareConcurrency), true);
+assert.equal(navigator.hardwareConcurrency, require('node:os').availableParallelism());
+assert.equal(typeof navigator.language, 'string');
+assert.ok(navigator.language.length > 0);
+assert.equal(Array.isArray(navigator.languages), true);
+assert.equal(navigator.languages.length, 1);
+assert.equal(navigator.languages[0], navigator.language);
+assert.equal(Object.isFrozen(navigator.languages), true);
+assert.equal(navigator.languages, navigator.languages);
+assert.throws(() => { navigator.languages[0] = 'foo'; }, TypeError);
+
+for (const name of ['hardwareConcurrency', 'language', 'languages', 'userAgent', 'platform']) {
+  const descriptor = Object.getOwnPropertyDescriptor(Navigator.prototype, name);
+  assert.equal(typeof descriptor.get, 'function', name);
+  assert.equal(descriptor.set, undefined, name);
+  assert.equal(descriptor.enumerable, true, name);
+  assert.equal(descriptor.configurable, true, name);
+  assert.throws(() => Navigator.prototype[name], { name: 'TypeError' });
+  assert.throws(() => Reflect.get(Navigator.prototype, name, {}), { name: 'TypeError' });
+}
+assert.throws(() => new Navigator(), {
+  name: 'TypeError',
+  message: 'Illegal constructor',
+  code: 'ERR_ILLEGAL_CONSTRUCTOR',
+});
+
+// A property override on the instance wins, while languages stays cached.
+const languageBeforeOverride = navigator.language;
+Object.defineProperty(navigator, 'language', { value: 'for-testing' });
+assert.equal(navigator.language, 'for-testing');
+assert.equal(navigator.languages[0], languageBeforeOverride);
+console.log('navigator global ok');
+",
+        )],
+        capabilities: &["assert", "os"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::sea-default-not-sea",
+        directory: "sea-default-not-sea",
+        entry: "/app/main.js",
+        files: &[(
+            "/app/main.js",
+            r"
+const assert = require('node:assert/strict');
+const sea = require('node:sea');
+
+assert.equal(sea.isSea(), false);
+for (const call of [
+  () => sea.getAsset('config.json'),
+  () => sea.getAsset('config.json', 'utf8'),
+  () => sea.getRawAsset('config.json'),
+  () => sea.getAssetAsBlob('config.json'),
+  () => sea.getAssetKeys(),
+]) {
+  assert.throws(call, { code: 'ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION' });
+}
+assert.throws(() => sea.getAsset(1), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => sea.getAsset('config.json', 1), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.equal(process.features.sea, false);
+console.log('sea default ok');
+",
+        )],
+        capabilities: &["assert", "sea"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::http-node26-exports",
+        directory: "http-node26-exports",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r#"
+import assert from 'node:assert/strict';
+import http, {
+  CloseEvent,
+  MessageEvent,
+  setGlobalProxyFromEnv,
+  setMaxIdleHTTPParsers,
+  validateHeaderName,
+  validateHeaderValue,
+  isValidHeaderName,
+  isValidHeaderValue,
+  WebSocket,
+  websocketMask,
+  websocketUnmask,
+} from 'node:http';
+
+for (const name of [
+  'validateHeaderName',
+  'validateHeaderValue',
+  'isValidHeaderName',
+  'isValidHeaderValue',
+  'setMaxIdleHTTPParsers',
+  'setGlobalProxyFromEnv',
+  'websocketMask',
+  'websocketUnmask',
+]) {
+  assert.equal(typeof http[name], 'function', name);
+}
+assert.equal(validateHeaderName, http.validateHeaderName);
+assert.equal(validateHeaderValue, http.validateHeaderValue);
+assert.equal(isValidHeaderName, http.isValidHeaderName);
+assert.equal(isValidHeaderValue, http.isValidHeaderValue);
+assert.equal(setMaxIdleHTTPParsers, http.setMaxIdleHTTPParsers);
+assert.equal(setGlobalProxyFromEnv, http.setGlobalProxyFromEnv);
+assert.equal(websocketMask, http.websocketMask);
+assert.equal(websocketUnmask, http.websocketUnmask);
+
+validateHeaderName('X-Test');
+assert.equal(isValidHeaderName('x-test'), true);
+assert.equal(isValidHeaderName('bad name'), false);
+assert.equal(isValidHeaderName(''), false);
+assert.equal(isValidHeaderName(12), false);
+assert.throws(() => validateHeaderName('bad name'), {
+  name: 'TypeError',
+  code: 'ERR_INVALID_HTTP_TOKEN',
+  message: 'Header name must be a valid HTTP token ["bad name"]',
+});
+assert.throws(() => validateHeaderName('bad name', 'Custom'), {
+  code: 'ERR_INVALID_HTTP_TOKEN',
+  message: 'Custom must be a valid HTTP token ["bad name"]',
+});
+
+validateHeaderValue('X-Test', 'value');
+assert.equal(isValidHeaderValue('value'), true);
+assert.equal(isValidHeaderValue('bad\nvalue'), false);
+assert.equal(isValidHeaderValue('bad\x00value'), false);
+assert.equal(isValidHeaderValue('bad\x01value', { httpValidation: 'relaxed' }), true);
+assert.equal(isValidHeaderValue(undefined), false);
+assert.equal(isValidHeaderValue(null), true);
+assert.throws(() => validateHeaderValue('X-Test', undefined), {
+  name: 'TypeError',
+  code: 'ERR_HTTP_INVALID_HEADER_VALUE',
+  message: 'Invalid value "undefined" for header "X-Test"',
+});
+assert.throws(() => validateHeaderValue('X-Test', 'bad\nvalue'), {
+  name: 'TypeError',
+  code: 'ERR_INVALID_CHAR',
+  message: 'Invalid character in header content ["X-Test"]',
+});
+assert.throws(() => isValidHeaderValue('a', { httpValidation: 'bad' }), {
+  code: 'ERR_INVALID_ARG_VALUE',
+});
+
+setMaxIdleHTTPParsers(1);
+assert.throws(() => setMaxIdleHTTPParsers(0), { code: 'ERR_OUT_OF_RANGE' });
+assert.throws(() => setMaxIdleHTTPParsers('1'), { code: 'ERR_INVALID_ARG_TYPE' });
+
+const key = Buffer.from([1, 2, 3, 4]);
+const source = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
+const masked = Buffer.alloc(4);
+assert.equal(websocketMask(source, key, masked, 0, 4), undefined);
+assert.deepEqual([...masked], [0xdf, 0xaf, 0xbd, 0xeb]);
+assert.equal(websocketUnmask(masked, key), undefined);
+assert.deepEqual([...masked], [...source]);
+assert.equal(websocketMask(source, key, masked, 2, 2), undefined);
+assert.deepEqual([...masked], [0xde, 0xad, 0xdf, 0xaf]);
+assert.throws(() => websocketMask(source, Buffer.alloc(3), masked, 0, 4), {
+  code: 'ERR_INVALID_ARG_VALUE',
+});
+assert.throws(() => websocketUnmask(masked, 1), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => websocketMask(source, key, masked, 0, 5), {
+  code: 'ERR_OUT_OF_RANGE',
+});
+
+assert.equal(Object.hasOwn(http, 'WebSocket'), true);
+assert.equal(Object.hasOwn(http, 'CloseEvent'), true);
+assert.equal(Object.hasOwn(http, 'MessageEvent'), true);
+assert.equal(CloseEvent, http.CloseEvent);
+assert.equal(MessageEvent, http.MessageEvent);
+assert.equal(WebSocket, http.WebSocket);
+assert.equal(typeof CloseEvent, 'function');
+assert.equal(typeof MessageEvent, 'function');
+assert.equal(typeof WebSocket, 'function');
+assert.equal(WebSocket, globalThis.WebSocket);
+assert.equal(CloseEvent, globalThis.CloseEvent);
+assert.equal(MessageEvent, globalThis.MessageEvent);
+
+assert.equal(typeof setGlobalProxyFromEnv({}), 'function');
+const originalAgent = http.globalAgent;
+const restore = setGlobalProxyFromEnv({ http_proxy: 'http://127.0.0.1:8080' });
+assert.equal(typeof restore, 'function');
+assert.notEqual(http.globalAgent, originalAgent);
+assert.equal(http.globalAgent.options.proxyEnv.http_proxy, 'http://127.0.0.1:8080');
+restore();
+assert.equal(http.globalAgent, originalAgent);
+assert.throws(() => setGlobalProxyFromEnv(null), { code: 'ERR_INVALID_ARG_TYPE' });
+assert.throws(() => setGlobalProxyFromEnv({ http_proxy: 'not a url' }), {
+  code: 'ERR_PROXY_INVALID_CONFIG',
+});
+assert.throws(() => setGlobalProxyFromEnv({ http_proxy: 'http://x\r\nInjected: 1' }), {
+  code: 'ERR_PROXY_INVALID_CONFIG',
+});
+console.log('http node26 exports ok');
+"#,
+        )],
+        capabilities: &["assert", "http"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::net-ready-state",
+        directory: "net-ready-state",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const net = require('node:net');
+
+(async () => {
+  const server = net.createServer({ allowHalfOpen: true }, (peer) => {
+    assert.equal(peer.readyState, 'open');
+    peer.on('data', () => {});
+    peer.on('end', () => {
+      assert.equal(peer.readyState, 'writeOnly');
+      peer.end('bye\n');
+      assert.equal(peer.readyState, 'closed');
+    });
+    peer.on('finish', () => assert.equal(peer.readyState, 'closed'));
+    peer.on('close', () => assert.equal(peer.readyState, 'closed'));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const client = net.connect({
+    port: server.address().port,
+    host: '127.0.0.1',
+    allowHalfOpen: true,
+  });
+  assert.equal(client.readyState, 'opening');
+  await new Promise((resolve, reject) => {
+    client.once('connect', resolve);
+    client.once('error', reject);
+  });
+  assert.equal(client.readyState, 'open');
+  const chunks = [];
+  client.on('data', (chunk) => chunks.push(chunk));
+  let finished = false;
+  client.on('finish', () => {
+    finished = true;
+    assert.equal(client.readyState, 'readOnly');
+  });
+  client.end('ping\n');
+  assert.equal(client.readyState, 'readOnly');
+  await new Promise((resolve) => client.once('end', resolve));
+  assert.equal(finished, true);
+  assert.equal(Buffer.concat(chunks).toString(), 'bye\n');
+  assert.equal(client.readyState, 'closed');
+  client.destroy();
+  assert.equal(client.readyState, 'closed');
+  await new Promise((resolve) => server.close(resolve));
+  console.log('net ready state ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "net"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::inspector-promises",
+        directory: "inspector-promises",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import inspectorPromises, {
+  DOMStorage,
+  Network,
+  NetworkResources,
+  Session,
+  close,
+  console as inspectorConsole,
+  open,
+  url,
+  waitForDebugger,
+} from 'node:inspector/promises';
+import { Session as InspectorSession } from 'node:inspector';
+
+assert.equal(typeof inspectorPromises.Session, 'function');
+assert.equal(typeof Session, 'function');
+assert.equal(typeof InspectorSession, 'function');
+assert.equal(typeof inspectorConsole.log, 'function');
+assert.equal(typeof open, 'function');
+assert.equal(typeof close, 'function');
+assert.equal(typeof url, 'function');
+assert.equal(typeof waitForDebugger, 'function');
+assert.equal(typeof Network.requestWillBeSent, 'function');
+assert.equal(typeof NetworkResources.put, 'function');
+assert.equal(typeof DOMStorage.registerStorage, 'function');
+assert.equal(globalThis.__thinpack_builtin_modules.includes('node:inspector/promises'), true);
+
+const session = new Session();
+assert.throws(() => session.connect(), { code: 'ERR_NOT_IMPLEMENTED' });
+const pending = session.post('Runtime.evaluate');
+assert.ok(pending instanceof Promise);
+await assert.rejects(pending, { code: 'ERR_NOT_IMPLEMENTED' });
+assert.throws(() => open(), { code: 'ERR_NOT_IMPLEMENTED' });
+assert.throws(() => Network.requestWillBeSent({}), { code: 'ERR_NOT_IMPLEMENTED' });
+console.log('inspector promises ok');
+",
+        )],
+        capabilities: &["assert", "inspector"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::http-proxy-routing",
+        directory: "http-proxy-routing",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const http = require('node:http');
+
+(async () => {
+  const seen = [];
+  const proxy = http.createServer((req, res) => {
+    seen.push({ url: req.url, auth: req.headers['proxy-authorization'] });
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('via-proxy:' + req.url);
+  });
+  const direct = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('direct:' + req.url);
+  });
+  await Promise.all([
+    new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve)),
+    new Promise((resolve) => direct.listen(0, '127.0.0.1', resolve)),
+  ]);
+  const proxyPort = proxy.address().port;
+  const directPort = direct.address().port;
+
+  const get = (url) => new Promise((resolve, reject) => {
+    http.get(url, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { body += chunk; });
+      res.on('end', () => resolve(body));
+    }).on('error', reject);
+  });
+
+  const restore = http.setGlobalProxyFromEnv({
+    HTTP_PROXY: `http://alice:s3cr3t@127.0.0.1:${proxyPort}`,
+    NO_PROXY: `127.0.0.1:${directPort}`,
+  });
+  try {
+    const proxiedBody = await get('http://example.test:8080/hello?x=1');
+    assert.equal(proxiedBody, 'via-proxy:http://example.test:8080/hello?x=1');
+    assert.equal(seen.length, 1);
+    assert.equal(
+      seen[0].auth,
+      'Basic ' + Buffer.from('alice:s3cr3t').toString('base64'),
+    );
+
+    const directBody = await get(`http://127.0.0.1:${directPort}/bypass`);
+    assert.equal(directBody, 'direct:/bypass');
+    assert.equal(seen.length, 1);
+  } finally {
+    restore();
+    await Promise.all([
+      new Promise((resolve) => proxy.close(resolve)),
+      new Promise((resolve) => direct.close(resolve)),
+    ]);
+  }
+  console.log('http proxy routing ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "buffer", "http"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::worker-eval-auto-esm",
+        directory: "worker-eval-auto-esm",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { Worker } = require('node:worker_threads');
+
+(async () => {
+  const esmWorker = new Worker(
+    `import { parentPort } from 'node:worker_threads';
+     const value = await Promise.resolve(42);
+     parentPort.postMessage({ kind: 'esm', value });`,
+    { eval: true },
+  );
+  const esmMsg = await new Promise((resolve, reject) => {
+    esmWorker.once('message', resolve);
+    esmWorker.once('error', reject);
+  });
+  assert.deepEqual(esmMsg, { kind: 'esm', value: 42 });
+
+  const cjsWorker = new Worker(
+    `const { parentPort } = require('node:worker_threads');
+     parentPort.postMessage({ kind: 'cjs', hasExports: typeof exports === 'object' });`,
+    { eval: true },
+  );
+  const cjsMsg = await new Promise((resolve, reject) => {
+    cjsWorker.once('message', resolve);
+    cjsWorker.once('error', reject);
+  });
+  assert.deepEqual(cjsMsg, { kind: 'cjs', hasExports: true });
+  console.log('worker eval auto esm ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::crypto-sha224-and-rsa-pss",
+        directory: "crypto-sha224-and-rsa-pss",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+
+assert.equal(crypto.getHashes().includes('sha224'), true);
+assert.equal(
+  crypto.createHash('sha224').update('abc').digest('hex'),
+  '23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7',
+);
+assert.equal(
+  crypto.createHmac('sha-224', 'key').update('abc').digest('hex').length,
+  56,
+);
+assert.equal(crypto.pbkdf2Sync('pass', 'salt', 2, 28, 'sha224').length, 28);
+
+const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa-pss', {
+  modulusLength: 1024,
+  hashAlgorithm: 'sha256',
+  mgf1HashAlgorithm: 'sha384',
+  saltLength: 20,
+});
+assert.equal(publicKey.asymmetricKeyType, 'rsa-pss');
+assert.equal(publicKey.asymmetricKeyDetails.hashAlgorithm, 'sha256');
+assert.equal(publicKey.asymmetricKeyDetails.mgf1HashAlgorithm, 'sha384');
+assert.equal(publicKey.asymmetricKeyDetails.saltLength, 20);
+
+const data = Buffer.from('thinpack pss payload');
+const sig = crypto.sign('sha256', data, privateKey);
+assert.equal(crypto.verify('sha256', data, publicKey, sig), true);
+assert.equal(crypto.verify('sha256', Buffer.from('other'), publicKey, sig), false);
+assert.throws(
+  () => crypto.sign('sha512', data, privateKey),
+  { code: 'ERR_OSSL_DIGEST_NOT_ALLOWED' },
+);
+assert.throws(
+  () => crypto.sign('sha256', data, { key: privateKey, saltLength: 10 }),
+  { code: 'ERR_OSSL_PSS_SALTLEN_TOO_SMALL' },
+);
+
+const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 });
+const pssSig = crypto.sign('sha256', data, {
+  key: rsa.privateKey,
+  padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
+  saltLength: 32,
+});
+assert.equal(
+  crypto.verify('sha256', data, {
+    key: rsa.publicKey,
+    padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
+    saltLength: 32,
+  }, pssSig),
+  true,
+);
+console.log('crypto sha224 and rsa-pss ok');
+",
+        )],
+        capabilities: &["assert", "buffer", "crypto"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::vm-script-cached-data",
+        directory: "vm-script-cached-data",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+(async () => {
+  assert.throws(() => new vm.Script('const = ;'), SyntaxError);
+
+  const first = new vm.Script('x + 1', {
+    filename: 'calc.js',
+    produceCachedData: true,
+  });
+  assert.equal(first.cachedDataProduced, true);
+  assert.ok(Buffer.isBuffer(first.cachedData) && first.cachedData.length > 0);
+  const created = first.createCachedData();
+  assert.ok(Buffer.isBuffer(created) && created.equals(first.cachedData));
+  assert.equal(first.runInNewContext({ x: 41 }), 42);
+
+  const hit = new vm.Script('x + 1', {
+    filename: 'calc.js',
+    cachedData: created,
+  });
+  assert.equal(hit.cachedDataRejected, false);
+  assert.equal(hit.runInNewContext({ x: 99 }), 100);
+
+  const miss = new vm.Script('x + 1', {
+    filename: 'calc.js',
+    cachedData: Buffer.from('invalid-cache'),
+  });
+  assert.equal(miss.cachedDataRejected, true);
+  assert.equal(miss.runInNewContext({ x: 4 }), 5);
+
+  const withImport = new vm.Script('import("./virtual.js")', {
+    importModuleDynamically: async (specifier, referrer) => {
+      assert.equal(specifier, './virtual.js');
+      assert.equal(referrer, withImport);
+      return { value: 7 };
+    },
+  });
+  // Another script sharing the default filename must not clobber withImport's callback.
+  const other = new vm.Script('1 + 1');
+  assert.equal(other.runInThisContext(), 2);
+  assert.deepEqual(await withImport.runInThisContext(), { value: 7 });
+  console.log('vm script cached data ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+"#,
+        )],
+        capabilities: &["assert", "buffer", "vm"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-report-uncaught-exception",
+        directory: "process-report-uncaught-exception",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+
+if (process.argv[2] === 'child') {
+  process.report.directory = process.argv[3];
+  process.report.filename = 'uncaught.json';
+  process.report.reportOnUncaughtException = true;
+  throw new Error('uncaught-boom');
+}
+
+const dir = fs.mkdtempSync(path.join(process.cwd(), 'report-'));
+const result = spawnSync(process.execPath, ['child', dir], { encoding: 'utf8' });
+assert.notEqual(result.status, 0);
+const reportPath = path.join(dir, 'uncaught.json');
+assert.equal(fs.existsSync(reportPath), true);
+const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+assert.equal(report.header.event, 'Exception');
+assert.equal(report.header.trigger, 'Exception');
+console.log('process report uncaught ok');
+",
+        )],
+        capabilities: &["assert", "child_process", "fs", "path"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::self-exec-flags-and-env-file",
+        directory: "self-exec-flags-and-env-file",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r#"
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const version = spawnSync(process.execPath, ['-v'], { encoding: 'utf8' });
+assert.equal(version.status, 0);
+assert.equal(version.stdout.trim(), process.version);
+
+const printed = spawnSync(process.execPath, ['-p', '20 + 22'], { encoding: 'utf8' });
+assert.equal(printed.status, 0);
+assert.equal(printed.stdout.trim(), '42');
+
+const envFile = path.join(process.cwd(), 'test.env');
+fs.writeFileSync(envFile, '# comment\nFROM_DOTENV=hello_sea\nexport QUOTED="line1\\nline2"\n');
+const evalRes = spawnSync(
+  process.execPath,
+  ['-e', 'console.log(process.env.FROM_DOTENV + "|" + JSON.stringify(process.env.QUOTED))'],
+  {
+    encoding: 'utf8',
+    env: { ...process.env, NODE_OPTIONS: `--env-file=${envFile}` },
+  },
+);
+assert.equal(evalRes.status, 0, evalRes.stderr);
+assert.equal(evalRes.stdout.trim(), 'hello_sea|"line1\\nline2"');
+console.log('self exec flags and env file ok');
+"#,
+        )],
+        capabilities: &["assert", "child_process", "fs", "path"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::intl-format-range-and-day-period",
+        directory: "intl-format-range-and-day-period",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+
+const dp = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'UTC',
+  hour: 'numeric',
+  dayPeriod: 'short',
+});
+assert.equal(dp.resolvedOptions().dayPeriod, 'short');
+assert.equal(dp.format(new Date('2026-01-15T12:00:00Z')), '12 noon');
+assert.equal(dp.format(new Date('2026-01-15T22:00:00Z')), '10 at night');
+
+const rangeFmt = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'UTC',
+  year: 'numeric',
+  month: 'short',
+  day: 'numeric',
+});
+const start = new Date('2026-01-15T00:00:00Z');
+const end = new Date('2026-01-20T00:00:00Z');
+assert.equal(rangeFmt.formatRange(start, end), 'Jan 15\u2009\u2013\u200920, 2026');
+const sameParts = rangeFmt.formatRangeToParts(start, start);
+assert.equal(sameParts.every((p) => p.source === 'shared'), true);
+const diffParts = rangeFmt.formatRangeToParts(start, end);
+assert.equal(diffParts.some((p) => p.source === 'startRange'), true);
+assert.equal(diffParts.some((p) => p.source === 'endRange'), true);
+console.log('intl formatRange and dayPeriod ok');
+",
+        )],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::web-locks-and-domain-events",
+        directory: "web-locks-and-domain-events",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+
+(async () => {
+  const order = [];
+  let syncAfterRequest = false;
+  const p1 = navigator.locks.request('res', async (lock) => {
+    assert.equal(syncAfterRequest, true);
+    assert.equal(lock.name, 'res');
+    assert.equal(lock.mode, 'exclusive');
+    order.push('first-start');
+    const state = await navigator.locks.query();
+    assert.equal(state.held.length, 1);
+    const unavailable = await navigator.locks.request('res', { ifAvailable: true }, (l) => l);
+    assert.equal(unavailable, null);
+    order.push('first-end');
+    return 1;
+  });
+  syncAfterRequest = true;
+  const p2 = navigator.locks.request('res', async () => {
+    order.push('second');
+    return 2;
+  });
+  assert.deepEqual(await Promise.all([p1, p2]), [1, 2]);
+  assert.deepEqual(order, ['first-start', 'first-end', 'second']);
+
+  assert.equal(EventEmitter.usingDomains, false);
+  const domain = require('node:domain');
+  assert.equal(EventEmitter.usingDomains, true);
+  const d = domain.create();
+  let caught = null;
+  d.on('error', (err) => { caught = err; });
+  d.run(() => {
+    const ee = new EventEmitter();
+    ee.emit('error', new Error('emitter-boom'));
+  });
+  assert.equal(caught.message, 'emitter-boom');
+  assert.equal(caught.domainThrown, false);
+  assert.ok(caught.domainEmitter instanceof EventEmitter);
+  console.log('web locks and domain events ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "domain", "events"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::atomics-wait-async-notify-and-zlib-finish-flush",
+        directory: "atomics-wait-async-notify-and-zlib-finish-flush",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const zlib = require('node:zlib');
+
+(async () => {
+  const sab = new SharedArrayBuffer(16);
+  const ia = new Int32Array(sab);
+  // Wake without changing the memory value (direct Atomics.notify).
+  const w1 = Atomics.waitAsync(ia, 0, 0, 5000);
+  const w2 = Atomics.waitAsync(ia, 0, 0, 5000);
+  assert.equal(w1.async, true);
+  assert.equal(w2.async, true);
+  assert.equal(Atomics.notify(ia, 0, 1), 1);
+  assert.equal(await w1.value, 'ok');
+  assert.equal(Atomics.notify(ia, 0, 1), 1);
+  assert.equal(await w2.value, 'ok');
+
+  assert.equal(zlib.constants.ZSTD_e_flush, 1);
+  const full = zlib.deflateSync(Buffer.from('hello finishFlush'), {
+    finishFlush: zlib.constants.Z_FINISH,
+  });
+  const syncOnly = zlib.deflateSync(Buffer.from('hello finishFlush'), {
+    finishFlush: zlib.constants.Z_SYNC_FLUSH,
+  });
+  assert.notDeepEqual(full, syncOnly);
+  assert.equal(
+    zlib.inflateSync(syncOnly, { finishFlush: zlib.constants.Z_SYNC_FLUSH }).toString(),
+    'hello finishFlush',
+  );
+  assert.throws(
+    () => zlib.deflateSync(Buffer.from('x'), { flush: 999 }),
+    { code: 'ERR_OUT_OF_RANGE' },
+  );
+  console.log('atomics waitAsync and zlib finishFlush ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "buffer", "zlib"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::repl-history-save-load-and-tla",
+        directory: "repl-history-save-load-and-tla",
+        entry: "/app/main.cjs",
+        files: &[(
+            "/app/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const repl = require('node:repl');
+const { PassThrough } = require('node:stream');
+
+(async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let printed = '';
+  output.on('data', (chunk) => { printed += chunk.toString('utf8'); });
+
+  const server = repl.start({
+    input,
+    output,
+    terminal: false,
+    prompt: '> ',
+  });
+
+  const histFile = path.join(process.cwd(), 'repl.hist');
+  await new Promise((resolve, reject) => {
+    server.setupHistory(histFile, (err) => (err ? reject(err) : resolve()));
+  });
+
+  const [cmdHits, cmdFilter] = server.completer('.he');
+  assert.deepEqual(cmdHits, ['.help']);
+  assert.equal(cmdFilter, '.he');
+
+  input.write('const answer = await Promise.resolve(42)\n');
+  input.write('answer + 1\n');
+  const saveFile = path.join(process.cwd(), 'saved.js');
+  input.write(`.save ${saveFile}\n`);
+  input.write('.exit\n');
+  await new Promise((resolve) => server.once('exit', resolve));
+
+  assert.equal(server.context.answer, 42);
+  assert.match(printed, /43/);
+  assert.equal(fs.existsSync(saveFile), true);
+  assert.match(fs.readFileSync(saveFile, 'utf8'), /answer \+ 1/);
+  assert.equal(fs.existsSync(histFile), true);
+  console.log('repl enhancements ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "fs", "path", "repl", "stream"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::test-runner-filters-junit-and-global-setup",
+        directory: "test-runner-filters-junit-and-global-setup",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r#"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { run } from 'node:test';
+import { junit } from 'node:test/reporters';
+
+const dir = fs.mkdtempSync(path.join(process.cwd(), 'ntest-'));
+const setupFile = path.join(dir, 'setup.mjs');
+const testFile = path.join(dir, 'sample.test.mjs');
+fs.writeFileSync(
+  setupFile,
+  `export async function globalSetup() { globalThis.__gsetup = (globalThis.__gsetup || 0) + 1; }
+   export async function globalTeardown() { globalThis.__gteardown = (globalThis.__gteardown || 0) + 1; }\n`,
+);
+fs.writeFileSync(
+  testFile,
+  `import test from 'node:test';
+   import assert from 'node:assert/strict';
+   test('alpha keep', () => { assert.equal(globalThis.__gsetup, 1); });
+   test('beta skip', () => { throw new Error('should be filtered'); });\n`,
+);
+
+let xml = '';
+const stream = run({
+  files: [testFile],
+  testNamePatterns: [/alpha/],
+  globalSetupPath: setupFile,
+}).compose(junit);
+for await (const chunk of stream) xml += chunk;
+
+assert.equal(globalThis.__gsetup, 1);
+assert.equal(globalThis.__gteardown, 1);
+assert.match(xml, /<testsuites>/);
+assert.match(xml, /name="alpha keep"/);
+assert.match(xml, /<skipped type="skipped"/);
+console.log('test runner filters junit globalSetup ok');
+"#,
+        )],
+        capabilities: &["assert", "fs", "path", "test"],
+        error: None,
+    },
 ];
 /// Packed startup cases whose source is generated because the payload is large.
 struct StartupTest {
@@ -8762,6 +10752,7 @@ pub(super) fn print_list(cli: &super::Cli) {
     warm_cache::print_list(cli);
     require_extensions::print_list(cli);
     intl::print_list(cli);
+    sea::print_list(cli);
 }
 
 pub(super) fn execute(cli: &super::Cli) -> bool {
@@ -8784,6 +10775,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
     let tty_count = 0;
     let delegate_count = usize::from(require_extensions::matches(cli));
     let warm_count = usize::from(warm_cache::matches(cli));
+    let sea_count = usize::from(sea::matches(cli));
     let test_count = selected.len()
         + startup.len()
         + stdin::selected(cli).len()
@@ -8791,6 +10783,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         + tty_count
         + warm_count
         + delegate_count
+        + sea_count
         + intl::selected(cli).len();
     if test_count == 0 {
         return true;
@@ -8857,6 +10850,7 @@ pub(super) fn execute(cli: &super::Cli) -> bool {
         );
     }
     run_intl_tests(cli, &mut passed, &mut failed);
+    run_sea_test(cli, &mut passed, &mut failed);
     println!("packed test result: {passed} passed; {failed} failed");
     failed == 0
 }
@@ -8905,6 +10899,19 @@ fn run_intl_tests(cli: &super::Cli, passed: &mut usize, failed: &mut usize) {
         report(
             test.name,
             intl::run_test(test),
+            started.elapsed(),
+            passed,
+            failed,
+        );
+    }
+}
+
+fn run_sea_test(cli: &super::Cli, passed: &mut usize, failed: &mut usize) {
+    if sea::matches(cli) {
+        let started = Instant::now();
+        report(
+            sea::NAME,
+            sea::run_test(),
             started.elapsed(),
             passed,
             failed,
@@ -9038,6 +11045,17 @@ fn run_self_script_test(binary: &Path, directory: &Path) -> super::Outcome {
         Some("SUB_RAN direct"),
     ) {
         return super::Outcome::Failed(format!("direct payload script run failed:\n{report}"));
+    }
+    if let super::Outcome::Failed(report) = run_binary_with_args(
+        binary,
+        directory,
+        &["--", "/app/sub.cjs", "direct-dash"],
+        None,
+        Some("SUB_RAN direct-dash"),
+    ) {
+        return super::Outcome::Failed(format!(
+            "direct payload script after -- run failed:\n{report}"
+        ));
     }
     let host_script = directory.join("host-arg.cjs");
     if let Err(error) = fs::write(&host_script, "console.log('HOST_SHOULD_NOT_RUN');\n") {
@@ -9180,6 +11198,16 @@ fn build_packed_payload(
     capability_roots: &[&str],
     directory: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    build_packed_payload_with_assets(entry, source_files, &[], capability_roots, directory)
+}
+
+fn build_packed_payload_with_assets(
+    entry: &str,
+    source_files: &[(&str, &str)],
+    asset_files: &[(&str, &[u8])],
+    capability_roots: &[&str],
+    directory: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let runtime = Path::new(env!("CARGO_BIN_EXE_thinpack-rt"));
     let template = runtime_template(runtime)?;
     let mut blob = Vec::new();
@@ -9195,6 +11223,17 @@ fn build_packed_payload(
         });
         blob.extend_from_slice(contents);
     }
+    let mut assets = Vec::with_capacity(asset_files.len());
+    for &(key, contents) in asset_files {
+        let offset = u64::try_from(blob.len())?;
+        let length = u32::try_from(contents.len())?;
+        assets.push(AssetRecord {
+            key: key.to_owned(),
+            offset,
+            length,
+        });
+        blob.extend_from_slice(contents);
+    }
 
     let capabilities = capabilities(capability_roots);
     let manifest = Manifest {
@@ -9204,7 +11243,7 @@ fn build_packed_payload(
         template,
         files,
         formats: Vec::new(),
-        assets: Vec::new(),
+        assets,
     };
     #[cfg(windows)]
     let name = "packed-test.exe";

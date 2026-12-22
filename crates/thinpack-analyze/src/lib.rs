@@ -1,14 +1,19 @@
+mod ast_util;
 mod cache;
 mod collector;
 mod constants;
 mod discovery;
+mod ecosystem;
+mod encoding_labels;
 mod manifest;
 mod native_addon;
 mod path_calls;
 mod path_util;
 mod payload;
+mod pkg_util;
 mod prebuild;
 mod require;
+mod semantic_util;
 mod session;
 mod static_path;
 mod typescript;
@@ -22,6 +27,7 @@ use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+pub use ecosystem::babel::discover_babel_config_packages;
 pub use payload::{PayloadFile, PayloadSource, virtual_path};
 
 use session::{AnalysisSession, NoStaticDirs};
@@ -79,6 +85,76 @@ impl TargetPlatform {
         };
         Self { os, arch, libc }
     }
+
+    /// Maps a Rust target triple (such as `x86_64-unknown-linux-gnu` or
+    /// `aarch64-apple-darwin`) to npm's `process.platform` / `process.arch` /
+    /// `libc` identity.
+    #[must_use]
+    pub fn from_triple(triple: &str) -> Option<Self> {
+        let mut parts = triple.split('-');
+        let arch = match parts.next()? {
+            "x86_64" | "amd64" => "x64",
+            "aarch64" | "arm64" => "arm64",
+            "i686" | "i586" | "i386" | "x86" => "ia32",
+            "arm" | "armv7" | "armv7l" => "arm",
+            _ => return None,
+        };
+        let rest: Vec<&str> = parts.collect();
+        let os = if rest.contains(&"android") {
+            "android"
+        } else if rest.contains(&"linux") {
+            "linux"
+        } else if rest.contains(&"darwin") {
+            "darwin"
+        } else if rest.contains(&"windows") {
+            "win32"
+        } else if rest.contains(&"freebsd") {
+            "freebsd"
+        } else {
+            return None;
+        };
+        let libc = if os == "linux" {
+            if rest.iter().any(|part| part.starts_with("musl")) {
+                Some("musl")
+            } else if rest.iter().any(|part| part.starts_with("gnu")) {
+                Some("glibc")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Some(Self { os, arch, libc })
+    }
+
+    /// Whether npm `package.json` `os`, `cpu`, and `libc` arrays accept this target.
+    #[must_use]
+    pub fn matches_constraints(&self, os: &[String], cpu: &[String], libc: &[String]) -> bool {
+        matches_platform_constraint(Some(self.os), os)
+            && matches_platform_constraint(Some(self.arch), cpu)
+            && matches_platform_constraint(self.libc, libc)
+    }
+}
+
+fn matches_platform_constraint(actual: Option<&str>, rules: &[String]) -> bool {
+    if rules.is_empty() {
+        return true;
+    }
+    let mut has_positive = false;
+    let mut matched = false;
+    for rule in rules {
+        if let Some(excluded) = rule.strip_prefix('!') {
+            if actual == Some(excluded) {
+                return false;
+            }
+        } else {
+            has_positive = true;
+            if rule == "any" || actual == Some(rule.as_str()) {
+                matched = true;
+            }
+        }
+    }
+    !has_positive || matched
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -247,24 +323,24 @@ fn runtime_package_dir_allowed(name: &str) -> bool {
     if name.starts_with('.') {
         return false;
     }
-    let name = name.to_ascii_lowercase();
-    !matches!(
-        name.as_str(),
-        "test"
-            | "tests"
-            | "__tests__"
-            | "spec"
-            | "specs"
-            | "fixture"
-            | "fixtures"
-            | "docs"
-            | "doc"
-            | "example"
-            | "examples"
-            | "benchmark"
-            | "benchmarks"
-            | "coverage"
-    )
+    ![
+        "test",
+        "tests",
+        "__tests__",
+        "spec",
+        "specs",
+        "fixture",
+        "fixtures",
+        "docs",
+        "doc",
+        "example",
+        "examples",
+        "benchmark",
+        "benchmarks",
+        "coverage",
+    ]
+    .iter()
+    .any(|blocked| name.eq_ignore_ascii_case(blocked))
 }
 
 fn runtime_package_file_allowed(path: &Path) -> bool {
@@ -274,27 +350,34 @@ fn runtime_package_file_allowed(path: &Path) -> bool {
     if name.starts_with('.') || thinpack_resolve::is_typescript(path) {
         return false;
     }
-    let name = name.to_ascii_lowercase();
-    let extension = Path::new(name.as_str())
-        .extension()
-        .and_then(|extension| extension.to_str());
-    if matches!(extension, Some("map" | "md" | "markdown" | "mdx")) {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    if extension.is_some_and(|extension| {
+        ["map", "md", "markdown", "mdx"]
+            .iter()
+            .any(|blocked| extension.eq_ignore_ascii_case(blocked))
+    }) {
         return false;
     }
-    let stem = name
-        .rsplit_once('.')
-        .map_or(name.as_str(), |(stem, _)| stem);
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     let suffix = stem.rsplit('.').next().unwrap_or(stem);
-    if matches!(suffix, "test" | "spec") {
+    if suffix.eq_ignore_ascii_case("test") || suffix.eq_ignore_ascii_case("spec") {
         return false;
     }
-    !(name.starts_with("readme")
-        || name.starts_with("changelog")
-        || name.starts_with("changes")
-        || name.starts_with("history")
-        || name.starts_with("license")
-        || name.starts_with("licence")
-        || name.starts_with("notice"))
+    ![
+        "readme",
+        "changelog",
+        "changes",
+        "history",
+        "license",
+        "licence",
+        "notice",
+    ]
+    .iter()
+    .any(|prefix| {
+        name.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    })
 }
 
 pub(crate) fn record_static_dir(
@@ -456,7 +539,7 @@ impl fmt::Display for Error {
                     "cannot resolve `{specifier}` from {}: {message}",
                     from.display()
                 )?;
-                if is_package_specifier(specifier) {
+                if pkg_util::is_package_specifier(specifier) {
                     let package = thinpack_resolve::package_name(specifier);
                     write!(
                         formatter,
@@ -628,18 +711,6 @@ pub fn analyze_for_target(
         &NoStaticDirs,
         target,
     )
-}
-
-/// Whether `specifier` names a package rather than a relative, absolute, or
-/// builtin module, so `--allow-missing <package>` can exclude it.
-fn is_package_specifier(specifier: &str) -> bool {
-    !specifier.is_empty()
-        && !specifier.starts_with('.')
-        && !specifier.starts_with('/')
-        && !specifier.starts_with('\\')
-        && !specifier.starts_with('#')
-        && !specifier.starts_with("node:")
-        && !Path::new(specifier).is_absolute()
 }
 
 /// How the module graph uses a specifier.

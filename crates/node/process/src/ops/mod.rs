@@ -1,4 +1,5 @@
 mod platform;
+mod report;
 mod signals;
 mod tty;
 
@@ -7,6 +8,7 @@ use thinpack_core::uv::io_error_to_uv;
 use thinpack_core::worker::WorkerContext;
 use thinpack_ops::{JsErrorBox, OpDecl, OpState, OpValue, op2};
 
+use report::{op_process_report_metadata, op_process_report_write};
 use signals::{op_process_signal_close, op_process_signal_open, op_process_signal_wait};
 
 pub(crate) const OPS: &[OpDecl] = &[
@@ -28,6 +30,8 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_process_signal_open(),
     op_process_signal_wait(),
     op_process_signal_close(),
+    op_process_report_metadata(),
+    op_process_report_write(),
 ];
 
 #[op2]
@@ -40,21 +44,17 @@ pub(crate) fn op_process_argv(state: &OpState) -> String {
         argv.extend(context.argv.iter().cloned());
         return argv.join("\0");
     }
-    let (packed, script_from_argv) = state
+    let (packed, script_argv_consumed) = state
         .try_borrow::<Invocation>()
-        .map_or((false, false), |invocation| {
-            (true, invocation.script_from_argv)
+        .map_or((false, 0), |invocation| {
+            (true, usize::from(invocation.script_argv_consumed))
         });
 
     // The host `thinpack-rt -e <code> [args]` form hides the eval source pair
     // from `process.argv`. A packed executable always has its own Invocation
-    // and every OS argument belongs to the app, except the first one when it
-    // named the script being executed, even if it starts with `-e`.
-    let rest: Vec<String> = if script_from_argv {
-        arguments.skip(1).collect()
-    } else {
-        arguments.collect()
-    };
+    // and every OS argument belongs to the app, except the leading arguments
+    // the runtime consumed for the script being executed.
+    let rest: Vec<String> = arguments.skip(script_argv_consumed).collect();
     let argv: Vec<String> =
         if !packed && matches!(rest.first().map(String::as_str), Some("-e" | "--eval")) {
             std::iter::once(executable)
@@ -86,7 +86,7 @@ pub(crate) fn op_process_cwd() -> String {
     std::env::current_dir().map_or_default(|directory| directory.display().to_string())
 }
 
-#[op2(nofast)]
+#[op2]
 pub(crate) fn op_process_chdir(#[string] path: &str) -> Result<(), JsErrorBox> {
     std::env::set_current_dir(path)
         .map_err(|error| JsErrorBox::generic(io_error_to_uv(&error).to_string()))
@@ -109,7 +109,7 @@ pub(crate) fn op_process_info() -> String {
     format!("{platform}\0{arch}\0{}", std::process::id())
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_process_exit(code: i32) {
     // Node restores the terminal from its exit path; the local terminal registry
     // owns the saved mode.
@@ -117,13 +117,13 @@ pub(crate) fn op_process_exit(code: i32) {
     std::process::exit(code);
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_process_kill(pid: i32, signal: i32) -> Result<(), JsErrorBox> {
     thinpack_core::kill_process(pid, signal)
         .map_err(|error| JsErrorBox::coded(io_error_to_uv(&error), error))
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_process_umask(#[smi] mask: i32) -> i32 {
     platform::umask(mask)
 }
@@ -133,12 +133,12 @@ pub(crate) fn op_process_ids() -> OpValue {
     platform::ids()
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_process_rss() -> u64 {
     platform::rss()
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_process_total_memory() -> u64 {
     platform::total_memory()
 }
@@ -172,7 +172,7 @@ pub(crate) fn op_process_tty_size(#[smi] fd: i32) -> String {
     format!("{columns}\0{rows}")
 }
 
-#[op2(nofast)]
+#[op2]
 pub(crate) fn op_process_set_raw_mode(
     #[smi] fd: i32,
     #[string] mode: &str,

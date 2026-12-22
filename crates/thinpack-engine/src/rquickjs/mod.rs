@@ -1,0 +1,842 @@
+//! Native `rquickjs` engine backing [`crate::RuntimeCore`].
+//!
+//! The module runs [`RQuickJsRuntime`] over a single `rquickjs` runtime/context:
+//! atomic hidden `__thinpack.ops` installation, promise stubs keyed by core-allocated
+//! [`PromiseId`]s with hidden cancel/ref/unref lifecycle helpers, job draining,
+//! structured exception reporting, and the shared JavaScript-visible composition contract
+//! (no public `Deno` global). Its tests run the embedded conformance suite in `contract`.
+//!
+//! Value mapping at the op and script boundary:
+//!
+//! - JS `undefined`, `null`, booleans, numbers, strings and `bigint` (exact base-10
+//!   string) map directly to [`OpValue`]. `Uint8Array` maps to [`OpValue::Bytes`];
+//!   `ArrayBuffer` and all `ArrayBuffer` views (`DataView`, clamped/other typed arrays)
+//!   map to copied bytes of [`OpValue::ArrayBuffer`], preserving view offset/length.
+//!   Arrays map to [`OpValue::Array`] and plain objects map to [`OpValue::Object`]
+//!   with their own enumerable string properties in insertion order. Functions,
+//!   symbols and other values are unsupported and throw `TypeError` or report
+//!   [`RQuickJsError::UnsupportedValue`].
+//! - [`OpValue`] converts back to `undefined`, `null`, booleans, numbers, bigints
+//!   constructed directly for `i64` values or parsed by JS `BigInt` (malformed strings
+//!   surface as `SyntaxError`), strings, `Uint8Array`, `ArrayBuffer`, arrays, plain
+//!   objects and JS errors preserving name/message and additional string properties.
+//!   Values are copied across; [`OpValue::MutableBytes`] is converted to a copied
+//!   `Uint8Array` if an op returns it.
+//! - Script, op and job exceptions surface as [`RQuickJsError::JsException`] carrying
+//!   [`JsError`] (name, message, stack, and structured own properties captured via
+//!   `Symbol.for("errorAdditionalPropertyKeys")` plus a fallback `code` property);
+//!   later-handled promise rejections are removed from
+//!   [`crate::RuntimeCore::unhandled_rejections`] snapshots.
+//! - Errors built from [`JsError`] assign additional string properties as own properties
+//!   on the JS error (preserving custom `stack` values) and record their keys under
+//!   `Symbol.for("errorAdditionalPropertyKeys")` for both synchronous throws and promise
+//!   rejections.
+//! - JS promise lifecycle controls `__thinpack.cancelPromise`/`refPromise`/`unrefPromise`
+//!   bridge to the dispatcher: cancellation drops the future, queues `AbortError` and
+//!   rejects the JS promise; ref/unref control loop liveness. Unknown, settled or
+//!   already-canceled promises return `false`. Host-invoked ops have no JS stub and
+//!   report results through `RuntimeCore::take_promise_result`.
+//! - Registered modules live in an in-memory source map shared with `rquickjs`'s resolver
+//!   and loader; relative/absolute/bare specifier normalization rejects escapes above the
+//!   root. Static and dynamic imports evaluate each module once; status updates to
+//!   `Evaluated`/`Rejected(JsError)` from observed evaluation promises.
+//! - Host module loading: [`crate::RuntimeCore::set_module_loader`] installs a synchronous
+//!   [`crate::ModuleLoader`] consulted only for specifiers absent from the
+//!   registered source store (registered sources always win). Resolution normalizes
+//!   registered specifiers first, then calls the loader with raw `(specifier, referrer)`
+//!   and stores an optional `ResolvedModule::source` once for the following load; loading
+//!   calls `loader.load` only when no source was registered or preloaded. The loader can
+//!   call same-realm JavaScript helpers synchronously through
+//!   [`crate::ModuleHost::call_global`]; re-entrant resolution or loading from
+//!   inside that call fails cleanly with a `JsError` instead of panicking. Loader
+//!   failures become thrown JS exceptions preserving name, message, `code`, `stack` and
+//!   additional string properties (such as `url`), and evaluation status becomes
+//!   `Rejected(JsError)` with those details.
+//! - Formats: `ModuleFormat::JavaScript` declares ECMAScript modules directly;
+//!   `ModuleFormat::Json` wraps the document as
+//!   `export default JSON.parse("<escaped source>")`, so invalid JSON surfaces as a
+//!   `SyntaxError` rejection during evaluation. Import attributes are parsed from
+//!   `with { ... }` clauses and forwarded to
+//!   [`thinpack_engine::ModuleLoader::resolve_with_attributes`] (whose default delegates
+//!   to `resolve`); the loader chooses the format from the resolved specifier.
+//!   Loaders are synchronous (no async resolve/load), must be installed before
+//!   evaluating modules that use them, and are simply replaced by a later
+//!   `set_module_loader` call without clearing registered or already loaded sources.
+//!   Entry points outside the registered store evaluate through
+//!   `RuntimeCore::evaluate_host_module`, which resolves, loads and declares the entry
+//!   graph before evaluating it. `RuntimeCore::precompile_host_module` performs the same
+//!   resolve/load/declare step without evaluation. `import.meta.main` is `true` only for
+//!   the module marked by `RuntimeCore::set_main_module` and `false` for every other
+//!   module; `import.meta.resolve` resolves bare specifiers through the installed loader
+//!   and keeps URL, relative, and absolute resolution local.
+//! - Synchronous `require(esm)`: the hidden `__thinpack.core.requireEsm(specifier)`
+//!   helper resolves, loads, declares and evaluates an ES module graph through the same
+//!   `QuickJS` module cache as static/dynamic imports. It returns the CJS-facing
+//!   exports Node exposes: an explicit `module.exports` export is returned directly,
+//!   modules without a default export or with an explicit `__esModule` export return
+//!   their live module namespace, and default-exporting modules return a live
+//!   source-text facade namespace that adds an enumerable `__esModule: true` marker.
+//!   While loading it notifies the host loader through
+//!   `begin_sync_require`/`end_sync_require` so asynchronous loader hooks are bypassed.
+//!   A module whose evaluation promise is still pending because of top-level await
+//!   throws an `Error` with message prefix `ERR_REQUIRE_ASYNC_MODULE\0`; source that
+//!   fails to declare is removed from the backend source cache so a later retry can load
+//!   the repaired file. Synchronous evaluation of modules already being evaluated in
+//!   the active backend-started graph returns their live namespace for cycles.
+//! - Node-style `setTimeout`/`setInterval`/`setImmediate` and clear globals support extra
+//!   arguments and handle `ref`/`unref`/`hasRef`/`refresh` (timers). Scheduling metadata
+//!   lives in a Rust timer store while callbacks stay in a JS Map; each callback returns
+//!   to the core so microtasks drain after it. Delays below 1 clamp to 1 ms; repeating
+//!   intervals reschedule relative to callback time; callback exceptions surface and
+//!   remove the failed timer. Node coercion warnings, `process.nextTick`, automatic
+//!   `AsyncLocalStorage` propagation and numeric `Timeout` coercion are not implemented.
+//!
+//! Production `__thinpack.core` facade:
+//!
+//! Alongside the minimal contract namespace, the runtime installs a hidden, frozen
+//! `__thinpack.core` object with non-enumerable, non-writable and non-configurable
+//! properties for Node-compatible runtime scripts:
+//!
+//! - `ops` aliases the same mutable object as hidden `__thinpack.ops`.
+//! - `refOpPromise`/`unrefOpPromise` accept JS promises carrying hidden core promise ids
+//!   and return boolean dispatcher results; hidden `__thinpack.cancelPromise`/
+//!   `refPromise`/`unrefPromise` keep working.
+//! - `createTimer`/`cancelTimer`/`refTimer`/`unrefTimer`/`refreshTimer` and
+//!   `queueImmediate`/`clearImmediate`/`immediateRefCount`/`kRefed` expose production
+//!   timer and immediate handle semantics over the same `TimerStore` as the Node-style
+//!   globals.
+//! - `evalContext(source, specifier)` evaluates classic global script source (non-strict,
+//!   with `specifier` as the script filename) in the current context and returns
+//!   `[value, null]` or `[null, { thrown, isNativeError, isCompileError }]` using real JS
+//!   values without `OpValue` conversion. `requireEsm(specifier)` synchronously
+//!   evaluates an ES module through the installed host loader and returns the
+//!   CJS-facing exports Node's `require(esm)` exposes, including the live
+//!   `__esModule` facade for default-exporting modules (see the synchronous
+//!   `require(esm)` notes above).
+//! - `getPromiseDetails` returns `[0, null]`/`[1, value]`/`[2, reason]` for real promises
+//!   without marking rejections handled. `registerErrorClass` extends the op and promise
+//!   rejection error factory; built-in error names are pre-registered and duplicate
+//!   registration throws `TypeError`.
+//! - `hostObjectBrand` is the legacy `Symbol.for("Deno.core.hostObject")` property key;
+//!   `getAsyncContext`/`setAsyncContext` provide explicit runtime context storage;
+//!   `memoryUsage` reports `QuickJS` heap totals, used bytes and binary object bytes.
+//! - `setUnhandledPromiseRejectionHandler`/`setHandledPromiseRejectionHandler` are invoked
+//!   from the host rejection tracker; returning `true` from the unhandled handler marks the
+//!   rejection handled and removes it from [`crate::RuntimeCore::unhandled_rejections`].
+//!   `setReportExceptionCallback` receives callback exceptions from timers, immediates and
+//!   `queueMicrotask` (when unset, those exceptions propagate to the host as before).
+//!   `reportUnhandledException` throws its argument into the engine exception path.
+//! - `serialize(value, options)` and `deserialize(bytes, options)` implement structured
+//!   clone with a leading `TPSC` magic/version/length header around the `QuickJS` object
+//!   codec (reference graph, shared buffers and without bytecode). They support
+//!   primitives, plain objects, arrays, `Map`, `Set`, `Date`, `RegExp`, `BigInt`,
+//!   `ArrayBuffer`, typed arrays, `DataView`, circular/shared identities and
+//!   `SharedArrayBuffer`. Sender `ArrayBuffer`s listed in
+//!   `options.transferredArrayBuffers` are copied into the encoded payload at
+//!   serialization time and detached afterwards; the receiver gets fresh
+//!   `ArrayBuffer`/view objects with the same bytes. `options.hostObjects` lists
+//!   explicit host objects by array index, while objects carrying the
+//!   `[Symbol.for("Deno.core.hostObject")]` method are serialized through that
+//!   method's payload and reconstructed by `options.deserializers[payload.type]`
+//!   (host objects in host payloads and shared host identities work; cyclic host
+//!   payloads throw `Failed to deserialize host object`). Objects marked through
+//!   `globalThis.__thinpack_uncloneable` (`markAsUncloneable`) and unsupported values
+//!   (functions, symbols, weak collections, promises, errors) throw `DataCloneError`;
+//!   malformed, truncated or trailing bytes throw `TypeError` without terminating the
+//!   process.
+//!
+//! Structured clone and `SharedArrayBuffer` limitations:
+//!
+//! - The wire format is `QuickJS`-specific and versioned only for this backend; it is not
+//!   compatible with V8/deno wire bytes. Decoding never enables bytecode/function
+//!   deserialization.
+//! - `SharedArrayBuffer` backing stores live in a process-global registry shared by all
+//!   `rquickjs` runtimes in the same process, so in-process worker isolates share writes
+//!   and cross-thread `Atomics.wait`/`notify` works. Cross-process shared memory is not
+//!   supported, `BroadcastChannel` out-of-band SAB delivery is not implemented, and a
+//!   serialized message containing SABs is single-use (the receiver holds its own backing
+//!   store references after decode; a message that is never deserialized keeps its pinned
+//!   backing-store reference alive for the process lifetime).
+//!   `ArrayBuffer::from_source_shared`/`JS_NewArrayBuffer` shared buffers work at the
+//!   pointer level across isolates in the process but their
+//!   external drop callback is never invoked while the shared-buffer hooks are installed,
+//!   so the source's backing allocation is not reclaimed by `QuickJS`; avoid relying on
+//!   its finalization.
+//! - `options.forStorage: true` rejects `SharedArrayBuffer` values; transferred buffers
+//!   are still copied and detached. `options.transferredArrayBuffers` on `deserialize`
+//!   validates numeric ids but is a no-op because transferred `ArrayBuffer` bytes travel
+//!   inside the payload. Duplicate or already-detached transfer entries throw (duplicate
+//!   entries throw `TypeError`, already-detached entries throw `DataCloneError`).
+//! - `WebAssembly.Module` transfer, `MessagePort` transfer without caller-supplied
+//!   deserializers, host `Deserializer` classes and `v8.Serializer`/`Deserializer` are not
+//!   implemented. Host objects are only reconstructed through `options.deserializers`.
+//!
+//! Other facade limitations:
+//!
+//! - `getAsyncContext`/`setAsyncContext` only store one explicit slot. Unlike V8's
+//!   continuation preserved embedder data, values are not propagated automatically across
+//!   promise continuations, async functions or timers; production callers save and restore
+//!   the context around scopes.
+//! - Unhandled rejections are reported after the current microtask turn drains; rejections
+//!   handled before then do not emit unhandled events. Handlers returning `true` are treated
+//!   as handling the rejection, while exceptions raised by handlers are consumed so the
+//!   runtime remains usable.
+
+#![allow(
+    missing_docs,
+    reason = "internal rquickjs module; public exports are documented at the crate root"
+)]
+
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::ffi::CString;
+use std::fmt;
+use std::rc::Rc;
+use std::sync::LazyLock;
+use std::time::Instant;
+
+use rquickjs::{Ctx, Function, Object, Persistent, Runtime, Value, qjs};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::dispatch::{InstalledOp, OpDispatcher};
+use crate::error::JsError;
+use crate::extension::{DirectOpOutput, OpHandler};
+use crate::host::HostCallbacks;
+use crate::loader::ModuleLoader;
+use crate::module::ModuleStatus;
+use crate::runtime::OpOutcome;
+use crate::source::ExtensionFileSource;
+use crate::state::CoreState;
+use crate::value::{OpValue, PromiseId};
+
+#[cfg(test)]
+mod contract;
+mod convert;
+mod core;
+mod error;
+mod host;
+mod modules;
+mod ops;
+mod sab;
+mod secure_fs;
+mod structured_clone;
+#[cfg(test)]
+mod tests;
+mod timers;
+mod wasm;
+
+pub use self::convert::{
+    array_buffer_raw, big_int_from_string, big_int_to_string, data_view_raw, is_plain_object,
+    js_value_to_op_value, make_js_error, make_rejected_promise, op_value_to_js, throw_js_error,
+    typed_array_raw_inner, value_into_raw,
+};
+pub use self::core::set_bytecode_cache_dir;
+pub use self::error::{RQuickJsError, exception_details};
+
+/// Registers embedded WAMR shared-library bytes for `WebAssembly`.
+pub fn install_wasm_library(bytes: Vec<u8>) {
+    thinpack_wasm::install_embedded_library(bytes);
+}
+
+/// Registers a host path to a WAMR shared library for `WebAssembly`.
+pub fn install_wasm_library_path(path: std::path::PathBuf) {
+    thinpack_wasm::install_library_path(path);
+}
+
+use self::convert::{
+    engine_helpers, install_view_getters, js_value_to_op_value_raw, map_conversion_error,
+    remove_view_getters,
+};
+use self::error::{
+    PendingRejections, RejectionState, flush_pending_rejections,
+    flush_pending_rejections_when_idle, map_engine_error, promise_key,
+};
+use self::modules::{
+    ModuleStore, RegisteredModules, evaluate_module_in_ctx, install_module_hooks,
+    precompile_module_in_ctx,
+};
+use self::ops::{
+    commit_op_functions, install_promise_bridge, invoke_direct_host_in_ctx, prepare_op_functions,
+    register_trampoline_class, resolve_direct_host_output_in_ctx, resolve_direct_promise_in_ctx,
+};
+#[cfg(test)]
+use self::ops::{reject_promise_in_ctx, resolve_promise_in_ctx};
+use self::timers::{TimerStore, fire_timer, install_timer_bridge};
+
+const BOOTSTRAP: ExtensionFileSource = ExtensionFileSource::new_compressed(
+    "thinpack:engine/bootstrap",
+    thinpack_js::js_script!("rquickjs/bootstrap.js"),
+);
+
+fn bootstrap_source() -> &'static str {
+    static SOURCE: LazyLock<Cow<'static, str>> = LazyLock::new(|| {
+        BOOTSTRAP
+            .load()
+            .expect("embedded engine bootstrap source is valid")
+    });
+    &SOURCE
+}
+
+#[derive(Default)]
+pub(crate) struct BridgeHelpers {
+    create_promise: Option<Persistent<Function<'static>>>,
+    resolve_promise: Option<Persistent<Function<'static>>>,
+    reject_promise: Option<Persistent<Function<'static>>>,
+    invoke_timer: Option<Persistent<Function<'static>>>,
+    #[cfg(test)]
+    make_error: Option<Persistent<Function<'static>>>,
+    #[cfg(test)]
+    big_int_from_string: Option<Persistent<Function<'static>>>,
+    notify_unhandled_rejection: Option<Persistent<Function<'static>>>,
+    notify_handled_rejection: Option<Persistent<Function<'static>>>,
+    pub(crate) pending_js_promises: RefCell<FxHashSet<PromiseId>>,
+}
+
+impl BridgeHelpers {
+    fn load<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Self> {
+        let helpers: Object<'js> = engine_helpers(ctx)?;
+        let save_fn = |name: &str| -> rquickjs::Result<Persistent<Function<'static>>> {
+            let func: Function<'js> = helpers.get(name)?;
+            Ok(Persistent::save(ctx, func))
+        };
+        Ok(Self {
+            create_promise: Some(save_fn("createPromise")?),
+            resolve_promise: Some(save_fn("resolvePromise")?),
+            reject_promise: Some(save_fn("rejectPromise")?),
+            invoke_timer: Some(save_fn("invokeTimer")?),
+            #[cfg(test)]
+            make_error: Some(save_fn("makeError")?),
+            #[cfg(test)]
+            big_int_from_string: Some(save_fn("bigIntFromString")?),
+            notify_unhandled_rejection: Some(save_fn("notifyUnhandledRejection")?),
+            notify_handled_rejection: Some(save_fn("notifyHandledRejection")?),
+            pending_js_promises: RefCell::default(),
+        })
+    }
+
+    fn clear(&mut self) {
+        self.create_promise = None;
+        self.resolve_promise = None;
+        self.reject_promise = None;
+        self.invoke_timer = None;
+        #[cfg(test)]
+        {
+            self.make_error = None;
+            self.big_int_from_string = None;
+        }
+        self.notify_unhandled_rejection = None;
+        self.notify_handled_rejection = None;
+        self.pending_js_promises.borrow_mut().clear();
+    }
+
+    pub(crate) fn create_promise<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+        self.create_promise
+            .as_ref()
+            .expect("createPromise helper is installed")
+            .clone()
+            .restore(ctx)
+    }
+
+    pub(crate) fn resolve_promise<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+        self.resolve_promise
+            .as_ref()
+            .expect("resolvePromise helper is installed")
+            .clone()
+            .restore(ctx)
+    }
+
+    pub(crate) fn reject_promise<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+        self.reject_promise
+            .as_ref()
+            .expect("rejectPromise helper is installed")
+            .clone()
+            .restore(ctx)
+    }
+
+    pub(crate) fn invoke_timer<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+        self.invoke_timer
+            .as_ref()
+            .expect("invokeTimer helper is installed")
+            .clone()
+            .restore(ctx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn make_error<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+        self.make_error
+            .as_ref()
+            .expect("makeError helper is installed")
+            .clone()
+            .restore(ctx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn big_int_from_string<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+    ) -> rquickjs::Result<Function<'js>> {
+        self.big_int_from_string
+            .as_ref()
+            .expect("bigIntFromString helper is installed")
+            .clone()
+            .restore(ctx)
+    }
+
+    fn notify_unhandled_rejection<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+    ) -> rquickjs::Result<Option<Function<'js>>> {
+        self.notify_unhandled_rejection
+            .as_ref()
+            .map(|func| func.clone().restore(ctx))
+            .transpose()
+    }
+
+    fn notify_handled_rejection<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+    ) -> rquickjs::Result<Option<Function<'js>>> {
+        self.notify_handled_rejection
+            .as_ref()
+            .map(|func| func.clone().restore(ctx))
+            .transpose()
+    }
+}
+
+pub(crate) fn notify_unhandled_rejection<'js>(
+    ctx: &Ctx<'js>,
+    bridge: &RefCell<BridgeHelpers>,
+    promise: Value<'js>,
+    reason: Value<'js>,
+) -> bool {
+    let Some(notify) = bridge
+        .borrow()
+        .notify_unhandled_rejection(ctx)
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    match notify.call::<_, bool>((promise, reason)) {
+        Ok(handled) => handled,
+        Err(error) => {
+            if matches!(error, rquickjs::Error::Exception) {
+                let _ = ctx.catch();
+            }
+            false
+        }
+    }
+}
+
+fn notify_handled_rejection<'js>(
+    ctx: &Ctx<'js>,
+    bridge: &RefCell<BridgeHelpers>,
+    promise: Value<'js>,
+) {
+    let Some(notify) = bridge.borrow().notify_handled_rejection(ctx).ok().flatten() else {
+        return;
+    };
+    if let Err(error) = notify.call::<_, ()>((promise,))
+        && matches!(error, rquickjs::Error::Exception)
+    {
+        let _ = ctx.catch();
+    }
+}
+
+/// Engine state owned by [`crate::RuntimeCore`].
+pub(crate) struct RQuickJsRuntime {
+    pub(crate) runtime: Runtime,
+    pub(crate) context: rquickjs::Context,
+    pub(crate) unhandled_rejections: Rc<RefCell<RejectionState>>,
+    pub(crate) pending_rejections: Rc<RefCell<PendingRejections>>,
+    registered: RegisteredModules,
+    /// Owns the `RegisteredModules` value pointed to by the runtime's dynamic
+    /// import hook opaque pointer.
+    _dynamic_import_state: Box<RegisteredModules>,
+    pub(crate) timers: Rc<RefCell<TimerStore>>,
+    dispatcher: Rc<RefCell<Option<OpDispatcher>>>,
+    callbacks: Rc<RefCell<host::CallbackTable>>,
+    host: Rc<host::RQuickJsHost>,
+    realms: Rc<RefCell<core::RealmTable>>,
+    promise_hooks: Rc<RefCell<core::PromiseHooksState>>,
+    wasm: Rc<RefCell<wasm::WasmState>>,
+    napi: Rc<RefCell<thinpack_napi::NativeAddonState>>,
+    pub(crate) bridge: Rc<RefCell<BridgeHelpers>>,
+    op_trampoline_class_id: qjs::JSClassID,
+    #[cfg(test)]
+    fail_install_after: Cell<Option<usize>>,
+}
+
+impl Drop for RQuickJsRuntime {
+    fn drop(&mut self) {
+        self.context.with(|ctx| remove_view_getters(&ctx));
+        self.bridge.borrow_mut().clear();
+        self.pending_rejections.borrow_mut().clear();
+        self.callbacks.borrow_mut().clear();
+        self.registered.clear_compile_import_callbacks();
+        if let Ok(mut wasm) = self.wasm.try_borrow_mut() {
+            wasm.clear();
+        }
+        if let Ok(mut hooks) = self.promise_hooks.try_borrow_mut() {
+            hooks.clear();
+        }
+        if let Ok(mut realms) = self.realms.try_borrow_mut() {
+            realms.clear();
+        }
+        if let Ok(mut napi) = self.napi.try_borrow_mut() {
+            napi.clear();
+        }
+    }
+}
+
+impl fmt::Debug for RQuickJsRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RQuickJsRuntime")
+            .field("dispatcher_installed", &self.dispatcher.borrow().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RQuickJsRuntime {
+    pub(crate) fn new() -> Result<Self, RQuickJsError> {
+        let runtime = Runtime::new().map_err(RQuickJsError::Engine)?;
+        let unhandled_rejections = Rc::new(RefCell::new(RejectionState::default()));
+        let pending_rejections = Rc::new(RefCell::new(PendingRejections::default()));
+        let bridge = Rc::new(RefCell::new(BridgeHelpers::default()));
+        install_rejection_tracker(
+            &runtime,
+            Rc::clone(&unhandled_rejections),
+            Rc::clone(&pending_rejections),
+            Rc::clone(&bridge),
+        );
+        let modules = Rc::new(RefCell::new(ModuleStore::default()));
+        let module_loader = Rc::new(RefCell::new(None));
+        let timers = Rc::new(RefCell::new(TimerStore::default()));
+        let dispatcher = Rc::new(RefCell::new(None));
+        let callbacks = Rc::new(RefCell::new(host::CallbackTable::default()));
+        let host_handle = Rc::new(host::RQuickJsHost::new(Rc::clone(&callbacks)));
+        let realms = Rc::new(RefCell::new(core::RealmTable::default()));
+        let promise_hooks = Rc::new(RefCell::new(core::PromiseHooksState::default()));
+        let wasm_state = Rc::new(RefCell::new(wasm::WasmState::default()));
+        let napi_state = Rc::new(RefCell::new(thinpack_napi::NativeAddonState::default()));
+        let registered = RegisteredModules {
+            modules: Rc::clone(&modules),
+            loader: Rc::clone(&module_loader),
+            in_host_call: Rc::new(Cell::new(false)),
+            compile_callbacks: Rc::new(RefCell::new(FxHashMap::default())),
+        };
+        runtime.set_loader(registered.clone(), registered.clone());
+        let promise_hooks_active = Rc::new(Cell::new(false));
+        core::install_promise_hook(
+            &runtime,
+            Rc::clone(&modules),
+            Rc::clone(&promise_hooks),
+            Rc::clone(&promise_hooks_active),
+        );
+        let context = rquickjs::Context::full(&runtime).map_err(RQuickJsError::Engine)?;
+        let dynamic_import_state = Box::new(registered.clone());
+        let dynamic_import_opaque = (&raw const *dynamic_import_state)
+            .cast_mut()
+            .cast::<std::ffi::c_void>();
+        let (loaded_bridge, op_trampoline_class_id) = context.with(|ctx| {
+            let install = || -> rquickjs::Result<(BridgeHelpers, qjs::JSClassID)> {
+                // SAFETY: `ctx` is live and `dynamic_import_opaque` points to a
+                // heap allocation owned by `RQuickJsRuntime` for the runtime's
+                // entire lifetime.
+                unsafe {
+                    let runtime_ptr = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+                    qjs::JS_SetDynamicImportFunc(
+                        runtime_ptr,
+                        Some(modules::dynamic_import_hook),
+                        dynamic_import_opaque,
+                    );
+                }
+                sab::install_shared_array_buffer_hooks(&ctx);
+                install_view_getters(&ctx)?;
+                let op_trampoline_class_id = register_trampoline_class(&ctx)?;
+                ctx.eval::<(), _>(bootstrap_source())?;
+                install_promise_bridge(&ctx, &dispatcher)?;
+                install_module_hooks(&ctx, &modules)?;
+                install_timer_bridge(&ctx, &timers)?;
+                core::install_core_facade(
+                    &ctx,
+                    &registered,
+                    &callbacks,
+                    &realms,
+                    &runtime,
+                    &promise_hooks,
+                    &promise_hooks_active,
+                    &wasm_state,
+                    &napi_state,
+                )?;
+                Ok((BridgeHelpers::load(&ctx)?, op_trampoline_class_id))
+            };
+            install().map_err(|error| map_engine_error(&ctx, error))
+        })?;
+        *bridge.borrow_mut() = loaded_bridge;
+        Ok(Self {
+            runtime,
+            context,
+            unhandled_rejections,
+            pending_rejections,
+            registered,
+            timers,
+            dispatcher,
+            callbacks,
+            host: host_handle,
+            realms,
+            promise_hooks,
+            wasm: wasm_state,
+            napi: napi_state,
+            bridge,
+            op_trampoline_class_id,
+            _dynamic_import_state: dynamic_import_state,
+            #[cfg(test)]
+            fail_install_after: Cell::new(None),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_install_after(&self, index: usize) {
+        self.fail_install_after.set(Some(index));
+    }
+
+    pub(crate) fn host(&self) -> Rc<dyn HostCallbacks> {
+        let host: Rc<host::RQuickJsHost> = Rc::clone(&self.host);
+        host
+    }
+
+    pub(crate) fn install_ops(&self, bindings: &[InstalledOp]) -> Result<(), RQuickJsError> {
+        self.context.with(|ctx| {
+            let prepared =
+                prepare_op_functions(&ctx, self.op_trampoline_class_id, bindings, &self.bridge)
+                    .map_err(|error| map_engine_error(&ctx, error))?;
+            #[cfg(test)]
+            if let Some(index) = self.fail_install_after.get()
+                && index < prepared.len()
+            {
+                self.fail_install_after.set(None);
+                return Err(RQuickJsError::InstallFailure(index));
+            }
+            commit_op_functions(&ctx, prepared).map_err(|error| map_engine_error(&ctx, error))
+        })?;
+        if let Some(binding) = bindings.first() {
+            *self.dispatcher.borrow_mut() = Some(binding.dispatcher().clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn invoke_direct_host(
+        &self,
+        state: &RefCell<CoreState>,
+        handler: OpHandler,
+        args: Vec<OpValue>,
+    ) -> Result<OpOutcome, RQuickJsError> {
+        self.context.with(|ctx| {
+            invoke_direct_host_in_ctx(&ctx, state, handler, args)
+                .map_err(|error| map_engine_error(&ctx, error))
+        })
+    }
+
+    pub(crate) fn eval_script(&self, source: &str) -> Result<OpValue, RQuickJsError> {
+        let value = self.context.with(|ctx| {
+            let value = ctx
+                .eval::<Value<'_>, _>(source)
+                .map_err(|error| map_engine_error(&ctx, error))?;
+            js_value_to_op_value_raw(value).map_err(|error| map_conversion_error(&ctx, error))
+        })?;
+        flush_pending_rejections_when_idle(self)?;
+        Ok(value)
+    }
+
+    pub(crate) fn eval_script_named(
+        &self,
+        name: &str,
+        source: &str,
+    ) -> Result<OpValue, RQuickJsError> {
+        let value = self.context.with(|ctx| {
+            let value = eval_script_with_name(&ctx, name, source)
+                .map_err(|error| map_engine_error(&ctx, error))?;
+            js_value_to_op_value_raw(value).map_err(|error| map_conversion_error(&ctx, error))
+        })?;
+        flush_pending_rejections_when_idle(self)?;
+        Ok(value)
+    }
+
+    pub(crate) fn execute_script_named(
+        &self,
+        name: &str,
+        source: &str,
+    ) -> Result<(), RQuickJsError> {
+        self.context.with(|ctx| {
+            eval_script_with_name(&ctx, name, source)
+                .map(|_| ())
+                .map_err(|error| map_engine_error(&ctx, error))
+        })?;
+        flush_pending_rejections_when_idle(self)
+    }
+
+    pub(crate) fn precompile_module(&self, specifier: &str) -> Result<(), RQuickJsError> {
+        let registered = self.registered.clone();
+        self.context
+            .with(|ctx| precompile_module_in_ctx(&ctx, &registered, specifier))
+    }
+
+    pub(crate) fn register_module(&self, specifier: &str, source: &str) {
+        self.registered
+            .modules
+            .borrow_mut()
+            .register_source(specifier, source);
+    }
+
+    pub(crate) fn evaluate_module(&self, specifier: &str) -> Result<(), RQuickJsError> {
+        let registered = self.registered.clone();
+        self.context
+            .with(|ctx| evaluate_module_in_ctx(&ctx, &registered, specifier))
+    }
+
+    pub(crate) fn module_status(&self, specifier: &str) -> ModuleStatus {
+        self.registered.modules.borrow().status(specifier)
+    }
+
+    pub(crate) fn set_module_loader(&self, loader: Rc<dyn ModuleLoader>) {
+        *self.registered.loader.borrow_mut() = Some(loader);
+    }
+
+    pub(crate) fn set_main_module(&self, specifier: &str) {
+        self.registered
+            .modules
+            .borrow_mut()
+            .set_main_module(specifier);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_promise(
+        &self,
+        promise: PromiseId,
+        value: OpValue,
+    ) -> Result<(), RQuickJsError> {
+        self.context.with(|ctx| {
+            resolve_promise_in_ctx(&ctx, &self.bridge, promise, value)
+                .map_err(|error| map_engine_error(&ctx, error))
+        })
+    }
+
+    pub(crate) fn resolve_direct_promise(
+        &self,
+        promise: PromiseId,
+        output: Result<DirectOpOutput, JsError>,
+    ) -> Result<(), RQuickJsError> {
+        self.context.with(|ctx| {
+            resolve_direct_promise_in_ctx(&ctx, &self.bridge, promise, output)
+                .map_err(|error| map_engine_error(&ctx, error))
+        })
+    }
+
+    pub(crate) fn resolve_direct_host_output(
+        &self,
+        output: Result<DirectOpOutput, JsError>,
+    ) -> Result<OpValue, JsError> {
+        self.context
+            .with(|ctx| resolve_direct_host_output_in_ctx(&ctx, output))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reject_promise(
+        &self,
+        promise: PromiseId,
+        error: &JsError,
+    ) -> Result<(), RQuickJsError> {
+        self.context.with(|ctx| {
+            reject_promise_in_ctx(&ctx, &self.bridge, promise, error)
+                .map_err(|error| map_engine_error(&ctx, error))
+        })
+    }
+
+    pub(crate) fn drain_jobs(&self) -> Result<usize, RQuickJsError> {
+        let had_jobs = self.runtime.is_job_pending();
+        self.context.with(|ctx| match ctx.drain_jobs() {
+            Ok(()) => Ok(usize::from(had_jobs)),
+            Err(job_error) => {
+                let value = job_error
+                    .into_value(&ctx)
+                    .map_err(|error| map_engine_error(&ctx, error))?;
+                Err(RQuickJsError::JsException(exception_details(&value)))
+            }
+        })?;
+        flush_pending_rejections(self)?;
+        Ok(usize::from(had_jobs))
+    }
+
+    pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
+        self.timers.borrow().next_deadline()
+    }
+
+    pub(crate) fn has_refed_timers_or_immediates(&self) -> bool {
+        self.timers.borrow().has_refed()
+    }
+
+    pub(crate) fn run_due_timer(&self, now: Instant) -> Result<bool, RQuickJsError> {
+        let Some((id, repeating)) = self.timers.borrow_mut().take_due_timer(now) else {
+            return Ok(false);
+        };
+        fire_timer(self, id, repeating)
+    }
+
+    pub(crate) fn run_immediate(&self) -> Result<bool, RQuickJsError> {
+        let Some(id) = self.timers.borrow_mut().take_immediate() else {
+            return Ok(false);
+        };
+        fire_timer(self, id, false)
+    }
+
+    pub(crate) fn unhandled_rejections(&self) -> Vec<JsError> {
+        self.unhandled_rejections.borrow().snapshot()
+    }
+}
+
+fn install_rejection_tracker(
+    runtime: &Runtime,
+    tracked: Rc<RefCell<RejectionState>>,
+    pending: Rc<RefCell<PendingRejections>>,
+    bridge: Rc<RefCell<BridgeHelpers>>,
+) {
+    runtime.set_host_promise_rejection_tracker(Some(Box::new(
+        move |ctx, promise, reason, is_handled| {
+            let key = promise_key(&promise);
+            if is_handled {
+                let was_unhandled = tracked.borrow_mut().mark_handled(key);
+                if was_unhandled {
+                    let removed = pending.borrow_mut().remove(key);
+                    // A rejection handled before the end of the current turn was
+                    // never reported as unhandled, so it does not emit a
+                    // `rejectionHandled` event.
+                    if !removed {
+                        notify_handled_rejection(&ctx, &bridge, promise);
+                    }
+                }
+            } else {
+                let exception = exception_details(&reason);
+                tracked.borrow_mut().record_unhandled(key, exception);
+                let mut entries = pending.borrow_mut();
+                if !entries.contains_key(key) {
+                    entries.insert(
+                        key,
+                        Persistent::save(&ctx, promise),
+                        Persistent::save(&ctx, reason),
+                    );
+                }
+            }
+        },
+    )));
+}
+
+fn eval_script_with_name<'js>(
+    ctx: &Ctx<'js>,
+    name: &str,
+    source: &str,
+) -> rquickjs::Result<Value<'js>> {
+    let filename = CString::new(name)?;
+    let compiled = core::compile_script(ctx, &filename, name, source)?;
+    core::eval_compiled_script(ctx, compiled)
+}

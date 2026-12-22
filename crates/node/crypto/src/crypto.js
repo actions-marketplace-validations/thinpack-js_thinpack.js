@@ -7,8 +7,10 @@
   const { codes, opError, opErrorParts } = require("node:thinpack/internal/errors");
   const {
     validateBoolean,
+    validateInt32,
     validateObject,
     validateString,
+    validateUint32,
   } = require("node:thinpack/internal/validators");
 
   const {
@@ -75,34 +77,6 @@
     const algorithm = readDerElement(der, outer.start);
     const bits = readDerElement(der, algorithm.end);
     return der.subarray(bits.start + 1, bits.end);
-  };
-
-  const base64urlEncode = (bytes) =>
-    wrapBytes(bytes).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  const spkiToJwk = (spki, isEc) => {
-    const ringKey = spkiToRing(spki);
-    if (!isEc) {
-      const sequence = readDerElement(ringKey, 0);
-      const modulus = readDerElement(ringKey, sequence.start);
-      const exponent = readDerElement(ringKey, modulus.end);
-      const unsigned = (bytes) => {
-        let start = 0;
-        while (start < bytes.length - 1 && bytes[start] === 0) start += 1;
-        return bytes.subarray(start);
-      };
-      return {
-        kty: "RSA",
-        n: base64urlEncode(unsigned(ringKey.subarray(modulus.start, modulus.end))),
-        e: base64urlEncode(unsigned(ringKey.subarray(exponent.start, exponent.end))),
-      };
-    }
-    const size = (ringKey.length - 1) / 2;
-    return {
-      kty: "EC",
-      crv: size === 48 ? "P-384" : "P-256",
-      x: base64urlEncode(ringKey.subarray(1, 1 + size)),
-      y: base64urlEncode(ringKey.subarray(1 + size)),
-    };
   };
 
   const verifyAlgorithm = (algorithm, key) => {
@@ -195,6 +169,7 @@
     #chunks = [];
     #digest = null;
     #digested = false;
+    #outputLength;
 
     constructor(algorithm, options) {
       super(options);
@@ -202,6 +177,12 @@
         throw new codes.ERR_INVALID_ARG_TYPE("algorithm", "string", algorithm);
       }
       this.#algorithm = algorithm;
+      if (options !== undefined && options !== null && typeof options === "object") {
+        if (options.outputLength !== undefined) {
+          validateUint32(options.outputLength, "options.outputLength");
+          this.#outputLength = options.outputLength + 0;
+        }
+      }
     }
 
     update(data, inputEncoding) {
@@ -220,6 +201,7 @@
     copy(options) {
       if (this.#digested || this.#digest !== null) throw hashFinalized();
       const copy = new Hash(this.#algorithm, options);
+      if (options?.outputLength === undefined) copy.#outputLength = this.#outputLength;
       copy.#chunks = this.#chunks.slice();
       return copy;
     }
@@ -250,6 +232,12 @@
     #computeDigest() {
       if (this.#digest === null) {
         const bytes = ops.op_crypto_hash(this.#algorithm, hashChunks(this.#chunks));
+        if (this.#outputLength !== undefined && this.#outputLength !== bytes.byteLength) {
+          throw hashFailure(
+            "ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH",
+            "error:030000B2:digital envelope routines::not XOF or invalid length",
+          );
+        }
         this.#digest = wrapBytes(bytes);
         this.#chunks = [];
       }
@@ -335,12 +323,33 @@
   const createHash = (algorithm, options) => new Hash(algorithm, options);
 
   // Node's one-shot hash. undici's WebSocket authenticates the handshake with it.
-  const hash = (algorithm, data, outputEncoding) => {
+  const hash = (algorithm, data, options) => {
+    if (options !== undefined && typeof options !== "string") {
+      validateObject(options, "options");
+      const createOptions = options.outputLength === undefined
+        ? undefined
+        : { outputLength: options.outputLength };
+      const hasher = createHash(algorithm, createOptions).update(data);
+      return hasher.digest(options.outputEncoding ?? "hex");
+    }
+    const outputEncoding = options === undefined ? "hex" : options;
     const hasher = createHash(algorithm).update(data);
-    return outputEncoding === undefined ? hasher.digest() : hasher.digest(outputEncoding);
+    return hasher.digest(outputEncoding);
   };
   const createHmac = (algorithm, key, options) => new Hmac(algorithm, key, options);
-  const getHashes = () => ["md5", "sha1", "sha256", "sha384", "sha512"];
+  const getHashes = () => [
+    "RSA-SHA224",
+    "blake2b-512",
+    "blake2b512",
+    "blake2s-256",
+    "blake2s256",
+    "md5",
+    "sha1",
+    "sha224",
+    "sha256",
+    "sha384",
+    "sha512",
+  ];
 
   const randomBytes = (size, callback) => {
     if (typeof callback === "function") {
@@ -692,8 +701,8 @@
       throw new codes.ERR_INVALID_ARG_TYPE("algorithm", "string", algorithm);
     }
     const name = algorithm.toLowerCase();
-    const bare = /^sha-?(256|384|512)$/.exec(name);
-    const prefixed = bare === null ? /^rsa-sha(256|384|512)$/.exec(name) : null;
+    const bare = /^sha-?(1|224|256|384|512)$/.exec(name);
+    const prefixed = bare === null ? /^rsa-sha(1|224|256|384|512)$/.exec(name) : null;
     const bits = bare?.[1] ?? prefixed?.[1];
     if (bits === undefined) {
       const error = new TypeError(`Invalid digest: ${algorithm}`);
@@ -701,6 +710,16 @@
       throw error;
     }
     return `sha${bits}`;
+  };
+
+  const signOptions = (key) => {
+    if (key === null || typeof key !== "object") {
+      return { padding: undefined, saltLength: undefined };
+    }
+    const { padding, saltLength } = key;
+    if (padding !== undefined) validateInt32(padding, "key.padding");
+    if (saltLength !== undefined) validateInt32(saltLength, "key.saltLength");
+    return { padding, saltLength };
   };
 
   const unsupportedOperation = () => {
@@ -718,6 +737,7 @@
   };
 
   const signKeyInfo = (key) => {
+    const options = signOptions(key);
     const source = keyObjectSource(key);
     const keyObject = source ?? createPrivateKey(key);
     if (keyObject.type !== "private") throw keyTypeError(keyObject.type, "private");
@@ -725,29 +745,40 @@
       der: keyDer(keyObject),
       type: keyObject.asymmetricKeyType,
       namedCurve: keyObject.asymmetricKeyDetails?.namedCurve,
+      hashAlgorithm: keyObject.asymmetricKeyDetails?.hashAlgorithm,
+      padding: options.padding,
+      saltLength: options.saltLength,
     };
   };
 
   const verifyKeyInfo = (key) => {
+    const options = signOptions(key);
     const source = keyObjectSource(key);
     let keyObject;
     let type;
     let namedCurve;
+    let hashAlgorithm;
     if (source === null) {
       keyObject = createPublicKey(key);
     } else if (source.type === "private") {
       type = source.asymmetricKeyType;
       namedCurve = source.asymmetricKeyDetails?.namedCurve;
+      hashAlgorithm = source.asymmetricKeyDetails?.hashAlgorithm;
       keyObject = createPublicKey(source);
     } else if (source.type === "public") {
       keyObject = source;
     } else {
       throw keyTypeError(source.type, "public or private");
     }
+    const keyType = type ?? keyObject.asymmetricKeyType;
+    const isPss = keyType === "rsa-pss" || (keyType === "rsa" && options.padding === 6);
     return {
-      der: toVerifyKey(keyObject),
-      type: type ?? keyObject.asymmetricKeyType,
+      der: isPss ? keyDer(keyObject) : toVerifyKey(keyObject),
+      type: keyType,
       namedCurve: namedCurve ?? keyObject.asymmetricKeyDetails?.namedCurve,
+      hashAlgorithm: hashAlgorithm ?? keyObject.asymmetricKeyDetails?.hashAlgorithm,
+      padding: options.padding,
+      saltLength: options.saltLength,
     };
   };
 
@@ -756,9 +787,19 @@
       if (digest === null) return "ed25519";
       throw unsupportedOperation();
     }
+    if (info.type === "rsa-pss") {
+      return `rsa-pss-${digest ?? info.hashAlgorithm ?? "sha256"}`;
+    }
     const hash = digest ?? "sha256";
-    if (info.type === "rsa") return `rsa-${hash}`;
-    if (info.type === "rsa-pss") return `rsa-pss-${hash}`;
+    if (info.type === "rsa") {
+      if (info.padding === 6) return `rsa-pss-${hash}`;
+      if (info.padding !== undefined && info.padding !== 1) {
+        const error = new Error("illegal or unsupported padding mode");
+        error.code = "ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE";
+        throw error;
+      }
+      return `rsa-${hash}`;
+    }
     if (info.type === "ec") {
       if (info.namedCurve === "prime256v1") return `ecdsa-p256-${hash}`;
       if (info.namedCurve === "secp384r1") return `ecdsa-p384-${hash}`;
@@ -770,7 +811,9 @@
     const info = signKeyInfo(key);
     const algorithm = signingOperation(digest, info);
     try {
-      const signature = wrapBytes(ops.op_crypto_sign(algorithm, info.der, data));
+      const signature = wrapBytes(
+        ops.op_crypto_sign(algorithm, info.der, data, info.padding, info.saltLength),
+      );
       return algorithm.startsWith("ecdsa") ? ecdsaRawToDer(signature) : signature;
     } catch (error) {
       throw opFailure(error);
@@ -788,7 +831,11 @@
     }
     for (const candidate of candidates) {
       try {
-        if (ops.op_crypto_verify(algorithm, info.der, candidate, data)) return true;
+        if (
+          ops.op_crypto_verify(algorithm, info.der, candidate, data, info.padding, info.saltLength)
+        ) {
+          return true;
+        }
       } catch (error) {
         throw opFailure(error);
       }
@@ -852,6 +899,78 @@
     const digest = algorithm == null ? null : signDigest(algorithm);
     return verifyData(digest, decode(data), key, decode(signature));
   };
+
+  const RSA_PKCS1_PADDING = 1;
+  const RSA_NO_PADDING = 3;
+  const RSA_PKCS1_OAEP_PADDING = 4;
+
+  const rsaInput = (value, name, encoding) => {
+    if (typeof value === "string") {
+      return Buffer.from(value, encoding === "buffer" ? "utf8" : encoding);
+    }
+    if (ArrayBuffer.isView(value)) {
+      return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+    }
+    if (value instanceof ArrayBuffer) return Buffer.from(value);
+    throw new codes.ERR_INVALID_ARG_TYPE(
+      name,
+      ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"],
+      value,
+    );
+  };
+
+  const rsaKey = (key, kind) => {
+    const source = keyObjectSource(key);
+    let keyObject = source;
+    if (keyObject === null) {
+      keyObject = kind === "private" ? createPrivateKey(key) : createPublicKey(key);
+    }
+    if (kind === "private") {
+      if (keyObject.type !== "private") throw keyTypeError(keyObject.type, "private");
+      return keyObject;
+    }
+    if (keyObject.type === "private") keyObject = createPublicKey(keyObject);
+    else if (keyObject.type !== "public") throw keyTypeError(keyObject.type, "private or public");
+    return keyObject;
+  };
+
+  const rsaCipher = (operation, defaultPadding, keyKind, key, buffer) => {
+    const keyObject = rsaKey(key, keyKind);
+    const options = key !== null && (typeof key === "object" || typeof key === "function")
+      ? key
+      : undefined;
+    const padding = (options?.padding || defaultPadding) >>> 0;
+    const { oaepHash, mgf1Hash, oaepLabel, encoding } = options ?? {};
+    if (oaepHash !== undefined) validateString(oaepHash, "key.oaepHash");
+    if (mgf1Hash !== undefined) validateString(mgf1Hash, "key.mgf1Hash");
+    const label = oaepLabel === undefined
+      ? Buffer.alloc(0)
+      : rsaInput(oaepLabel, "key.oaepLabel", encoding);
+    const data = rsaInput(buffer, "buffer", encoding);
+    try {
+      const result = ops.op_crypto_rsa_cipher(
+        operation,
+        keyDer(keyObject),
+        data,
+        padding,
+        oaepHash,
+        mgf1Hash,
+        label,
+      );
+      return wrapBytes(result);
+    } catch (error) {
+      throw opFailure(error);
+    }
+  };
+
+  const privateEncrypt = (key, buffer) =>
+    rsaCipher("private-encrypt", RSA_PKCS1_PADDING, "private", key, buffer);
+  const publicDecrypt = (key, buffer) =>
+    rsaCipher("public-decrypt", RSA_PKCS1_PADDING, "public", key, buffer);
+  const publicEncrypt = (key, buffer) =>
+    rsaCipher("public-encrypt", RSA_PKCS1_OAEP_PADDING, "public", key, buffer);
+  const privateDecrypt = (key, buffer) =>
+    rsaCipher("private-decrypt", RSA_PKCS1_OAEP_PADDING, "private", key, buffer);
 
   const pbkdf2Sync = (password, salt, iterations, keylen, digest) => {
     const bytes = ops.op_crypto_pbkdf2(
@@ -1317,11 +1436,25 @@
     createVerify: (algorithm) => new Verify(algorithm),
     sign,
     verify,
+    privateEncrypt,
+    publicDecrypt,
+    publicEncrypt,
+    privateDecrypt,
     pbkdf2,
     pbkdf2Sync,
     scrypt,
     scryptSync,
-    constants: {},
+    constants: {
+      RSA_PKCS1_PADDING,
+      RSA_SSLV23_PADDING: 2,
+      RSA_NO_PADDING,
+      RSA_PKCS1_OAEP_PADDING,
+      RSA_X931_PADDING: 5,
+      RSA_PKCS1_PSS_PADDING: 6,
+      RSA_PSS_SALTLEN_DIGEST: -1,
+      RSA_PSS_SALTLEN_MAX_SIGN: -2,
+      RSA_PSS_SALTLEN_AUTO: -2,
+    },
     webcrypto: {
       CryptoKey,
       randomUUID,
@@ -1381,7 +1514,7 @@
               _kind: kind,
               _key: ringKey,
               _spki: spki,
-              _jwk: spkiToJwk(spki, isEc),
+              _jwk: ops.op_crypto_export_jwk("public", spki),
             });
           }
           if (format === "pkcs8") {

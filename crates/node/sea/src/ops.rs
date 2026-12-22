@@ -5,9 +5,12 @@ use thinpack_ops::{OpDecl, OpState, OpValue, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[op_sea_is_sea(), op_sea_asset_keys(), op_sea_asset()];
 
-#[op2(fast)]
+#[op2]
 fn op_sea_is_sea(state: &OpState) -> bool {
-    state.borrow::<Assets>().is_packed()
+    // A normal Thinpack executable is not a Node SEA binary. Explicit
+    // `--asset` entries opt into the node:sea asset surface; without them
+    // isSea() must match Node outside a single executable application.
+    state.borrow::<Assets>().has_assets()
 }
 
 #[op2]

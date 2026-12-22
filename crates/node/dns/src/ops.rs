@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
@@ -322,20 +322,46 @@ fn format_lookup_addresses(addresses: &[IpAddr], family: u8) -> Result<String, J
     Ok(out)
 }
 
+#[derive(Debug, Default)]
+struct ResolverCache {
+    entries: HashMap<String, TokioResolver>,
+    order: VecDeque<String>,
+}
+
+impl ResolverCache {
+    fn get(&mut self, key: &str) -> Option<TokioResolver> {
+        let resolver = self.entries.get(key)?.clone();
+        if !key.is_empty()
+            && let Some(pos) = self.order.iter().position(|entry| entry == key)
+            && let Some(entry) = self.order.remove(pos)
+        {
+            self.order.push_back(entry);
+        }
+        Some(resolver)
+    }
+
+    fn insert(&mut self, key: String, resolver: TokioResolver) {
+        if self.entries.len() >= MAX_CACHED_RESOLVERS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        if !key.is_empty() {
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(key, resolver);
+    }
+}
+
 /// Resolvers are `Clone` over a name-server pool and a cache, so one per server set
 /// is shared by every query. Building one reads the system configuration (and
 /// `/etc/hosts`), which must not happen per call.
 #[derive(Debug, Default)]
-pub(crate) struct Resolvers(Mutex<HashMap<String, TokioResolver>>);
+pub(crate) struct Resolvers(Mutex<ResolverCache>);
 
 impl Resolvers {
     async fn get(&self, servers: String) -> Result<TokioResolver, JsErrorBox> {
-        let cached = self
-            .0
-            .lock()
-            .expect("dns resolver cache")
-            .get(&servers)
-            .cloned();
+        let cached = self.0.lock().expect("dns resolver cache").get(&servers);
         if let Some(resolver) = cached {
             return Ok(resolver);
         }
@@ -351,10 +377,7 @@ impl Resolvers {
         .map_err(|error| JsErrorBox::coded("ESERVFAIL", error))??;
         let mut cache = self.0.lock().expect("dns resolver cache");
         if let Some(existing) = cache.get(&servers) {
-            return Ok(existing.clone());
-        }
-        if cache.len() >= MAX_CACHED_RESOLVERS {
-            cache.retain(|key, _| key.is_empty());
+            return Ok(existing);
         }
         cache.insert(servers, resolver.clone());
         Ok(resolver)
@@ -536,7 +559,9 @@ mod tests {
 
     use hickory_resolver::proto::rr::rdata::{A, AAAA, CNAME, MX, NS, PTR, TXT};
     use hickory_resolver::proto::rr::{Name, RData};
-    use thinpack_ops::{OpValue, to_serde};
+    use thinpack_engine::js_value_to_op_value;
+    use thinpack_engine::rquickjs::{Context, Runtime};
+    use thinpack_ops::{OpValue, to_serde_js};
 
     use super::{custom_config, format_lookup_addresses, record_value};
 
@@ -594,55 +619,54 @@ mod tests {
 
     #[test]
     fn serde_record_shapes_match_node_dns() {
-        let a = record_value(&RData::A(A(Ipv4Addr::LOCALHOST))).expect("A record");
-        assert_eq!(
-            to_serde(&a).expect("serialize A"),
-            OpValue::Text("127.0.0.1".to_owned())
-        );
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        context.with(|ctx| {
+            let ser = |value: &super::DnsRecord| {
+                let js = to_serde_js(&ctx, value).expect("serialize record");
+                js_value_to_op_value(js).expect("convert to OpValue")
+            };
+            let a = record_value(&RData::A(A(Ipv4Addr::LOCALHOST))).expect("A record");
+            assert_eq!(ser(&a), OpValue::Text("127.0.0.1".to_owned()));
 
-        let aaaa = record_value(&RData::AAAA(AAAA(Ipv6Addr::LOCALHOST))).expect("AAAA record");
-        assert_eq!(
-            to_serde(&aaaa).expect("serialize AAAA"),
-            OpValue::Text("::1".to_owned())
-        );
+            let aaaa = record_value(&RData::AAAA(AAAA(Ipv6Addr::LOCALHOST))).expect("AAAA record");
+            assert_eq!(ser(&aaaa), OpValue::Text("::1".to_owned()));
 
-        let name = Name::from_ascii("example.com.").expect("valid name");
-        for record in [
-            RData::CNAME(CNAME(name.clone())),
-            RData::NS(NS(name.clone())),
-            RData::PTR(PTR(name.clone())),
-        ] {
-            let value = record_value(&record).expect("name record");
+            let name = Name::from_ascii("example.com.").expect("valid name");
+            for record in [
+                RData::CNAME(CNAME(name.clone())),
+                RData::NS(NS(name.clone())),
+                RData::PTR(PTR(name.clone())),
+            ] {
+                let value = record_value(&record).expect("name record");
+                assert_eq!(ser(&value), OpValue::Text("example.com".to_owned()));
+            }
+
+            let mx = record_value(&RData::MX(MX::new(10, name))).expect("MX record");
             assert_eq!(
-                to_serde(&value).expect("serialize name"),
-                OpValue::Text("example.com".to_owned())
+                ser(&mx),
+                OpValue::Object(vec![
+                    ("priority".to_owned(), OpValue::Number(10.0)),
+                    (
+                        "exchange".to_owned(),
+                        OpValue::Text("example.com".to_owned())
+                    ),
+                ])
             );
-        }
 
-        let mx = record_value(&RData::MX(MX::new(10, name))).expect("MX record");
-        assert_eq!(
-            to_serde(&mx).expect("serialize MX"),
-            OpValue::Object(vec![
-                ("priority".to_owned(), OpValue::Number(10.0)),
-                (
-                    "exchange".to_owned(),
-                    OpValue::Text("example.com".to_owned())
-                ),
-            ])
-        );
-
-        let txt = record_value(&RData::TXT(
-            TXT::try_new([b"v=spf1".as_slice(), b"-all".as_slice()].into_iter())
-                .expect("valid TXT"),
-        ))
-        .expect("TXT record");
-        assert_eq!(
-            to_serde(&txt).expect("serialize TXT"),
-            OpValue::Array(vec![
-                OpValue::Text("v=spf1".to_owned()),
-                OpValue::Text("-all".to_owned()),
-            ])
-        );
+            let txt = record_value(&RData::TXT(
+                TXT::try_new([b"v=spf1".as_slice(), b"-all".as_slice()].into_iter())
+                    .expect("valid TXT"),
+            ))
+            .expect("TXT record");
+            assert_eq!(
+                ser(&txt),
+                OpValue::Array(vec![
+                    OpValue::Text("v=spf1".to_owned()),
+                    OpValue::Text("-all".to_owned()),
+                ])
+            );
+        });
     }
 
     #[test]

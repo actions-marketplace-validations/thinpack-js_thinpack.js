@@ -18,8 +18,7 @@ members = [
     "crates/thinpack-child",
     "crates/thinpack-rt",
     "crates/thinpack-engine",
-    "crates/thinpack-engine-rquickjs",
-    "crates/thinpack-engine-contract",
+    "crates/thinpack-napi",
     "crates/thinpack-ops",
     "crates/thinpack-ops-macros",
     "crates/thinpack-wasm",
@@ -78,9 +77,11 @@ anyhow = "1"
 base64ct = { version = "1", features = ["alloc"] }
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
+encoding_rs = "0.8.44"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 glob = "0.3"
 hmac = "0.13"
+ipnet = "2.12.2"
 jiff = "1.1.1"
 libffi = "=5.3.0"
 libloading = "0.9.1"
@@ -90,7 +91,6 @@ rayon = "1"
 rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
 smallvec = "1"
 subtle = "2"
 swc_common = "=28.0.0"
@@ -113,8 +113,7 @@ thinpack-node-internals = { path = "crates/thinpack-node-internals" }
 thinpack-child = { path = "crates/thinpack-child" }
 thinpack-pack = { path = "crates/thinpack-pack" }
 thinpack-engine = { path = "crates/thinpack-engine" }
-thinpack-engine-rquickjs = { path = "crates/thinpack-engine-rquickjs" }
-thinpack-engine-contract = { path = "crates/thinpack-engine-contract" }
+thinpack-napi = { path = "crates/thinpack-napi" }
 thinpack-ops = { path = "crates/thinpack-ops" }
 thinpack-ops-macros = { path = "crates/thinpack-ops-macros" }
 thinpack-analyze = { path = "crates/thinpack-analyze" }

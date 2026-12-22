@@ -1,3 +1,4 @@
+mod encoding_builtin;
 mod ops;
 
 use std::borrow::Cow;
@@ -97,10 +98,6 @@ const BUILTINS: &[ExtensionFileSource] = &[
     ExtensionFileSource::new_compressed(
         "node:thinpack/internal/validators",
         thinpack_js::js!("validators.js"),
-    ),
-    ExtensionFileSource::new_compressed(
-        "node:thinpack/internal/abort_controller",
-        thinpack_js::js!("abort_controller_module.js"),
     ),
     ExtensionFileSource::new_compressed(
         "node:thinpack/internal/async_hooks",

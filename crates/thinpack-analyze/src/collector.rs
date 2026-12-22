@@ -10,11 +10,12 @@ use aho_corasick::AhoCorasick;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
-    BindingPattern, CallExpression, ConditionalExpression, ExportAllDeclaration,
-    ExportFromDeclaration, Expression, ForOfStatement, ForStatementLeft, FormalParameters,
-    IdentifierReference, IfStatement, ImportDeclaration, ImportExpression, ImportMeta,
-    LogicalExpression, NewExpression, ObjectExpression, ObjectProperty, ObjectPropertyKind,
-    Program, PropertyKey, StaticMemberExpression, StringLiteral, TryStatement, VariableDeclarator,
+    BindingPattern, CallExpression, ComputedMemberExpression, ConditionalExpression,
+    ExportAllDeclaration, ExportFromDeclaration, Expression, ForOfStatement, ForStatementLeft,
+    FormalParameters, IdentifierReference, IfStatement, ImportDeclaration, ImportExpression,
+    ImportMeta, LogicalExpression, NewExpression, ObjectExpression, ObjectProperty,
+    ObjectPropertyKind, Program, PropertyKey, StaticMemberExpression, StringLiteral, TryStatement,
+    UnaryExpression, UnaryOperator, VariableDeclarator,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{IsGlobalReference, NodeId, ScopeId, Semantic, SemanticBuilder, SymbolId};
@@ -24,8 +25,9 @@ use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 
 use crate::cache::{ModuleCache, ModuleSyntax, ScratchAllocator};
 use crate::{
-    ParsedModule, Reach, Specifiers, StaticDir, Usage, WalkOutput, Warning, constants, discovery,
-    js_string, manifest, prebuild, record_static_dir, require, static_path, worker,
+    ParsedModule, Reach, Specifiers, StaticDir, Usage, WalkOutput, Warning, ast_util, cache,
+    constants, discovery, encoding_labels, js_string, manifest, pkg_util, prebuild,
+    record_static_dir, require, semantic_util, static_path, worker,
 };
 
 static MODULE_LOAD_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
@@ -38,6 +40,7 @@ static DISCOVERY_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
         "commandDir",
         "require-directory",
         "node-gyp-build",
+        "node-pre-gyp",
         "require-addon",
         "'bindings'",
         "\"bindings\"",
@@ -54,7 +57,7 @@ static CAPABILITY_GLOBAL_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
     let patterns: Vec<&str> = thinpack_caps::MODULES
         .iter()
         .flat_map(|module| module.globals.iter().copied())
-        .chain(["globalThis"])
+        .chain(["globalThis", "TextDecoder"])
         .collect();
     AhoCorasick::new(patterns).expect("static capability-global matcher builds")
 });
@@ -101,6 +104,24 @@ fn needs_specifier_collection(module_loads: bool, triggers: CallTriggers, source
         || CAPABILITY_GLOBAL_MATCHER.is_match(source)
 }
 
+const fn has_ident_or_string_escape(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        if bytes[index] == b'\\' {
+            match bytes[index + 1] {
+                b'u' | b'x' | b'\n' | b'\r' | b'0'..=b'7' => return true,
+                // Skip escaped backslashes so `\\u` does not look like `\u`.
+                b'\\' => index += 2,
+                _ => index += 1,
+            }
+        } else {
+            index += 1;
+        }
+    }
+    false
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "collector setup assembles all lexical analysis tables in one place"
@@ -111,7 +132,7 @@ pub(crate) fn collect_specifiers_isolated(
     context: CollectContext<'_>,
     scratch: &ScratchAllocator,
     output: &mut WalkOutput,
-) -> ParsedModule {
+) -> (ParsedModule, Option<FxHashSet<String>>) {
     let CollectContext {
         fs,
         resolver,
@@ -121,7 +142,7 @@ pub(crate) fn collect_specifiers_isolated(
     } = context;
     let source = program.source_text;
     // Escaped identifiers and string literals can hide any of the trigger names.
-    let escaped = source.contains('\\');
+    let escaped = has_ident_or_string_escape(source);
     let module_loads = escaped || MODULE_LOAD_MATCHER.is_match(source);
     let asset_calls = escaped || ASSET_CALL_MATCHER.is_match(source);
     let module_paths = escaped || source.contains("__dirname") || source.contains("import.meta");
@@ -133,12 +154,9 @@ pub(crate) fn collect_specifiers_isolated(
     };
 
     if !needs_specifier_collection(module_loads, call_triggers, source) {
-        return StaticSpecifiers::collect(
-            &program,
-            detected,
-            path,
-            resolver,
-            &mut output.data_files,
+        return (
+            StaticSpecifiers::collect(&program, detected, path, resolver, &mut output.data_files),
+            Some(FxHashSet::default()),
         );
     }
 
@@ -151,6 +169,11 @@ pub(crate) fn collect_specifiers_isolated(
         builder
     };
     let semantic = builder.build(&program).semantic;
+    let require_exports = if full_nodes && (escaped || cache::may_export_require_wrapper(source)) {
+        Some(require::exported_require_wrappers(&program, &semantic))
+    } else {
+        Some(FxHashSet::default())
+    };
     let late_import_bindings =
         if full_nodes && module_loads && (escaped || source.contains("Function")) {
             require::late_import_bindings(&semantic)
@@ -162,27 +185,28 @@ pub(crate) fn collect_specifiers_isolated(
         .map(|late_import| late_import.span)
         .collect();
     let full_loads = full_nodes && module_loads;
-    let require_bindings = if full_loads {
-        require::bindings(&semantic)
+    let (require_bindings, module_wrapper_requires, parameter_specifiers) = if full_loads {
+        let loads = require::analyze_loads(&semantic);
+        (
+            loads.require_bindings,
+            loads.module_wrapper_requires,
+            loads.parameter_specifiers,
+        )
     } else {
-        FxHashSet::default()
+        (
+            FxHashSet::default(),
+            FxHashMap::default(),
+            FxHashMap::default(),
+        )
     };
-    let module_wrapper_requires = if full_loads {
-        require::module_wrapper_requires(&semantic)
-    } else {
-        FxHashMap::default()
-    };
-    let parameter_specifiers = if full_loads {
-        require::parameter_specifiers(&semantic)
-    } else {
-        FxHashMap::default()
-    };
-    let lazy_require_bindings = if full_loads {
+    let lazy_require_bindings = if full_loads && (escaped || source.contains("import-lazy")) {
         require::lazy_require_bindings(&semantic)
     } else {
         FxHashSet::default()
     };
-    let require_addon = discovery_calls && discovery::assigns_require_addon(&semantic);
+    let require_addon = discovery_calls
+        && (escaped || source.contains("require-addon"))
+        && discovery::assigns_require_addon(&semantic);
     let path_properties = if module_paths {
         let context = static_path::PathContext {
             resolver: Some(resolver),
@@ -221,6 +245,7 @@ pub(crate) fn collect_specifiers_isolated(
         importer_url_stable: Cell::new(
             (!module_loads || !source.contains("import")).then_some(true),
         ),
+        full_nodes,
         module_loads: match (module_loads, full_nodes) {
             (false, _) => ModuleLoads::None,
             (true, false) => ModuleLoads::Literal,
@@ -248,15 +273,18 @@ pub(crate) fn collect_specifiers_isolated(
     };
     collector.visit_program(&program);
     if full_nodes {
-        collector.record_worker_modules();
+        collector.record_worker_modules(escaped);
     }
-    ParsedModule {
-        specifiers: collector.specifiers,
-        detected,
-        static_dirs: collector.static_dirs,
-        guarded_dirs: collector.guarded_dirs,
-        bin_selections: collector.bin_selections,
-    }
+    (
+        ParsedModule {
+            specifiers: collector.specifiers,
+            detected,
+            static_dirs: collector.static_dirs,
+            guarded_dirs: collector.guarded_dirs,
+            bin_selections: collector.bin_selections,
+        },
+        require_exports,
+    )
 }
 
 struct StaticSpecifiers<'s> {
@@ -464,10 +492,10 @@ fn module_target<'a>(expression: &'a Expression<'a>) -> &'a Expression<'a> {
         return expression;
     };
     let is_path_to_file_url = matches!(
-        static_path::call_callee(&call.callee),
+        ast_util::call_callee(&call.callee),
         Expression::Identifier(identifier) if identifier.name == "pathToFileURL"
     ) || matches!(
-        static_path::call_callee(&call.callee),
+        ast_util::call_callee(&call.callee),
         Expression::StaticMemberExpression(member) if member.property.name == "pathToFileURL"
     );
     if is_path_to_file_url
@@ -546,7 +574,7 @@ fn directory_options(expression: Option<&Expression<'_>>) -> DirectoryOptions {
         if property.key.is_computed() {
             continue;
         }
-        let Some(key) = require::property_key(&property.key) else {
+        let Some(key) = ast_util::property_key(&property.key) else {
             continue;
         };
         match key {
@@ -635,6 +663,47 @@ fn global_name<'a>(expression: &'a Expression<'_>) -> Option<&'a str> {
     }
 }
 
+fn text_decoder_global_name(name: &str) -> Option<&'static str> {
+    match name {
+        "TextDecoder" => Some("TextDecoder"),
+        "TextDecoderStream" => Some("TextDecoderStream"),
+        _ => None,
+    }
+}
+
+fn text_decoder_callee(
+    expression: &Expression<'_>,
+    semantic: &Semantic<'_>,
+) -> Option<&'static str> {
+    match expression.without_parentheses() {
+        Expression::Identifier(identifier)
+            if identifier.is_global_reference(semantic.scoping()) =>
+        {
+            text_decoder_global_name(identifier.name.as_str())
+        }
+        Expression::StaticMemberExpression(member) => match member.object.without_parentheses() {
+            Expression::Identifier(object)
+                if object.name == "globalThis"
+                    && object.is_global_reference(semantic.scoping()) =>
+            {
+                text_decoder_global_name(member.property.name.as_str())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_undefined_expr(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    match expression.without_parentheses() {
+        Expression::Identifier(identifier) => {
+            identifier.name == "undefined" && identifier.is_global_reference(semantic.scoping())
+        }
+        Expression::UnaryExpression(unary) => unary.operator == UnaryOperator::Void,
+        _ => false,
+    }
+}
+
 fn collect_path_properties(
     program: &Program<'_>,
     base: &Path,
@@ -668,7 +737,7 @@ fn collect_path_properties(
         fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
             if let Some(binding) = declarator.id.get_binding_identifier()
                 && let Some(symbol) = binding.symbol_id.get()
-                && let Some(init) = require::initializer(symbol, self.semantic)
+                && let Some(init) = semantic_util::initializer(symbol, self.semantic)
                 && let Some(path) =
                     static_path::evaluate_rooted(init, self.base, self.semantic, self.context)
             {
@@ -729,7 +798,7 @@ impl<'a> ModuleLoadTarget<'a> {
 /// Whether the call itself only combines path components. Its arguments are
 /// inputs to a path expression, not paths handed to another function.
 fn is_path_composition(call: &CallExpression<'_>) -> bool {
-    let callee = match static_path::call_callee(&call.callee) {
+    let callee = match ast_util::call_callee(&call.callee) {
         Expression::Identifier(identifier) => identifier.name.as_str(),
         Expression::StaticMemberExpression(member) => member.property.name.as_str(),
         _ => return false,
@@ -764,6 +833,8 @@ struct SpecifierCollector<'a, 's> {
     /// Lazily proven once per module: whether no `import.meta` use can change the
     /// module URL.
     importer_url_stable: Cell<Option<bool>>,
+    /// Whether this collection pass built semantic nodes for the module.
+    full_nodes: bool,
     module_loads: ModuleLoads,
     call_triggers: CallTriggers,
     /// Whether this module loads `worker_threads`; a computed `__dirname` path to
@@ -811,65 +882,21 @@ impl<'a> SpecifierCollector<'a, '_> {
 
     /// The installed package root of this module when it lives under `node_modules`.
     fn package_fallback_root(&self) -> Option<PathBuf> {
-        if !thinpack_resolve::is_under_node_modules(self.path) {
-            return None;
-        }
-        let components: Vec<_> = self.path.components().collect();
-        let node_modules = components
-            .iter()
-            .rposition(|component| component.as_os_str() == "node_modules")?;
-        let start = node_modules + 1;
-        let first = components.get(start)?.as_os_str().to_string_lossy();
-        let width = if first.starts_with('@') { 2 } else { 1 };
-        let end = start + width;
-        if components.len() <= end {
-            return None;
-        }
-        let root: PathBuf = components[..end].iter().collect();
-        (self.resolver.is_dir(&root) && self.resolver.is_file(&root.join("package.json")))
-            .then_some(root)
+        pkg_util::package_fallback_root(self.path, self.resolver)
     }
 
     /// The package root containing this module, including an application
     /// package outside `node_modules`.
     fn module_package_root(&self) -> Option<PathBuf> {
-        if let Some(root) = self.package_fallback_root() {
-            return Some(root);
-        }
-        let mut current = self.path.parent()?;
-        loop {
-            if self.resolver.is_file(&current.join("package.json")) {
-                return Some(current.to_path_buf());
-            }
-            let parent = current.parent()?;
-            if parent == current {
-                return None;
-            }
-            current = parent;
-        }
+        pkg_util::module_package_root(self.path, self.resolver)
     }
 
     fn package_boundary(&self) -> PathBuf {
-        self.module_package_root().unwrap_or_else(|| {
-            self.path
-                .parent()
-                .unwrap_or_else(|| Path::new("/"))
-                .to_path_buf()
-        })
+        pkg_util::package_boundary(self.path, self.resolver)
     }
 
     fn resolve_package_root(&self, name: &str) -> Option<PathBuf> {
-        if name.starts_with('.') || name.starts_with('/') {
-            return None;
-        }
-        let package = Path::new(name);
-        for lookup in thinpack_resolve::node_module_paths(self.path) {
-            let root = lookup.join(package);
-            if self.resolver.is_dir(&root) && self.resolver.is_file(&root.join("package.json")) {
-                return Some(root);
-            }
-        }
-        None
+        pkg_util::resolve_package_root(name, self.path, self.resolver)
     }
 
     fn record_platform_optional_packages(&mut self) -> Vec<String> {
@@ -891,6 +918,13 @@ impl<'a> SpecifierCollector<'a, '_> {
             let Some(package_root) = self.resolve_package_root(&name) else {
                 continue;
             };
+            if let Ok(Some(dep_bytes)) = self
+                .resolver
+                .manifest_bytes(&package_root.join("package.json"))
+                && !manifest::matches_target_bytes(&dep_bytes, self.target)
+            {
+                continue;
+            }
             record_static_dir(
                 &mut self.guarded_dirs,
                 package_root,
@@ -983,7 +1017,11 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.select_ts_strip();
         }
         if identifier.is_global_reference(self.semantic.scoping()) {
-            self.add_global(identifier.name.as_str());
+            let name = identifier.name.as_str();
+            if text_decoder_global_name(name).is_some() {
+                self.select_encoding();
+            }
+            self.add_global(name);
         }
     }
 
@@ -991,29 +1029,61 @@ impl<'a> SpecifierCollector<'a, '_> {
         self.global_modules.insert("ts_strip".to_owned());
     }
 
+    fn select_encoding(&mut self) {
+        self.global_modules.insert("encoding".to_owned());
+    }
+
+    fn is_builtin_text_decoder_call(&self, expression: &NewExpression<'_>) -> bool {
+        let Some(first) = expression.arguments.first() else {
+            return true;
+        };
+        let Some(arg) = first.as_expression() else {
+            return false;
+        };
+        if is_undefined_expr(arg, self.semantic) {
+            return true;
+        }
+        let label = if self.full_nodes {
+            semantic_util::static_string(arg, self.semantic)
+        } else {
+            ast_util::literal_string(arg).map(str::to_owned)
+        };
+        label.is_some_and(|label| encoding_labels::is_builtin_text_encoding(&label))
+    }
+
     fn is_require_binding(&self, identifier: &IdentifierReference<'_>) -> bool {
         require::is_require_binding(identifier, self.semantic.scoping(), &self.require_bindings)
     }
 
     fn imported_require_builtin(&mut self, call: &CallExpression<'_>) {
-        let Some(argument) = call.arguments.first().and_then(literal_module_argument) else {
+        let builtin = if self.full_nodes {
+            let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
+                return;
+            };
+            semantic_util::static_string(argument, self.semantic)
+        } else {
+            call.arguments
+                .first()
+                .and_then(literal_module_argument)
+                .and_then(|literal| literal.value.as_str().map(str::to_owned))
+        };
+        let Some(builtin) = builtin else {
             return;
         };
-        let Some(builtin) = argument.value.as_str() else {
-            return;
-        };
+        let builtin = builtin.as_str();
         if thinpack_caps::module_for_specifier(builtin).is_none() {
             return;
         }
         let Some(identifier) = call.callee.without_parentheses().get_identifier_reference() else {
             return;
         };
-        let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping()) else {
+        let Some(symbol) = semantic_util::referenced_symbol(identifier, self.semantic.scoping())
+        else {
             return;
         };
         let Some(&(specifier, name)) = self
             .named_imports
-            .get_or_insert_with(|| require::named_imports(self.program))
+            .get_or_insert_with(|| ast_util::named_imports(self.program))
             .get(&symbol)
         else {
             return;
@@ -1054,7 +1124,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// proof scans the module once and is cached for the remaining calls.
     fn importer_url_is_stable(&self) -> bool {
         self.importer_url_stable.get().unwrap_or_else(|| {
-            let stable = require::importer_url_is_stable(self.semantic);
+            let stable = semantic_util::importer_url_is_stable(self.semantic);
             self.importer_url_stable.set(Some(stable));
             stable
         })
@@ -1066,7 +1136,8 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Expression::Identifier(identifier) = call.callee.without_parentheses() else {
             return;
         };
-        let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping()) else {
+        let Some(symbol) = semantic_util::referenced_symbol(identifier, self.semantic.scoping())
+        else {
             return;
         };
         let Some(argument_index) = self
@@ -1109,7 +1180,8 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Expression::Identifier(identifier) = call.callee.without_parentheses() else {
             return;
         };
-        let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping()) else {
+        let Some(symbol) = semantic_util::referenced_symbol(identifier, self.semantic.scoping())
+        else {
             return;
         };
         if !self.lazy_require_bindings.contains(&symbol) {
@@ -1141,22 +1213,23 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Expression::Identifier(identifier) = call.callee.without_parentheses() else {
             return;
         };
-        let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping()) else {
+        let Some(symbol) = semantic_util::referenced_symbol(identifier, self.semantic.scoping())
+        else {
             return;
         };
         let Some(dependencies) = self.module_wrapper_requires.get(&symbol).copied() else {
             return;
         };
-        let Some(literal) = call.arguments.first().and_then(literal_module_argument) else {
+        let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
             return;
         };
-        let Some(specifier) = literal.value.as_str() else {
+        let Some(specifier) = semantic_util::static_string(argument, self.semantic) else {
             return;
         };
-        if !require::module_wrapper_external_specifier(dependencies, specifier, self.semantic) {
+        if !require::module_wrapper_external_specifier(dependencies, &specifier, self.semantic) {
             return;
         }
-        self.add_specifier(js_string(literal.value), false);
+        self.add_specifier(specifier, false);
     }
 
     fn require_call(&mut self, call: &CallExpression<'a>) {
@@ -1181,7 +1254,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         let mut resolved = Vec::new();
         let mut complete = expression.is_some_and(|argument| {
             if resolve_only
-                && let Some(specifier) = require::static_string(argument, self.semantic)
+                && let Some(specifier) = semantic_util::static_string(argument, self.semantic)
                 && specifier.ends_with("/package.json")
             {
                 resolved.push(specifier.clone());
@@ -1352,22 +1425,126 @@ impl<'a> SpecifierCollector<'a, '_> {
         if specifiers.is_empty() {
             return;
         }
-        let AstKind::VariableDeclarator(declaration) =
-            self.semantic.nodes().parent_kind(call.node_id.get())
-        else {
-            return;
-        };
-        let Some(symbol) = declaration
-            .id
-            .get_binding_identifier()
-            .and_then(|identifier| identifier.symbol_id.get())
-        else {
+        let Some(symbol) = self.manifest_binding_symbol(call.node_id.get()) else {
             return;
         };
         self.manifest_bindings
             .entry(symbol)
             .or_default()
             .extend(specifiers.iter().cloned());
+    }
+
+    /// The binding a resolved package path is assigned to, directly or through
+    /// `path.dirname(...)`, such as `const manifest = require.resolve(...)` or
+    /// `dir = dirname(require.resolve(...))`.
+    fn manifest_binding_symbol(&self, node_id: NodeId) -> Option<SymbolId> {
+        let nodes = self.semantic.nodes();
+        let mut node_id = node_id;
+        loop {
+            match nodes.parent_kind(node_id) {
+                AstKind::VariableDeclarator(declaration) => {
+                    return declaration
+                        .id
+                        .get_binding_identifier()
+                        .and_then(|identifier| identifier.symbol_id.get());
+                }
+                AstKind::AssignmentExpression(assignment)
+                    if assignment.operator == AssignmentOperator::Assign =>
+                {
+                    let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &assignment.left
+                    else {
+                        return None;
+                    };
+                    return semantic_util::referenced_symbol(identifier, self.semantic.scoping());
+                }
+                AstKind::CallExpression(call)
+                    if static_path::is_path_helper_call(call, self.semantic, "dirname") =>
+                {
+                    node_id = call.node_id.get();
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// The package-manifest specifiers a path or parsed manifest expression
+    /// derives from, following bindings recorded in `manifest_bindings`.
+    fn manifest_specifiers(&self, expression: &Expression<'a>) -> Option<Vec<String>> {
+        match expression.without_parentheses() {
+            Expression::Identifier(identifier) => {
+                let symbol = semantic_util::referenced_symbol(identifier, self.semantic.scoping())?;
+                let specifiers = self.manifest_bindings.get(&symbol)?;
+                Some(specifiers.iter().cloned().collect())
+            }
+            Expression::CallExpression(call)
+                if static_path::is_path_helper_call(call, self.semantic, "join") =>
+            {
+                let arguments = call
+                    .arguments
+                    .iter()
+                    .map(Argument::as_expression)
+                    .collect::<Option<Vec<_>>>()?;
+                let (last, prefix) = arguments.split_last()?;
+                if semantic_util::static_string(last, self.semantic).as_deref()
+                    != Some("package.json")
+                {
+                    return None;
+                }
+                let [base] = prefix else {
+                    return None;
+                };
+                self.manifest_specifiers(base)
+            }
+            Expression::CallExpression(call) => self.parsed_manifest_specifiers(call),
+            Expression::TemplateLiteral(template) if template.expressions.len() == 1 => {
+                let prefix = template.quasis.first()?.value.cooked?.as_str()?;
+                let suffix = template.quasis.last()?.value.cooked?.as_str()?;
+                if !prefix.is_empty() || !(suffix == "/package.json" || suffix == "\\package.json")
+                {
+                    return None;
+                }
+                self.manifest_specifiers(&template.expressions[0])
+            }
+            _ => None,
+        }
+    }
+
+    /// The package specifiers of a manifest parsed from a package's
+    /// `package.json`, as in `JSON.parse(readFileSync(join(dir, "package.json")))`.
+    fn parsed_manifest_specifiers(&self, call: &CallExpression<'a>) -> Option<Vec<String>> {
+        let Expression::StaticMemberExpression(parse) = call.callee.without_parentheses() else {
+            return None;
+        };
+        if parse.property.name != "parse"
+            || !matches!(
+                parse.object.without_parentheses(),
+                Expression::Identifier(object)
+                    if object.name == "JSON"
+                        && object.is_global_reference(self.semantic.scoping())
+            )
+        {
+            return None;
+        }
+        let Expression::CallExpression(reader) = call
+            .arguments
+            .first()?
+            .as_expression()?
+            .without_parentheses()
+        else {
+            return None;
+        };
+        if !self.is_fs_call(reader, &["readFileSync", "readFile"], &[]) {
+            return None;
+        }
+        let path = reader.arguments.first()?.as_expression()?;
+        self.manifest_specifiers(path)
+    }
+
+    fn record_bin_read(&mut self, object: &Expression<'a>, name: &str) {
+        let selected = require::selected_bin(object, name, self.semantic, &self.manifest_bindings);
+        for (manifest, bin) in selected {
+            self.bin_selections.entry(manifest).or_default().insert(bin);
+        }
     }
 
     fn record_bin_selection(&mut self, expression: &Expression<'_>) {
@@ -1690,28 +1867,29 @@ impl<'a> SpecifierCollector<'a, '_> {
         if depth == 0 || !visiting.insert(symbol) {
             return vec![FxHashMap::default()];
         }
-        let result = match require::direct_call_bindings(symbol, parameters, scope, self.semantic) {
-            None if strict => Vec::new(),
-            None => vec![FxHashMap::default()],
-            Some(calls) => {
-                let mut maps = Vec::new();
-                for (call_node, bindings) in calls {
-                    let parent_maps = self.call_path_bindings_at(
-                        call_node,
-                        depth.saturating_sub(1),
-                        visiting,
-                        false,
-                    );
-                    for mut map in parent_maps {
-                        for (parameter, argument) in &bindings {
-                            map.entry(*parameter).or_insert(*argument);
+        let result =
+            match semantic_util::direct_call_bindings(symbol, parameters, scope, self.semantic) {
+                None if strict => Vec::new(),
+                None => vec![FxHashMap::default()],
+                Some(calls) => {
+                    let mut maps = Vec::new();
+                    for (call_node, bindings) in calls {
+                        let parent_maps = self.call_path_bindings_at(
+                            call_node,
+                            depth.saturating_sub(1),
+                            visiting,
+                            false,
+                        );
+                        for mut map in parent_maps {
+                            for (parameter, argument) in &bindings {
+                                map.entry(*parameter).or_insert(*argument);
+                            }
+                            maps.push(map);
                         }
-                        maps.push(map);
                     }
+                    maps
                 }
-                maps
-            }
-        };
+            };
         visiting.remove(&symbol);
         result
     }
@@ -1727,7 +1905,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         for ancestor in nodes.ancestors(node_id) {
             match ancestor.kind() {
                 AstKind::Function(function) => {
-                    if require::uses_arguments(ancestor.id(), self.semantic) {
+                    if semantic_util::uses_arguments(ancestor.id(), self.semantic) {
                         return None;
                     }
                     let symbol = match nodes.parent_kind(ancestor.id()) {
@@ -1771,13 +1949,14 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// Only a stable binding or a literal object property value is evaluated, so
     /// a reassigned binding or an unproved URL constructor stays unknown.
     fn record_module_url_asset(&mut self, expression: &Expression<'a>) {
-        let Expression::NewExpression(url) = expression.without_parentheses() else {
-            return;
-        };
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
-        let Some(path) =
-            static_path::url_path(url, base, self.semantic, self.importer_url_is_stable())
-        else {
+        let Some(path) = static_path::module_url_path(
+            expression,
+            base,
+            self.semantic,
+            self.importer_url_is_stable(),
+            self.path_context(),
+        ) else {
             return;
         };
         if path != self.path && self.resolver.is_file(&path) {
@@ -1876,6 +2055,16 @@ impl<'a> SpecifierCollector<'a, '_> {
     ) -> bool {
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
         let target = module_target(expression);
+        if let Some(path) = static_path::module_url_path(
+            target,
+            base,
+            self.semantic,
+            self.importer_url_is_stable(),
+            self.path_context(),
+        ) {
+            self.add(path_specifier(&path), is_import, optional, resolve_only);
+            return true;
+        }
         let Some(path) =
             static_path::evaluate_rooted(target, base, self.semantic, self.path_context())
         else {
@@ -1982,7 +2171,8 @@ impl<'a> SpecifierCollector<'a, '_> {
         else {
             return false;
         };
-        let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping()) else {
+        let Some(symbol) = semantic_util::referenced_symbol(identifier, self.semantic.scoping())
+        else {
             return false;
         };
         let Some(parameter) = self.parameter_specifiers.get(&symbol).cloned() else {
@@ -2004,7 +2194,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// `workerScriptPath: path.join(__dirname, "worker.js")` and its worker pool
     /// later passes the field to `Worker`; the property is the only static edge.
     fn worker_property(&mut self, property: &ObjectProperty<'_>) {
-        if property.key.is_computed() || require::property_key(&property.key).is_none() {
+        if property.key.is_computed() || ast_util::property_key(&property.key).is_none() {
             return;
         }
         let value = property.value.without_parentheses();
@@ -2052,20 +2242,27 @@ impl<'a> SpecifierCollector<'a, '_> {
     }
 
     /// Add the worker candidates after the module's builtin references are known.
-    fn record_worker_modules(&mut self) {
-        if self.worker_threads {
+    fn record_worker_modules(&mut self, escaped: bool) {
+        let check_threads = escaped || self.program.source_text.contains("threads");
+        if self.worker_threads || check_threads {
             for node in self.semantic.nodes().iter() {
                 match node.kind() {
-                    AstKind::ObjectProperty(property) => self.worker_property(property),
+                    AstKind::ObjectProperty(property) if self.worker_threads => {
+                        self.worker_property(property);
+                    }
                     AstKind::NewExpression(call) => {
-                        self.worker_entry(call);
-                        self.worker_static_argument(call);
+                        if self.worker_threads {
+                            self.worker_entry(call);
+                            self.worker_static_argument(call);
+                        }
+                        if check_threads {
+                            self.record_threads_worker_call(call);
+                        }
                     }
                     _ => {}
                 }
             }
         }
-        self.record_threads_worker_modules();
         for (path, optional) in std::mem::take(&mut self.worker_candidates) {
             self.add(path_specifier(&path), false, optional, false);
         }
@@ -2074,73 +2271,68 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// Record a relative worker script passed to `new threads.Worker('./worker')`.
     /// The threads package resolves that path against the caller module at run
     /// time, so the literal argument names a module next to this call.
-    fn record_threads_worker_modules(&mut self) {
-        for node in self.semantic.nodes().iter() {
-            let AstKind::NewExpression(call) = node.kind() else {
-                continue;
-            };
-            let callee = call.callee.without_parentheses();
-            let is_threads_worker = match callee {
-                Expression::StaticMemberExpression(member) if member.property.name == "Worker" => {
-                    require::module_source(&member.object, self.semantic) == Some("threads")
-                }
-                Expression::Identifier(_) => {
-                    require::named_import(callee, self.semantic, "Worker", &["threads"])
-                }
-                _ => false,
-            };
-            if !is_threads_worker {
-                continue;
+    fn record_threads_worker_call(&mut self, call: &NewExpression<'a>) {
+        let callee = call.callee.without_parentheses();
+        let is_threads_worker = match callee {
+            Expression::StaticMemberExpression(member) if member.property.name == "Worker" => {
+                require::module_source(&member.object, self.semantic) == Some("threads")
             }
-            let Some(argument) = call
-                .arguments
-                .first()
-                .and_then(Argument::as_expression)
-                .map(Expression::without_parentheses)
-            else {
-                continue;
-            };
-            let resolved = if let Expression::StringLiteral(literal) = argument {
-                let Some(specifier) = literal.value.as_str() else {
-                    continue;
-                };
-                if !(specifier.starts_with("./") || specifier.starts_with("../")) {
-                    continue;
-                }
-                let conditions = Conditions::with_custom(false, self.custom_conditions);
-                match self
-                    .resolver
-                    .resolve_path_with_conditions(specifier, self.path, conditions)
-                {
-                    Ok(path) => Some(path),
-                    Err(thinpack_resolve::Error::NotFound) => {
-                        self.warnings.push(Warning {
-                            message: format!(
-                                "{}: threads worker script `{specifier}` is missing; add it with --include <path>",
-                                self.path.display()
-                            ),
-                            strict: false,
-                        });
-                        None
-                    }
-                    Err(_) => None,
-                }
-            } else {
-                let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
-                static_path::evaluate_rooted(argument, base, self.semantic, self.path_context())
-            };
-            let Some(path) = resolved else {
-                continue;
-            };
-            if !thinpack_resolve::is_javascript(&path) || !self.resolver.is_file(&path) {
-                continue;
+            Expression::Identifier(_) => {
+                semantic_util::named_import(callee, self.semantic, "Worker", &["threads"])
             }
-            let optional = self.worker_is_guarded(call.node_id.get());
-            self.worker_candidates
-                .entry(path)
-                .and_modify(|current| *current &= optional)
-                .or_insert(optional);
+            _ => false,
+        };
+        if !is_threads_worker {
+            return;
         }
+        let Some(argument) = call
+            .arguments
+            .first()
+            .and_then(Argument::as_expression)
+            .map(Expression::without_parentheses)
+        else {
+            return;
+        };
+        let resolved = if let Expression::StringLiteral(literal) = argument {
+            let Some(specifier) = literal.value.as_str() else {
+                return;
+            };
+            if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+                return;
+            }
+            let conditions = Conditions::with_custom(false, self.custom_conditions);
+            match self
+                .resolver
+                .resolve_path_with_conditions(specifier, self.path, conditions)
+            {
+                Ok(path) => Some(path),
+                Err(thinpack_resolve::Error::NotFound) => {
+                    self.warnings.push(Warning {
+                        message: format!(
+                            "{}: threads worker script `{specifier}` is missing; add it with --include <path>",
+                            self.path.display()
+                        ),
+                        strict: false,
+                    });
+                    None
+                }
+                Err(_) => None,
+            }
+        } else {
+            let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+            static_path::evaluate_rooted(argument, base, self.semantic, self.path_context())
+        };
+        let Some(path) = resolved else {
+            return;
+        };
+        if !thinpack_resolve::is_javascript(&path) || !self.resolver.is_file(&path) {
+            return;
+        }
+        let optional = self.worker_is_guarded(call.node_id.get());
+        self.worker_candidates
+            .entry(path)
+            .and_modify(|current| *current &= optional)
+            .or_insert(optional);
     }
 
     fn worker_is_guarded(&self, node: NodeId) -> bool {
@@ -2181,11 +2373,12 @@ impl<'a> SpecifierCollector<'a, '_> {
         let expression = module_target(expression);
         let values: Vec<&Expression<'_>> = match expression.without_parentheses() {
             Expression::Identifier(identifier) => {
-                let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping())
+                let Some(symbol) =
+                    semantic_util::referenced_symbol(identifier, self.semantic.scoping())
                 else {
                     return false;
                 };
-                require::assigned_values(symbol, self.semantic)
+                semantic_util::assigned_values(symbol, self.semantic)
             }
             _ => vec![expression],
         };
@@ -2430,6 +2623,8 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.record_directory(path.to_path_buf());
         } else if self.resolver.is_file(path) {
             self.data_files.insert(path.to_path_buf());
+        } else if let Some(target) = self.extensionless_target(path) {
+            self.add_static_module_root(&target);
         }
     }
 
@@ -2438,7 +2633,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// the resulting path to an imported linter. Include an existing non-module
     /// file unless it is the module itself (`fileURLToPath(import.meta.url)`).
     fn static_file_url_asset(&mut self, call: &CallExpression<'_>) {
-        if !require::named_import(
+        if !semantic_util::named_import(
             &call.callee,
             self.semantic,
             "fileURLToPath",
@@ -2623,9 +2818,9 @@ impl<'a> SpecifierCollector<'a, '_> {
         let array = match expression.without_parentheses() {
             Expression::ArrayExpression(array) => array,
             Expression::Identifier(identifier) => {
-                let symbol = require::referenced_symbol(identifier, self.semantic.scoping())?;
+                let symbol = semantic_util::referenced_symbol(identifier, self.semantic.scoping())?;
                 let Expression::ArrayExpression(array) =
-                    require::initializer(symbol, self.semantic)?
+                    semantic_util::initializer(symbol, self.semantic)?
                 else {
                     return None;
                 };
@@ -2708,7 +2903,8 @@ impl<'a> SpecifierCollector<'a, '_> {
 
     /// A rooted module-relative path stored in a binding that names an existing
     /// non-JavaScript payload file, such as a bundled helper executable spawned
-    /// through another module.
+    /// through another module. An extensionless binding resolves through Node's
+    /// `.js`, `.json`, and `.node` order and joins the module graph as a root.
     fn record_static_value_file(&mut self, expression: &Expression<'a>) {
         if !self.is_module_path_expression(expression, 0) {
             return;
@@ -2724,15 +2920,37 @@ impl<'a> SpecifierCollector<'a, '_> {
         ) else {
             return;
         };
-        if path == base
-            || path == root
-            || !path.starts_with(&root)
-            || !self.resolver.is_file(&path)
-            || thinpack_resolve::is_javascript(&path)
-        {
+        if path == base || path == root || !path.starts_with(&root) {
             return;
         }
-        self.data_files.insert(path);
+        if self.resolver.is_file(&path) {
+            if !thinpack_resolve::is_javascript(&path) {
+                self.data_files.insert(path);
+            }
+            return;
+        }
+        let Some(target) = self.extensionless_target(&path) else {
+            return;
+        };
+        self.add_static_module_root(&target);
+    }
+
+    /// Node's extension order for an extensionless executable or module target.
+    fn extensionless_target(&self, path: &Path) -> Option<PathBuf> {
+        if path.extension().is_some() {
+            return None;
+        }
+        ["js", "json", "node"].into_iter().find_map(|extension| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(".");
+            name.push(extension);
+            let candidate = PathBuf::from(name);
+            self.resolver.is_file(&candidate).then_some(candidate)
+        })
+    }
+
+    fn add_static_module_root(&mut self, path: &Path) {
+        self.add(path_specifier(path), false, self.try_depth > 0, false);
     }
 
     /// Whether an argument has the shape of a string path helper result or a
@@ -2753,11 +2971,12 @@ impl<'a> SpecifierCollector<'a, '_> {
                 if identifier.name == "__dirname" || identifier.name == "import.meta" {
                     return true;
                 }
-                let Some(symbol) = require::referenced_symbol(identifier, self.semantic.scoping())
+                let Some(symbol) =
+                    semantic_util::referenced_symbol(identifier, self.semantic.scoping())
                 else {
                     return false;
                 };
-                require::initializer(symbol, self.semantic).is_some_and(|initializer| {
+                semantic_util::initializer(symbol, self.semantic).is_some_and(|initializer| {
                     self.is_module_path_expression(initializer, depth + 1)
                 })
             }
@@ -2816,10 +3035,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             return None;
         };
         let specifier = specifier.value.as_str()?;
-        if specifier.starts_with('.')
-            || specifier.starts_with('/')
-            || specifier.ends_with("/package.json")
-        {
+        if !pkg_util::is_package_specifier(specifier) || specifier.ends_with("/package.json") {
             return None;
         }
         let conditions = Conditions::with_custom(false, self.custom_conditions);
@@ -2838,6 +3054,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         self.record_yargs_command_dir(call);
         self.record_require_directory(call);
         self.record_node_gyp_build(call);
+        self.record_node_pre_gyp(call);
         self.record_bindings(call);
         self.record_require_addon(call);
     }
@@ -2929,7 +3146,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             expression.without_parentheses(),
             Expression::Identifier(identifier)
                 if identifier.name == "module"
-                    && require::referenced_symbol(identifier, self.semantic.scoping()).is_none()
+                    && semantic_util::referenced_symbol(identifier, self.semantic.scoping()).is_none()
         )
     }
 
@@ -3042,6 +3259,58 @@ impl<'a> SpecifierCollector<'a, '_> {
         }
     }
 
+    /// `node-pre-gyp` (`@mapbox/node-pre-gyp`) locates a native addon from the
+    /// `"binary"` field of a package's `package.json` or under `lib/binding/`.
+    /// Pack only the target-compatible addon.
+    fn record_node_pre_gyp(&mut self, call: &CallExpression<'a>) {
+        if !discovery::is_node_pre_gyp_find_call(call, self.semantic) {
+            return;
+        }
+        let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
+            return;
+        };
+        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let Some(target_path) =
+            static_path::evaluate_rooted(argument, base, self.semantic, self.path_context())
+        else {
+            return;
+        };
+        let (root, manifest_path) = if target_path
+            .file_name()
+            .is_some_and(|name| name == "package.json")
+        {
+            let Some(root) = target_path.parent() else {
+                return;
+            };
+            (root.to_path_buf(), target_path)
+        } else {
+            let manifest_path = target_path.join("package.json");
+            (target_path, manifest_path)
+        };
+        let Ok(Some(bytes)) = self.resolver.manifest_bytes(&manifest_path) else {
+            return;
+        };
+        let Some(parsed) = manifest::parse(&bytes) else {
+            return;
+        };
+        let optional = self.try_depth > 0;
+        if let Some(path) =
+            prebuild::select_node_pre_gyp_addon(&root, parsed.binary.as_ref(), self.target, self.fs)
+        {
+            self.add(path_specifier(&path), false, optional, false);
+        } else if self.try_depth == 0 && self.conditional_depth == 0 {
+            let (platform, arch) = (self.target.os, self.target.arch);
+            self.warnings.push(Warning {
+                message: format!(
+                    "{}: node-pre-gyp package {} has no native addon for {platform}-{arch}; add it with `--include <path>` or `--asset <path>`",
+                    self.path.display(),
+                    root.display(),
+                ),
+                strict: false,
+            });
+        }
+    }
+
     /// `bindings` searches the calling package's build directories and
     /// node-pre-gyp layouts for a named `.node` file. Pack only the first
     /// target-compatible addon.
@@ -3053,7 +3322,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             .arguments
             .first()
             .and_then(Argument::as_expression)
-            .and_then(|argument| require::static_string(argument, self.semantic))
+            .and_then(|argument| semantic_util::static_string(argument, self.semantic))
         else {
             return;
         };
@@ -3087,7 +3356,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             .arguments
             .first()
             .and_then(Argument::as_expression)
-            .and_then(|argument| require::static_string(argument, self.semantic))
+            .and_then(|argument| semantic_util::static_string(argument, self.semantic))
         else {
             return;
         };
@@ -3145,12 +3414,12 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// Whether `call` invokes a requested operation through a proven `fs`
     /// binding, including named imports and aliases.
     fn is_fs_call(&self, call: &CallExpression<'_>, direct: &[&str], promises: &[&str]) -> bool {
-        let callee = static_path::call_callee(&call.callee);
+        let callee = ast_util::call_callee(&call.callee);
         let Some(member) = callee.as_member_expression() else {
             return direct.iter().any(|name| {
-                require::named_import(callee, self.semantic, name, &["fs", "node:fs"])
+                require::named_binding(callee, self.semantic, name, &["fs", "node:fs"])
             }) || promises.iter().any(|name| {
-                require::named_import(
+                require::named_binding(
                     callee,
                     self.semantic,
                     name,
@@ -3237,7 +3506,7 @@ fn collect_pino_logger_options<'a>(expression: &'a Expression<'a>, targets: &mut
                     continue;
                 };
                 if !property.key.is_computed()
-                    && require::property_key(&property.key) == Some("transport")
+                    && ast_util::property_key(&property.key) == Some("transport")
                 {
                     collect_transport_config(&property.value, targets);
                 }
@@ -3265,7 +3534,7 @@ fn collect_transport_config<'a>(expression: &'a Expression<'a>, targets: &mut BT
                 if property.key.is_computed() {
                     continue;
                 }
-                match require::property_key(&property.key) {
+                match ast_util::property_key(&property.key) {
                     Some("target") => collect_transport_target_strings(&property.value, targets),
                     Some("targets" | "pipeline") => {
                         collect_transport_entries(&property.value, targets);
@@ -3384,28 +3653,28 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
     }
 
     fn visit_import_expression(&mut self, expression: &ImportExpression<'a>) {
-        if let Expression::StringLiteral(literal) = &expression.source {
+        let source = &expression.source;
+        if let Expression::StringLiteral(literal) = source {
             self.add_specifier(js_string(literal.value), true);
         } else {
-            self.record_bin_selection(&expression.source);
-            let parameter = self.add_parameter_specifiers(
-                Some(&expression.source),
-                true,
-                self.try_depth > 0,
-                false,
-            ) || self.add_constant_specifiers(
-                &expression.source,
-                true,
-                self.try_depth > 0,
-                false,
-                &mut Vec::new(),
-            );
-            let reach = if self.try_depth > 0 {
+            self.record_bin_selection(source);
+            let optional = self.try_depth > 0;
+            let mut complete = require::specifiers(source, self.semantic, |specifier| {
+                self.add(specifier, true, optional, false);
+            }) || self.add_constant_module_path(source, true, optional, false);
+            if !complete {
+                complete =
+                    self.add_constant_specifiers(source, true, optional, false, &mut Vec::new());
+            }
+            let reach = if optional {
                 Reach::Optional
             } else {
                 Reach::Required
             };
-            if !parameter && !self.add_static_module_dir(&expression.source, reach) {
+            let static_module_dir = self.add_static_module_dir(source, reach);
+            let parameter =
+                !complete && self.add_parameter_specifiers(Some(source), true, optional, false);
+            if !complete && !static_module_dir && !parameter {
                 self.warn_unanalyzed_load(
                     &format!(
                         "{}: `import(...)` with a non-literal argument cannot be analyzed",
@@ -3413,7 +3682,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
                     ),
                     "add computed local files with `--include <path>` (relative to the project root)",
                     true,
-                    require::is_package_local_target(&expression.source, self.semantic),
+                    require::is_package_local_target(source, self.semantic),
                 );
             }
         }
@@ -3468,13 +3737,34 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
             && object.name == "globalThis"
             && object.is_global_reference(self.semantic.scoping())
         {
-            self.add_global(member.property.name.as_str());
+            let name = member.property.name.as_str();
+            if text_decoder_global_name(name).is_some() {
+                self.select_encoding();
+            }
+            self.add_global(name);
+        }
+        if self.full_nodes
+            && let Expression::StaticMemberExpression(bin) = member.object.without_parentheses()
+            && bin.property.name == "bin"
+        {
+            self.record_bin_read(&bin.object, member.property.name.as_str());
         }
         walk_js::walk_static_member_expression(self, member);
     }
 
+    fn visit_computed_member_expression(&mut self, member: &ComputedMemberExpression<'a>) {
+        if self.full_nodes
+            && let Expression::StaticMemberExpression(bin) = member.object.without_parentheses()
+            && bin.property.name == "bin"
+            && let Some(name) = semantic_util::static_string(&member.expression, self.semantic)
+        {
+            self.record_bin_read(&bin.object, &name);
+        }
+        walk_js::walk_computed_member_expression(self, member);
+    }
+
     fn visit_binding_property(&mut self, property: &oxc_ast::ast::BindingProperty<'a>) {
-        if require::property_key(&property.key) == Some("stripTypeScriptTypes") {
+        if ast_util::property_key(&property.key) == Some("stripTypeScriptTypes") {
             self.select_ts_strip();
         }
         walk_js::walk_binding_property(self, property);
@@ -3482,6 +3772,18 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
 
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         self.record_package_root(&assignment.right);
+        if self.full_nodes
+            && assignment.operator == AssignmentOperator::Assign
+            && let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &assignment.left
+            && let Some(symbol) =
+                semantic_util::referenced_symbol(identifier, self.semantic.scoping())
+            && let Some(specifiers) = self.manifest_specifiers(&assignment.right)
+        {
+            self.manifest_bindings
+                .entry(symbol)
+                .or_default()
+                .extend(specifiers);
+        }
         if self.call_triggers.module_paths && assignment.operator == AssignmentOperator::Assign {
             if assignment.left.as_member_expression().is_some() {
                 self.record_module_url_asset(&assignment.right);
@@ -3499,19 +3801,36 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
         {
             for property in &pattern.properties {
                 if let PropertyKey::StaticIdentifier(key) = &property.key {
-                    self.add_global(key.name.as_str());
+                    let name = key.name.as_str();
+                    if text_decoder_global_name(name).is_some() {
+                        self.select_encoding();
+                    }
+                    self.add_global(name);
                 }
             }
+        }
+        if self.full_nodes
+            && let Some(symbol) = declarator
+                .id
+                .get_binding_identifier()
+                .and_then(|identifier| identifier.symbol_id.get())
+            && let Some(init) = declarator.init.as_ref()
+            && let Some(specifiers) = self.manifest_specifiers(init)
+        {
+            self.manifest_bindings
+                .entry(symbol)
+                .or_default()
+                .extend(specifiers);
         }
         if self.call_triggers.module_paths
             && let Some(symbol) = declarator
                 .id
                 .get_binding_identifier()
                 .and_then(|identifier| identifier.symbol_id.get())
-            && let Some(init) = require::initializer(symbol, self.semantic)
+            && let Some(init) = semantic_util::initializer(symbol, self.semantic)
         {
             self.record_module_url_asset(init);
-            if !require::is_exported(symbol, self.semantic) {
+            if !semantic_util::is_exported(symbol, self.semantic) {
                 self.record_static_value_file(init);
             }
         }
@@ -3583,7 +3902,25 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
         self.conditional_depth -= 1;
     }
 
+    fn visit_unary_expression(&mut self, expression: &UnaryExpression<'a>) {
+        if expression.operator == UnaryOperator::Typeof
+            && let Some(name) = text_decoder_callee(&expression.argument, self.semantic)
+        {
+            self.add_global(name);
+            return;
+        }
+        walk_js::walk_unary_expression(self, expression);
+    }
+
     fn visit_new_expression(&mut self, expression: &NewExpression<'a>) {
+        if let Some(name) = text_decoder_callee(&expression.callee, self.semantic) {
+            self.add_global(name);
+            if !self.is_builtin_text_decoder_call(expression) {
+                self.select_encoding();
+            }
+            self.visit_arguments(&expression.arguments);
+            return;
+        }
         if matches!(self.module_loads, ModuleLoads::Full) {
             self.dynamic_function(expression.span, &expression.callee, &expression.arguments);
         }

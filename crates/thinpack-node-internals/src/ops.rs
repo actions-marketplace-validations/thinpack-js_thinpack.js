@@ -22,8 +22,13 @@
 
 use std::cmp::Ordering;
 use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use thinpack_ops::{OpDecl, op2};
+use ipnet::IpNet;
+use thinpack_engine::ResourceId;
+use thinpack_ops::{OpDecl, OpState, op2};
+
+use crate::encoding_builtin::{BuiltinDecoder, BuiltinEncoding};
 
 pub(crate) const OPS: &[OpDecl] = &[
     op_binding_ascii_slice(),
@@ -31,6 +36,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_binding_base64_slice(),
     op_binding_compare(),
     op_binding_errnos(),
+    op_binding_fs_flags(),
     op_binding_hex_decode(),
     op_binding_hex_slice(),
     op_binding_index_of(),
@@ -49,6 +55,14 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_binding_utf8_write(),
     op_binding_utf8_write_into(),
     op_binding_signals(),
+    op_net_blocklist_check(),
+    op_net_canonical_ip(),
+    op_net_compare_ip(),
+    op_net_is_ip(),
+    op_net_normalize_subnet(),
+    op_text_decoder_close(),
+    op_text_decoder_decode(),
+    op_text_decoder_label(),
 ];
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -313,7 +327,7 @@ fn base64_decode(value: &str, max_bytes: Option<usize>) -> Vec<u8> {
 /// `Buffer#write` with `latin1` or `ascii`: Node writes the low byte of every
 /// UTF-16 code unit, so `\u20ac` becomes `0xac`. The JS side sends only
 /// well-formed strings here and slices `target` to the active write window.
-#[op2(nofast)]
+#[op2]
 #[number]
 pub(crate) fn op_binding_latin1_write(#[buffer] target: &mut [u8], #[string] value: &str) -> usize {
     latin1_write(target, value)
@@ -327,7 +341,7 @@ pub(crate) const fn op_binding_utf8_encode(#[string] value: String) -> Vec<u8> {
 }
 
 /// Bytes `value` occupies once encoded, counting unpaired surrogates as U+FFFD.
-#[op2(nofast)]
+#[op2]
 #[number]
 pub(crate) const fn op_binding_utf8_length(#[string] value: &str) -> usize {
     value.len()
@@ -335,7 +349,7 @@ pub(crate) const fn op_binding_utf8_length(#[string] value: &str) -> usize {
 
 /// Encodes `value` into `target`, never past `target.len()` bytes, and
 /// returns the bytes written. A character that does not fit is not split.
-#[op2(nofast)]
+#[op2]
 #[number]
 pub(crate) fn op_binding_utf8_write(#[buffer] target: &mut [u8], #[string] value: &str) -> usize {
     utf8_write(target, value)
@@ -377,7 +391,7 @@ pub(crate) fn op_binding_utf8_slice(
 }
 
 /// `Buffer.compare` ordering: the first differing byte decides, then the length.
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_binding_compare(#[buffer] left: &[u8], #[buffer] right: &[u8]) -> i32 {
     match left.cmp(right) {
         Ordering::Less => -1,
@@ -390,7 +404,7 @@ pub(crate) fn op_binding_compare(#[buffer] left: &[u8], #[buffer] right: &[u8]) 
 /// `last` when `forward` is set, otherwise at `from, from - step, ..` down to
 /// zero. The JS side clamps `from` to `last` before walking backwards, because
 /// `Buffer#indexOf` searches before the start offset when `from` is past the end.
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_binding_index_of(
     #[buffer] haystack: &[u8],
     #[buffer] needle: &[u8],
@@ -405,7 +419,7 @@ pub(crate) fn op_binding_index_of(
 /// First position of `value` (a byte) at `from, from + 1, ..` below `last` when
 /// `forward` is set, otherwise the last one at or below `from` that is also below
 /// `last`. Same clamping contract as [`op_binding_index_of`].
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_binding_index_of_byte(
     #[buffer] haystack: &[u8],
     #[smi] value: u32,
@@ -417,7 +431,7 @@ pub(crate) fn op_binding_index_of_byte(
 }
 
 /// `Buffer#swap16`/`32`/`64`: reverse the bytes inside every `size`-byte group.
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_binding_swap(#[buffer] bytes: &mut [u8], #[number] size: usize) {
     if size < 2 {
         return;
@@ -427,12 +441,12 @@ pub(crate) fn op_binding_swap(#[buffer] bytes: &mut [u8], #[number] size: usize)
     }
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) const fn op_binding_is_ascii(#[buffer] bytes: &[u8]) -> bool {
     bytes.is_ascii()
 }
 
-#[op2(fast)]
+#[op2]
 pub(crate) const fn op_binding_is_utf8(#[buffer] bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok()
 }
@@ -470,7 +484,7 @@ pub(crate) fn op_binding_hex_decode(
 }
 
 /// `Buffer.isLatin1`: every code unit is representable in Latin-1.
-#[op2(fast)]
+#[op2]
 pub(crate) fn op_binding_is_latin1(#[string] value: &str) -> bool {
     if value.is_ascii() {
         return true;
@@ -479,7 +493,7 @@ pub(crate) fn op_binding_is_latin1(#[string] value: &str) -> bool {
 }
 
 /// `Buffer#stringLength(input, 'utf8')`: the UTF-16 length of the decoded bytes.
-#[op2(fast)]
+#[op2]
 #[number]
 pub(crate) fn op_binding_string_length_utf8(#[buffer] bytes: &[u8]) -> usize {
     string_length_utf8(bytes)
@@ -658,6 +672,49 @@ fn extend_platform_errnos(entries: &mut Vec<(&'static str, i32)>) {
     entries.push(("EDEADLOCK", 36));
 }
 
+/// The host's `fs.constants.O_*` open flags, one `NAME=NUMBER` per line.
+#[op2]
+#[string]
+pub(crate) fn op_binding_fs_flags() -> String {
+    format_constants(&fs_flags())
+}
+
+#[cfg(unix)]
+fn fs_flags() -> Vec<(&'static str, i32)> {
+    let mut flags = vec![
+        ("O_RDONLY", libc::O_RDONLY),
+        ("O_WRONLY", libc::O_WRONLY),
+        ("O_RDWR", libc::O_RDWR),
+        ("O_CREAT", libc::O_CREAT),
+        ("O_EXCL", libc::O_EXCL),
+        ("O_NOCTTY", libc::O_NOCTTY),
+        ("O_TRUNC", libc::O_TRUNC),
+        ("O_APPEND", libc::O_APPEND),
+        ("O_DIRECTORY", libc::O_DIRECTORY),
+        ("O_NOFOLLOW", libc::O_NOFOLLOW),
+        ("O_SYNC", libc::O_SYNC),
+        ("O_DSYNC", libc::O_DSYNC),
+        ("O_NONBLOCK", libc::O_NONBLOCK),
+    ];
+    #[cfg(target_os = "linux")]
+    flags.extend([("O_NOATIME", libc::O_NOATIME), ("O_DIRECT", libc::O_DIRECT)]);
+    flags
+}
+
+#[cfg(windows)]
+fn fs_flags() -> Vec<(&'static str, i32)> {
+    // Universal C Runtime `<fcntl.h>` values matching Node's `fs.constants`.
+    vec![
+        ("O_RDONLY", 0),
+        ("O_WRONLY", 1),
+        ("O_RDWR", 2),
+        ("O_CREAT", 0x0100),
+        ("O_EXCL", 0x0400),
+        ("O_TRUNC", 0x0200),
+        ("O_APPEND", 0x0008),
+    ]
+}
+
 fn format_constants(entries: &[(&'static str, i32)]) -> String {
     let capacity = entries.iter().map(|(name, _)| name.len() + 6).sum();
     let mut out = String::with_capacity(capacity);
@@ -668,6 +725,210 @@ fn format_constants(entries: &[(&'static str, i32)]) -> String {
         let _ = write!(out, "{name}={number}");
     }
     out
+}
+
+/// Resolves a built-in WHATWG `TextDecoder` label (`utf-8`, `utf-16le`,
+/// `utf-16be`, or `windows-1252`) to its lowercase canonical name.
+#[op2]
+#[string]
+pub(crate) fn op_text_decoder_label(#[string] label: &str) -> Option<String> {
+    BuiltinEncoding::from_label(label).map(|encoding| encoding.name().to_owned())
+}
+
+/// Decodes `bytes` for a built-in encoding without `encoding_rs`. Non-streaming
+/// calls avoid allocating an `OpState` slot; streaming calls keep a
+/// `BuiltinDecoder` resource alive until `!stream` or a fatal decoding error.
+#[op2]
+#[serde]
+pub(crate) fn op_text_decoder_decode(
+    state: &mut OpState,
+    #[string] encoding: &str,
+    handle: Option<u32>,
+    #[buffer] bytes: &[u8],
+    fatal: bool,
+    ignore_bom: bool,
+    stream: bool,
+) -> Option<(Option<u32>, String)> {
+    let last = !stream;
+    if let Some(id) = handle {
+        let resource_id = ResourceId(id);
+        let decoded = if stream {
+            let decoder = state.get_resource_mut::<BuiltinDecoder>(resource_id)?;
+            decoder.decode(bytes, fatal, false)
+        } else {
+            let mut decoder = state.take_resource::<BuiltinDecoder>(resource_id)?;
+            decoder.decode(bytes, fatal, true)
+        };
+        let Some(text) = decoded else {
+            if stream {
+                let _ = state.remove_resource(resource_id);
+            }
+            return None;
+        };
+        return Some((stream.then_some(id), text));
+    }
+
+    let enc = BuiltinEncoding::from_label(encoding)?;
+    let mut decoder = BuiltinDecoder::new(enc, ignore_bom);
+    let text = decoder.decode(bytes, fatal, last)?;
+    let next_handle = stream.then(|| state.insert_resource(decoder).0);
+    Some((next_handle, text))
+}
+
+/// Releases an active streaming `TextDecoder` resource when JS resets after a
+/// non-decoding error (such as an invalid input argument).
+#[op2]
+pub(crate) fn op_text_decoder_close(state: &mut OpState, #[smi] handle: u32) {
+    let _ = state.remove_resource(ResourceId(handle));
+}
+
+fn parse_ipv6_with_zone(input: &str) -> Option<Ipv6Addr> {
+    let addr = match input.split_once('%') {
+        Some((addr, zone)) => {
+            if zone.is_empty()
+                || !zone
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':'))
+            {
+                return None;
+            }
+            addr
+        }
+        None => input,
+    };
+    addr.parse::<Ipv6Addr>().ok()
+}
+
+fn parse_ip(input: &str, ipv6: bool) -> Option<IpAddr> {
+    if ipv6 {
+        parse_ipv6_with_zone(input).map(IpAddr::V6)
+    } else {
+        input.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
+    }
+}
+
+fn ip_version(input: &str) -> u8 {
+    if input.parse::<Ipv4Addr>().is_ok() {
+        4
+    } else if parse_ipv6_with_zone(input).is_some() {
+        6
+    } else {
+        0
+    }
+}
+
+fn matches_range(addr: IpAddr, start: IpAddr, end: IpAddr) -> bool {
+    match (addr, start, end) {
+        (IpAddr::V4(ip), IpAddr::V4(s), IpAddr::V4(e)) => ip >= s && ip <= e,
+        (IpAddr::V6(ip), IpAddr::V6(s), IpAddr::V6(e)) => ip >= s && ip <= e,
+        (IpAddr::V6(ip), IpAddr::V4(s), IpAddr::V4(e)) => ip
+            .to_ipv4_mapped()
+            .is_some_and(|mapped| mapped >= s && mapped <= e),
+        (IpAddr::V4(ip), IpAddr::V6(s), IpAddr::V6(e)) => {
+            let mapped = ip.to_ipv6_mapped();
+            mapped >= s && mapped <= e
+        }
+        _ => false,
+    }
+}
+
+fn matches_subnet(addr: IpAddr, net: IpNet) -> bool {
+    match (addr, net) {
+        (IpAddr::V4(ip), IpNet::V4(subnet)) => subnet.contains(&ip),
+        (IpAddr::V6(ip), IpNet::V6(subnet)) => subnet.contains(&ip),
+        (IpAddr::V6(ip), IpNet::V4(subnet)) => ip
+            .to_ipv4_mapped()
+            .is_some_and(|mapped| subnet.contains(&mapped)),
+        (IpAddr::V4(ip), IpNet::V6(subnet)) => subnet.contains(&ip.to_ipv6_mapped()),
+    }
+}
+
+fn matches_rule(addr: IpAddr, rule: &str) -> bool {
+    if let Some(rest) = rule.strip_prefix("Address: ") {
+        let Some((family, value)) = rest.split_once(' ') else {
+            return false;
+        };
+        let Some(target) = parse_ip(value, family == "IPv6") else {
+            return false;
+        };
+        return matches_range(addr, target, target);
+    }
+    if let Some(rest) = rule.strip_prefix("Range: ") {
+        let Some((family, bounds)) = rest.split_once(' ') else {
+            return false;
+        };
+        let Some((start, end)) = bounds.split_once('-') else {
+            return false;
+        };
+        let ipv6 = family == "IPv6";
+        let (Some(start), Some(end)) = (parse_ip(start, ipv6), parse_ip(end, ipv6)) else {
+            return false;
+        };
+        return matches_range(addr, start, end);
+    }
+    if let Some(rest) = rule.strip_prefix("Subnet: ") {
+        let Some((_, cidr)) = rest.split_once(' ') else {
+            return false;
+        };
+        return cidr
+            .parse::<IpNet>()
+            .is_ok_and(|subnet| matches_subnet(addr, subnet));
+    }
+    false
+}
+
+/// Returns `4` for IPv4, `6` for IPv6 (with optional Node zone ID), or `0`.
+#[op2]
+pub(crate) fn op_net_is_ip(#[string] value: &str) -> u8 {
+    ip_version(value)
+}
+
+/// Parses and formats an IPv4 or IPv6 address (stripping any zone ID) into its
+/// canonical RFC 5952 string representation.
+#[op2]
+#[string]
+pub(crate) fn op_net_canonical_ip(#[string] value: &str, ipv6: bool) -> Option<String> {
+    parse_ip(value, ipv6).map(|addr| addr.to_string())
+}
+
+/// Normalizes a subnet/CIDR network and prefix length into canonical `addr/prefix`.
+#[op2]
+#[string]
+pub(crate) fn op_net_normalize_subnet(
+    #[string] network: &str,
+    #[smi] prefix: u8,
+    ipv6: bool,
+) -> Option<String> {
+    let addr = parse_ip(network, ipv6)?;
+    IpNet::new(addr, prefix)
+        .ok()
+        .map(|net| net.trunc().to_string())
+}
+
+/// Compares two canonical IP addresses of the same family (`-1`, `0`, or `1`).
+#[op2]
+pub(crate) fn op_net_compare_ip(#[string] left: &str, #[string] right: &str, ipv6: bool) -> i32 {
+    let (Some(left), Some(right)) = (parse_ip(left, ipv6), parse_ip(right, ipv6)) else {
+        return 0;
+    };
+    match left.cmp(&right) {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }
+}
+
+/// Checks whether `address` matches any rule line in `BlockList#rules`.
+#[op2]
+pub(crate) fn op_net_blocklist_check(
+    #[string] address: &str,
+    ipv6: bool,
+    #[serde] rules: Vec<String>,
+) -> bool {
+    let Some(addr) = parse_ip(address, ipv6) else {
+        return false;
+    };
+    rules.into_iter().any(|rule| matches_rule(addr, &rule))
 }
 
 #[cfg(test)]
@@ -777,5 +1038,56 @@ mod tests {
     fn format_constants_joins_with_newlines() {
         assert_eq!(format_constants(&[]), "");
         assert_eq!(format_constants(&[("A", 1), ("B", 22)]), "A=1\nB=22");
+    }
+
+    #[test]
+    fn net_ip_and_blocklist_helpers_match_node() {
+        use super::{ip_version, matches_rule, parse_ip};
+        use ipnet::IpNet;
+
+        assert_eq!(ip_version("127.0.0.1"), 4);
+        assert_eq!(ip_version("01.2.3.4"), 0);
+        assert_eq!(ip_version("::1"), 6);
+        assert_eq!(ip_version("fe80::1%eth0"), 6);
+        assert_eq!(ip_version("fe80::1%"), 0);
+        assert_eq!(ip_version("fe80::1%a%b"), 0);
+        assert_eq!(ip_version("bogus"), 0);
+
+        assert_eq!(
+            parse_ip("0:0:0:0:0:ffff:c000:0280", true)
+                .map(|ip| ip.to_string())
+                .as_deref(),
+            Some("::ffff:192.0.2.128")
+        );
+        assert_eq!(
+            parse_ip("fe80::1%eth0", true)
+                .map(|ip| ip.to_string())
+                .as_deref(),
+            Some("fe80::1")
+        );
+        assert_eq!(
+            "10.1.2.3/8".parse::<IpNet>().unwrap().trunc().to_string(),
+            "10.0.0.0/8"
+        );
+        assert!(matches_rule(
+            parse_ip("::ffff:10.1.2.3", true).unwrap(),
+            "Subnet: IPv4 10.0.0.0/8"
+        ));
+        assert!(!matches_rule(
+            parse_ip("10.1.2.3", false).unwrap(),
+            "Subnet: IPv6 fc00::/7"
+        ));
+        assert!(matches_rule(
+            parse_ip("1.2.3.4", false).unwrap(),
+            "Address: IPv6 ::ffff:1.2.3.4"
+        ));
+        assert!(matches_rule(
+            parse_ip("::ffff:1.2.3.4", true).unwrap(),
+            "Range: IPv4 1.2.3.0-1.2.3.9"
+        ));
+        assert!(matches_rule(
+            parse_ip("1.2.3.4", false).unwrap(),
+            "Range: IPv6 ::ffff:1.2.3.0-::ffff:1.2.3.9"
+        ));
     }
 }

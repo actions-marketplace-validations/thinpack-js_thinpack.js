@@ -8,9 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use thinpack_core::{BuiltinSources, Runtime};
-use thinpack_engine::{
-    Extension, ModuleError, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule,
-};
+use thinpack_engine::{Extension, JsError, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule};
 use thinpack_ops::op2;
 
 // Both tests below drive the same process-global mailbox and counters, so they
@@ -29,22 +27,20 @@ impl ModuleLoader for NoopModuleLoader {
         specifier: &str,
         _referrer: &str,
         _host: &dyn ModuleHost,
-    ) -> Result<ResolvedModule, ModuleError> {
-        Err(ModuleError::new(
-            "TypeError",
-            format!("module `{specifier}` cannot be loaded"),
-        ))
+    ) -> Result<ResolvedModule, JsError> {
+        Err(JsError::type_error(format!(
+            "module `{specifier}` cannot be loaded"
+        )))
     }
 
-    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, ModuleError> {
-        Err(ModuleError::new(
-            "TypeError",
-            format!("module `{specifier}` cannot be loaded"),
-        ))
+    fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
+        Err(JsError::type_error(format!(
+            "module `{specifier}` cannot be loaded"
+        )))
     }
 }
 
-#[op2(fast)]
+#[op2]
 fn op_mailbox_send(#[buffer(copy)] data: Vec<u8>) {
     *MAILBOX.lock().unwrap() = data;
 }
@@ -55,12 +51,12 @@ fn op_mailbox_take() -> Vec<u8> {
     std::mem::take(&mut *MAILBOX.lock().unwrap())
 }
 
-#[op2(fast)]
+#[op2]
 fn op_record(value: u32) {
     RECORDED.store(value, Ordering::SeqCst);
 }
 
-#[op2(fast)]
+#[op2]
 fn op_deliver(value: u32) {
     DELIVERED.store(value, Ordering::SeqCst);
 }

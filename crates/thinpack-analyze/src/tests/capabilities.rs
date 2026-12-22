@@ -5,6 +5,56 @@ use crate::{Analysis, Error, analyze};
 use super::{MemoryFs, capabilities};
 
 #[test]
+fn text_decoder_selects_encoding_only_when_needed() {
+    for source in [
+        "new TextDecoder();\n",
+        "new TextDecoder(undefined);\n",
+        "new TextDecoder('utf-8');\n",
+        "new TextDecoder('latin1');\n",
+        "new TextDecoder('windows-1252');\n",
+        "new TextDecoder('utf-16le');\n",
+        "new TextDecoder('utf-16be');\n",
+        "new globalThis.TextDecoder('  UTF-8\\n');\n",
+        "typeof TextDecoder;\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            !analysis.global_modules.contains("encoding"),
+            "{source} selected encoding: {:?}",
+            analysis.global_modules
+        );
+    }
+
+    for source in [
+        "new TextDecoder('shift_jis');\n",
+        "const enc = getEncoding();\nnew TextDecoder(enc);\n",
+        "const D = TextDecoder;\nnew D('gbk');\n",
+        "const { TextDecoder: D } = globalThis;\nnew D('utf-8');\n",
+        "new TextDecoder('windo\u{212a}s-1252');\n",
+        "new TextDecoder(...args);\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            analysis.global_modules.contains("encoding"),
+            "{source} did not select encoding: {:?}",
+            analysis.global_modules
+        );
+    }
+
+    let utf8_stream = MemoryFs::new(&[("/app/main.js", "new TextDecoderStream('utf-8');\n")]);
+    let analysis = analyze(Path::new("/app/main.js"), &utf8_stream).unwrap();
+    assert!(analysis.global_modules.contains("stream"));
+    assert!(!analysis.global_modules.contains("encoding"));
+
+    let legacy_stream = MemoryFs::new(&[("/app/main.js", "new TextDecoderStream('euc-jp');\n")]);
+    let analysis = analyze(Path::new("/app/main.js"), &legacy_stream).unwrap();
+    assert!(analysis.global_modules.contains("stream"));
+    assert!(analysis.global_modules.contains("encoding"));
+}
+
+#[test]
 fn strip_typescript_types_selects_its_runtime_capability() {
     for source in [
         "import { stripTypeScriptTypes } from 'node:module';\nstripTypeScriptTypes('let x: number = 1;');\n",
@@ -433,6 +483,13 @@ fn a_named_worker_url_follows_the_worker_and_its_imports() {
     for source in [
         "import { Worker } from 'node:worker_threads';\nimport { URL } from 'node:url';\nnew Worker(new URL('./worker.mjs', import.meta.url));\n",
         "import { Worker as W } from 'worker_threads';\nimport { URL as U } from 'url';\nnew W(new U(`./sub/../worker.mjs`, import.meta.url), { eval: false, type: 'module' });\n",
+        // The minimal repro uses the untouched global URL.
+        "import { Worker } from 'node:worker_threads';\nnew Worker(new URL('./worker.mjs', import.meta.url), { execArgv: [] });\n",
+        // @babel/register imports the worker_threads default export.
+        "import worker_threads from 'node:worker_threads';\nnew worker_threads.Worker(new URL('./worker.mjs', import.meta.url), { env: {}, execArgv: [] });\n",
+        "import * as workerThreads from 'node:worker_threads';\nnew workerThreads.Worker(new URL('./worker.mjs', import.meta.url));\n",
+        "const workerThreads = require('node:worker_threads');\nnew workerThreads.Worker(new URL('./worker.mjs', import.meta.url));\n",
+        "import { URL } from 'node:url';\nconst { Worker } = require('worker_threads');\nnew Worker(new URL('./worker.mjs', import.meta.url));\n",
     ] {
         let analysis = analyze_worker(source);
         assert!(
@@ -446,13 +503,12 @@ fn a_named_worker_url_follows_the_worker_and_its_imports() {
 fn a_writable_url_or_an_unproved_worker_is_not_followed() {
     for source in [
         // The overridden global URL returns the already packed main module,
-        // not the literal path. `globalThis.URL` is writable, so a bare
-        // `URL` proves nothing.
+        // not the literal path. `globalThis.URL` is writable, so a module that
+        // writes it proves nothing.
         "import { Worker } from 'node:worker_threads';\nconst OriginalURL = globalThis.URL;\nglobalThis.URL = function (_, base) { return new OriginalURL(base); };\nnew Worker(new URL('./worker.mjs', import.meta.url));\n",
-        "import { Worker } from 'node:worker_threads';\nnew Worker(new URL('./worker.mjs', import.meta.url));\n",
+        "import { Worker } from 'node:worker_threads';\nURL = function (_, base) { return base; };\nnew Worker(new URL('./worker.mjs', import.meta.url));\n",
         "import { Worker } from 'node:worker_threads';\nimport { URL } from './lookalike.mjs';\nnew Worker(new URL('./worker.mjs', import.meta.url));\n",
-        "import { URL } from 'node:url';\nconst { Worker } = require('worker_threads');\nnew Worker(new URL('./worker.mjs', import.meta.url));\n",
-        "import * as workerThreads from 'node:worker_threads';\nimport { URL } from 'node:url';\nnew workerThreads.Worker(new URL('./worker.mjs', import.meta.url));\n",
+        "import { Worker } from 'node:worker_threads';\nconst URL = class {};\nnew Worker(new URL('./worker.mjs', import.meta.url));\n",
         "import { Worker } from 'node:worker_threads';\nimport { URL } from 'node:url';\nnew Worker('./worker.mjs');\n",
         "import { Worker } from 'node:worker_threads';\nimport { URL } from 'node:url';\nnew Worker(new URL('./worker.mjs', '/app/lookalike.mjs'));\n",
         "import { Worker } from 'node:worker_threads';\nimport { URL } from 'node:url';\nnew Worker(new URL('./worker.mjs'));\n",
@@ -465,6 +521,29 @@ fn a_writable_url_or_an_unproved_worker_is_not_followed() {
             analysis.warnings
         );
     }
+}
+
+#[test]
+fn a_worker_outside_the_project_root_is_rejected() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import { Worker } from 'node:worker_threads';\nnew Worker(new URL('../outside/worker.mjs', import.meta.url));\n",
+        ),
+        ("/outside/worker.mjs", "export const worker = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .files
+            .contains(&PathBuf::from("/outside/worker.mjs")),
+        "{analysis:?}"
+    );
+    let result = analysis.payload_files(Path::new("/app"), &fs, |_| {});
+    assert!(
+        matches!(result, Err(Error::OutsideRoot { .. })),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -668,6 +747,8 @@ fn a_rewritten_importer_url_leaves_no_worker_proof() {
     for source in [
         "import.meta.url = '/app/lookalike.mjs';",
         "const meta = import.meta;\nmeta.url = '/app/lookalike.mjs';",
+        "const meta = import.meta;\nconst alias = meta;\nalias['url'] = '/app/lookalike.mjs';",
+        "let meta;\nmeta = import.meta;\nmeta.url = '/app/lookalike.mjs';",
     ] {
         let analysis = analyze_worker(&format!(
             "import {{ Worker }} from 'node:worker_threads';\nimport {{ URL }} from 'node:url';\n{source}\nnew Worker(new URL('./worker.mjs', import.meta.url));\n"

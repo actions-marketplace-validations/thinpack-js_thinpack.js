@@ -52,7 +52,7 @@ fn connection_of(state: &NetState, id: u32) -> Result<Rc<Connection>, JsErrorBox
         .ok_or_else(bad_connection)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_cancel_connect(state: &OpState, attempt: u32) {
     let state = state.borrow::<Rc<NetState>>();
     if let Some(sender) = state.connect_cancels.borrow_mut().remove(&attempt) {
@@ -78,7 +78,7 @@ where
     result
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_net_connect(
     state: Rc<RefCell<OpState>>,
     #[string] host: String,
@@ -98,7 +98,7 @@ async fn connect_tcp(state: &NetState, host: String, port: u16) -> Result<u32, J
 }
 
 #[cfg(unix)]
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_net_connect_unix(
     state: Rc<RefCell<OpState>>,
     #[string] path: String,
@@ -115,7 +115,7 @@ async fn connect_unix(state: &NetState, path: String) -> Result<u32, JsErrorBox>
 }
 
 #[cfg(windows)]
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_net_connect_unix(
     state: Rc<RefCell<OpState>>,
     #[string] path: String,
@@ -139,7 +139,7 @@ fn connect_pipe(state: &NetState, path: &str) -> Result<u32, JsErrorBox> {
     ))
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_cancel_read(state: &OpState, id: u32) {
     let state = state.borrow::<Rc<NetState>>();
     if let Some(connection) = state.connections.borrow().get(&id) {
@@ -147,7 +147,7 @@ pub(super) fn op_net_cancel_read(state: &OpState, id: u32) {
     }
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[buffer]
 pub(super) async fn op_net_read(
     state: Rc<RefCell<OpState>>,
@@ -165,39 +165,24 @@ pub(super) async fn op_net_read(
     if buffer.is_empty() {
         buffer.resize(65536, 0);
     }
-    if connection.read_cancel.take_cancelled() {
-        return Err(cancelled("read aborted"));
-    }
-    let notified = connection.read_cancel.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if connection.read_cancel.take_cancelled() {
-        return Err(cancelled("read aborted"));
-    }
-    let outcome = tokio::select! {
-        biased;
-        () = &mut notified => {
-            connection.read_cancel.clear();
-            None
+    let Some(result) = connection
+        .read_cancel
+        .race_once(connection.stream.read(&mut buffer))
+        .await
+    else {
+        // A Windows pipe shutdown cancels the pending read; report EOF so
+        // the JS pump sees `end` rather than an error.
+        #[cfg(windows)]
+        if state.take_pipe_eof(id) {
+            return Ok(Vec::new());
         }
-        result = connection.stream.read(&mut buffer) => Some(result),
+        return Err(cancelled("read aborted"));
     };
-    let read = match outcome {
-        Some(result) => result.map_err(io_error)?,
-        None => {
-            // A Windows pipe shutdown cancels the pending read; report EOF so
-            // the JS pump sees `end` rather than an error.
-            #[cfg(windows)]
-            if state.take_pipe_eof(id) {
-                return Ok(Vec::new());
-            }
-            return Err(cancelled("read aborted"));
-        }
-    };
+    let read = result.map_err(io_error)?;
     Ok(buffer[..read].to_vec())
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_net_write(
     state: Rc<RefCell<OpState>>,
     id: u32,
@@ -212,13 +197,13 @@ pub(super) async fn op_net_write(
     Ok(u32::try_from(data.len()).unwrap_or(u32::MAX))
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_shutdown(state: &OpState, id: u32) -> Result<(), JsErrorBox> {
     let state = state.borrow::<Rc<NetState>>();
     shutdown(state, id, 1)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_close(state: &OpState, id: u32) {
     let state = state.borrow::<Rc<NetState>>();
     #[cfg(windows)]
@@ -247,7 +232,7 @@ pub(super) fn op_net_info(state: &OpState, id: u32) -> String {
     )
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_set_no_delay(
     state: &OpState,
     id: u32,
@@ -260,7 +245,7 @@ pub(super) fn op_net_set_no_delay(
         .map_err(option_error)
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_net_set_keep_alive(
     state: &OpState,
     id: u32,
@@ -366,6 +351,21 @@ pub enum TakeStreamError {
     NotFound,
     Busy,
     NotTcp,
+}
+
+impl TakeStreamError {
+    /// Maps this error to a JS error with the matching code and message for `protocol`.
+    #[must_use]
+    pub fn into_js_error(self, protocol: &str) -> JsErrorBox {
+        match self {
+            Self::NotFound => JsErrorBox::coded("EBADF", "unknown connection"),
+            Self::Busy => JsErrorBox::coded("EBUSY", "connection is busy"),
+            Self::NotTcp => JsErrorBox::coded(
+                "ERR_NOT_IMPLEMENTED",
+                format!("{protocol} over a named pipe or descriptor"),
+            ),
+        }
+    }
 }
 
 /// Takes a native socket out of the connection table, so TLS or HTTP/2 can take over

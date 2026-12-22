@@ -4,14 +4,13 @@ use std::rc::Rc;
 
 use percent_encoding::percent_decode_str;
 use thinpack_engine::{Extension, ModuleLoader, RuntimeCore, Turn};
-use thinpack_engine_rquickjs::RQuickJsBackend;
 use thinpack_ops::JsErrorBox;
 use url::Url;
 
 use crate::{BuiltinSources, Error, js_string_literal};
 
 pub struct Runtime {
-    core: RuntimeCore<RQuickJsBackend>,
+    core: RuntimeCore,
 }
 
 impl fmt::Debug for Runtime {
@@ -43,7 +42,7 @@ impl Runtime {
         module_loader: Rc<dyn ModuleLoader>,
         init_state: impl FnOnce(&mut thinpack_engine::OpState) + 'static,
     ) -> Result<Self, Error> {
-        let mut core = RuntimeCore::new(RQuickJsBackend::new())?;
+        let mut core = RuntimeCore::new()?;
         core.set_module_loader(module_loader)?;
         // Register the state seed before every other extension so op-state setup and
         // startup scripts observe the collected builtins and the caller's state.
@@ -60,19 +59,19 @@ impl Runtime {
 
     /// Borrows the underlying engine runtime core.
     #[must_use]
-    pub const fn core(&self) -> &RuntimeCore<RQuickJsBackend> {
+    pub const fn core(&self) -> &RuntimeCore {
         &self.core
     }
 
     /// Mutably borrows the underlying engine runtime core.
     #[must_use]
-    pub const fn core_mut(&mut self) -> &mut RuntimeCore<RQuickJsBackend> {
+    pub const fn core_mut(&mut self) -> &mut RuntimeCore {
         &mut self.core
     }
 
     /// Consumes the wrapper and returns the underlying engine runtime core.
     #[must_use]
-    pub fn into_core(self) -> RuntimeCore<RQuickJsBackend> {
+    pub fn into_core(self) -> RuntimeCore {
         self.core
     }
 
@@ -91,12 +90,14 @@ impl Runtime {
     /// the way Node reports an uncaught exception from the entry point.
     pub async fn run_esm_file(&mut self, path: &Path) -> Result<(), Error> {
         let specifier = esm_specifier(path)?;
+        self.core.set_main_module(specifier.as_str())?;
         self.core.precompile_host_module(specifier.as_str())?;
         self.run_esm_entry(specifier.as_str()).await
     }
 
     /// Registers an in-memory ES module under `specifier` and evaluates it as
-    /// the entry point. Used by module-mode worker eval entries.
+    /// the entry point. Used by module-mode worker eval entries, which Node
+    /// evaluates from an imported module rather than as a main entry.
     ///
     /// # Errors
     ///
@@ -242,8 +243,8 @@ mod tests {
     use std::sync::Arc;
 
     use thinpack_engine::{
-        Extension, ExtensionFileSource, ModuleError, ModuleHost, ModuleLoader, ModuleSource,
-        OpValue, ResolvedModule,
+        Extension, ExtensionFileSource, JsError, ModuleHost, ModuleLoader, ModuleSource, OpValue,
+        ResolvedModule,
     };
 
     use super::{Runtime, file_url, path_from_url, spawn_blocking};
@@ -260,19 +261,15 @@ mod tests {
             specifier: &str,
             _referrer: &str,
             _host: &dyn ModuleHost,
-        ) -> Result<ResolvedModule, ModuleError> {
-            Err(ModuleError::new(
+        ) -> Result<ResolvedModule, JsError> {
+            Err(JsError::new(
                 "TypeError",
                 format!("module `{specifier}` cannot be loaded"),
             ))
         }
 
-        fn load(
-            &self,
-            specifier: &str,
-            _host: &dyn ModuleHost,
-        ) -> Result<ModuleSource, ModuleError> {
-            Err(ModuleError::new(
+        fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
+            Err(JsError::new(
                 "TypeError",
                 format!("module `{specifier}` cannot be loaded"),
             ))
@@ -289,11 +286,11 @@ mod tests {
             specifier: &str,
             _referrer: &str,
             _host: &dyn ModuleHost,
-        ) -> Result<ResolvedModule, ModuleError> {
+        ) -> Result<ResolvedModule, JsError> {
             self.sources.get(specifier).map_or_else(
                 || {
                     Err(
-                        ModuleError::new("Error", format!("cannot find module `{specifier}`"))
+                        JsError::generic(format!("cannot find module `{specifier}`"))
                             .with_code("ERR_MODULE_NOT_FOUND"),
                     )
                 },
@@ -301,15 +298,11 @@ mod tests {
             )
         }
 
-        fn load(
-            &self,
-            specifier: &str,
-            _host: &dyn ModuleHost,
-        ) -> Result<ModuleSource, ModuleError> {
+        fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
             self.sources.get(specifier).map_or_else(
                 || {
                     Err(
-                        ModuleError::new("Error", format!("cannot load module `{specifier}`"))
+                        JsError::generic(format!("cannot load module `{specifier}`"))
                             .with_code("ERR_MODULE_NOT_FOUND"),
                     )
                 },
@@ -445,7 +438,8 @@ if (error !== null || result !== 42) {
         let loader = Rc::new(MapLoader {
             sources: HashMap::from([(
                 SPECIFIER,
-                "globalThis.__esm_ran = (globalThis.__esm_ran || 0) + 1; export const value = 42;",
+                "globalThis.__esm_ran = (globalThis.__esm_ran || 0) + 1; \
+                 globalThis.__esm_main = import.meta.main; export const value = 42;",
             )]),
         });
         let mut runtime = runtime_with_loader(Vec::new(), loader);
@@ -455,6 +449,13 @@ if (error !== null || result !== 42) {
             .evaluate_named("<check>", "globalThis.__esm_ran")
             .expect("check module evaluation");
         assert_eq!(value, OpValue::Number(1.0));
+        assert_eq!(
+            runtime
+                .core_mut()
+                .evaluate_named("<check-main>", "globalThis.__esm_main")
+                .expect("check main flag"),
+            OpValue::Bool(true)
+        );
     }
 
     #[test]
@@ -466,6 +467,7 @@ if (error !== null || result !== 42) {
         block_on(runtime.run_esm_source(
             "file:///virtual/[eval1]",
             "globalThis.__source_url = import.meta.url; \
+             globalThis.__source_main = import.meta.main; \
              globalThis.__source_tla = await Promise.resolve(42);",
         ))
         .expect("run in-memory module");
@@ -475,6 +477,13 @@ if (error !== null || result !== 42) {
                 .evaluate_named("<check-url>", "globalThis.__source_url")
                 .expect("check module url"),
             OpValue::Text("file:///virtual/[eval1]".to_owned())
+        );
+        assert_eq!(
+            runtime
+                .core_mut()
+                .evaluate_named("<check-main>", "globalThis.__source_main")
+                .expect("check worker eval main flag"),
+            OpValue::Bool(false)
         );
         assert_eq!(
             runtime

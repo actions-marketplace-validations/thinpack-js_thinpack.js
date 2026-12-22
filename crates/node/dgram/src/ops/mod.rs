@@ -10,18 +10,18 @@
 mod options;
 mod platform;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 use socket2::{Domain, Protocol, Socket, Type};
+use thinpack_core::CancelFlag;
 use thinpack_core::uv::{UV_EBADF, UV_EINVAL, io_error_to_uv};
 use thinpack_ops::serde::Serialize;
 use thinpack_ops::{JsBuffer, JsErrorBox, OpDecl, OpState, op2};
 use tokio::net::UdpSocket;
-use tokio::sync::Notify;
 
 /// Receive buffer large enough for any UDP payload (the IPv6 maximum is 65527 bytes).
 const MAX_DATAGRAM: usize = 65536;
@@ -75,48 +75,13 @@ struct DgramSocket {
     recv_buffer: tokio::sync::Mutex<Vec<u8>>,
 }
 
-/// Cancellation flag for a pending receive. The flag makes cancellation observable
-/// even when it races with registering the `Notify` waiter.
-#[derive(Debug)]
-struct CancelFlag {
-    cancelled: Cell<bool>,
-    notify: Notify,
-}
-
-impl CancelFlag {
-    const fn new() -> Self {
-        Self {
-            cancelled: Cell::new(false),
-            notify: Notify::const_new(),
-        }
-    }
-
-    fn cancel(&self) {
-        self.cancelled.set(true);
-        self.notify.notify_waiters();
-    }
-
-    const fn is_cancelled(&self) -> bool {
-        self.cancelled.get()
-    }
-}
-
 impl DgramSocket {
     async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), JsErrorBox> {
-        if self.cancel.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        let notified = self.cancel.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if self.cancel.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        tokio::select! {
-            biased;
-            () = &mut notified => Err(cancelled_error()),
-            result = self.socket.recv_from(buffer) => result.map_err(io_error),
-        }
+        self.cancel
+            .race(self.socket.recv_from(buffer))
+            .await
+            .ok_or_else(cancelled_error)?
+            .map_err(io_error)
     }
 }
 
@@ -218,7 +183,7 @@ struct Datagram {
     port: u16,
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[string]
 async fn op_dgram_lookup(#[string] host: String, family: u8) -> Result<String, JsErrorBox> {
     let mut addresses = tokio::net::lookup_host((host.as_str(), 0))
@@ -240,7 +205,7 @@ fn name_error() -> JsErrorBox {
     JsErrorBox::new("Error", "ENOTFOUND")
 }
 
-#[op2(fast)]
+#[op2]
 fn op_dgram_bind(
     state: &mut OpState,
     #[string] address: &str,
@@ -289,7 +254,7 @@ fn socket_addr(address: &str, port: u16) -> Result<SocketAddr, JsErrorBox> {
     })
 }
 
-#[op2(fast)]
+#[op2]
 fn op_dgram_open_fd(state: &mut OpState, fd: i32) -> Result<u32, JsErrorBox> {
     if fd <= 0 {
         return Err(uv_error(UV_EBADF));
@@ -298,7 +263,7 @@ fn op_dgram_open_fd(state: &mut OpState, fd: i32) -> Result<u32, JsErrorBox> {
     Ok(state.borrow_mut::<DgramSockets>().insert(socket, is_ipv6))
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 async fn op_dgram_connect(
     state: Rc<RefCell<OpState>>,
     id: u32,
@@ -310,7 +275,7 @@ async fn op_dgram_connect(
     socket.socket.connect(address).await.map_err(io_error)
 }
 
-#[op2(fast)]
+#[op2]
 fn op_dgram_connect_sync(
     state: &OpState,
     id: u32,
@@ -322,7 +287,7 @@ fn op_dgram_connect_sync(
     platform::connect(&socket.socket, address).map_err(io_error)
 }
 
-#[op2(fast)]
+#[op2]
 fn op_dgram_disconnect(state: &OpState, id: u32) -> Result<(), JsErrorBox> {
     platform::disconnect(&socket_of(state, id)?.socket).map_err(io_error)
 }
@@ -350,7 +315,7 @@ async fn op_dgram_send(
     Ok(u32::try_from(sent).unwrap_or(u32::MAX))
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[serde]
 async fn op_dgram_recv(state: Rc<RefCell<OpState>>, id: u32) -> Result<Datagram, JsErrorBox> {
     let socket = socket_in(&state, id)?;
@@ -366,7 +331,7 @@ async fn op_dgram_recv(state: Rc<RefCell<OpState>>, id: u32) -> Result<Datagram,
     })
 }
 
-#[op2(fast)]
+#[op2]
 fn op_dgram_close(state: &mut OpState, id: u32) {
     if let Some(socket) = state.borrow_mut::<DgramSockets>().remove(id) {
         socket.cancel.cancel();

@@ -16,7 +16,7 @@ use thinpack_resolve::{Conditions, FileSystem, Resolver, normalize};
 
 use crate::cache::{ModuleCache, ScratchAllocator};
 use crate::path_util::{self, PathValue};
-use crate::require;
+use crate::{ast_util, require, semantic_util};
 
 /// Resources available while evaluating a static path expression. `EMPTY`
 /// keeps path-only callers free of filesystem and module resolution.
@@ -68,24 +68,6 @@ impl PathEvaluation {
             Self::Unrooted | Self::Unknown => None,
         }
     }
-}
-
-/// The callee a call invokes. TypeScript emits `(0, path_1.join)(...)` when it
-/// compiles an imported function call to `CommonJS`; the leading literal `0` is
-/// inert, so evaluate the final expression exactly like `path_1.join(...)`.
-/// Any other sequence keeps its side effects and stays unknown.
-pub(crate) fn call_callee<'a, 'b>(callee: &'b Expression<'a>) -> &'b Expression<'a> {
-    let callee = callee.without_parentheses();
-    if let Expression::SequenceExpression(sequence) = callee
-        && let [first, target] = sequence.expressions.as_slice()
-        && matches!(
-            first.without_parentheses(),
-            Expression::NumericLiteral(literal) if literal.value == 0.0
-        )
-    {
-        return target.without_parentheses();
-    }
-    callee
 }
 
 /// Evaluate a path expression rooted at `__dirname` (`path.join`, `path.resolve`,
@@ -336,13 +318,13 @@ pub(crate) fn module_directory<'a>(
     let Expression::CallExpression(call) = expression else {
         return None;
     };
-    let callee = match call_callee(&call.callee) {
+    let callee = match ast_util::call_callee(&call.callee) {
         Expression::Identifier(identifier) => identifier.name.as_str(),
         Expression::StaticMemberExpression(member) => member.property.name.as_str(),
         _ => return None,
     };
     if callee == "concat" {
-        return concat_directory(call, base);
+        return concat_directory(call, base, semantic);
     }
     if callee != "join" && callee != "resolve" {
         return None;
@@ -443,6 +425,7 @@ fn binary_directory<'a>(
 fn concat_directory<'a>(
     call: &'a CallExpression<'a>,
     base: &Path,
+    semantic: &Semantic<'a>,
 ) -> Option<(PathBuf, Option<&'a str>)> {
     let Expression::StaticMemberExpression(member) = call.callee.without_parentheses() else {
         return None;
@@ -450,14 +433,14 @@ fn concat_directory<'a>(
     if member.property.name != "concat" {
         return None;
     }
-    let mut prefix = String::from(literal_string(&member.object)?);
+    let mut prefix = String::from(semantic_util::literal_source(&member.object, semantic)?);
     let mut suffix = String::new();
     let mut suffix_literal = None;
     let mut suffix_parts = 0;
     let mut dynamic = false;
     for argument in &call.arguments {
         let expression = argument.as_expression()?;
-        if let Some(text) = literal_string(expression) {
+        if let Some(text) = semantic_util::literal_source(expression, semantic) {
             if dynamic {
                 suffix.push_str(text);
                 suffix_literal = Some(text);
@@ -494,19 +477,6 @@ fn relative_directory(prefix: &str, base: &Path) -> Option<PathBuf> {
     }
     let directory = normalize(&base.join(prefix));
     (directory != base && !base.starts_with(&directory)).then_some(directory)
-}
-
-fn literal_string<'a>(expression: &'a Expression<'a>) -> Option<&'a str> {
-    match expression.without_parentheses() {
-        Expression::StringLiteral(literal) => literal.value.as_str(),
-        Expression::TemplateLiteral(template) if template.expressions.is_empty() => template
-            .quasis
-            .first()?
-            .value
-            .cooked
-            .and_then(oxc_str::JSStr::as_str),
-        _ => None,
-    }
 }
 
 /// The candidates a computed final path segment's literal suffix leaves.
@@ -637,7 +607,7 @@ enum PathHelper {
 }
 
 fn path_helper_call<'a>(call: &CallExpression<'a>, semantic: &Semantic<'a>) -> Option<PathHelper> {
-    let callee_expression = call_callee(&call.callee);
+    let callee_expression = ast_util::call_callee(&call.callee);
     let (name, helper) = match callee_expression {
         Expression::Identifier(identifier) => {
             let name = identifier.name.as_str();
@@ -671,6 +641,21 @@ fn path_helper_call<'a>(call: &CallExpression<'a>, semantic: &Semantic<'a>) -> O
         _ => false,
     };
     receiver_ok.then_some(helper)
+}
+
+/// Whether `call` invokes the named `path` helper through a proven binding or
+/// namespace.
+pub(crate) fn is_path_helper_call(
+    call: &CallExpression<'_>,
+    semantic: &Semantic<'_>,
+    expected: &str,
+) -> bool {
+    matches!(
+        (path_helper_call(call, semantic), expected),
+        (Some(PathHelper::Dirname), "dirname")
+            | (Some(PathHelper::Join), "join")
+            | (Some(PathHelper::Resolve), "resolve")
+    )
 }
 
 fn append_literal_segments(path: &mut PathBuf, literal: &str) -> Option<()> {
@@ -716,7 +701,7 @@ impl<'a, 's> PathEval<'a, 's> {
             // `const dir = __dirname + '/plugins'` is as predictable as the inline
             // expression, so follow a binding that is never reassigned.
             Expression::Identifier(identifier) => {
-                let symbol = require::referenced_symbol(identifier, self.semantic.scoping())?;
+                let symbol = semantic_util::referenced_symbol(identifier, self.semantic.scoping())?;
                 if !self.resolving.insert(symbol) {
                     return None;
                 }
@@ -724,7 +709,7 @@ impl<'a, 's> PathEval<'a, 's> {
                     if let Some(bound) = self.bindings.and_then(|bindings| bindings.get(&symbol)) {
                         self.path_value(bound, importer_url_stable)
                     } else {
-                        require::initializer(symbol, self.semantic)
+                        semantic_util::initializer(symbol, self.semantic)
                             .and_then(|init| self.path_value(init, importer_url_stable))
                     };
                 self.resolving.remove(&symbol);
@@ -742,6 +727,10 @@ impl<'a, 's> PathEval<'a, 's> {
                     }
                 }
                 Some(value)
+            }
+            Expression::TaggedTemplateExpression(_) => {
+                semantic_util::static_string(expression, self.semantic)
+                    .map(|value| PathValue::from_str(&value))
             }
             Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
                 // String concatenation, so an absolute right operand never resets.
@@ -766,7 +755,14 @@ impl<'a, 's> PathEval<'a, 's> {
                 }
             }
             Expression::StaticMemberExpression(member_expression) => {
-                if let Some(value) = require::static_string(expression, self.semantic) {
+                if member_expression.property.name == "href"
+                    && let Expression::NewExpression(url) =
+                        member_expression.object.without_parentheses()
+                    && let Some(path) = self.url_path(url, importer_url_stable)
+                {
+                    return Some(PathValue::Rooted(path));
+                }
+                if let Some(value) = semantic_util::static_string(expression, self.semantic) {
                     return Some(PathValue::from_str(&value));
                 }
                 let member = self.member?;
@@ -778,10 +774,9 @@ impl<'a, 's> PathEval<'a, 's> {
                     MemberValue::Path(path) => PathValue::Rooted(path.to_path_buf()),
                 })
             }
-            Expression::NewExpression(expression) => {
-                url_path(expression, self.base, self.semantic, importer_url_stable)
-                    .map(PathValue::Rooted)
-            }
+            Expression::NewExpression(expression) => self
+                .url_path(expression, importer_url_stable)
+                .map(PathValue::Rooted),
             Expression::CallExpression(call) => self.call_value(call, importer_url_stable),
             _ => None,
         }
@@ -796,7 +791,7 @@ impl<'a, 's> PathEval<'a, 's> {
     ) -> Option<PathBuf> {
         match expression.without_parentheses() {
             Expression::Identifier(identifier) => {
-                let symbol = require::referenced_symbol(identifier, self.semantic.scoping())?;
+                let symbol = semantic_util::referenced_symbol(identifier, self.semantic.scoping())?;
                 if !self.resolving.insert(symbol) {
                     return None;
                 }
@@ -804,7 +799,7 @@ impl<'a, 's> PathEval<'a, 's> {
                     if let Some(bound) = self.bindings.and_then(|bindings| bindings.get(&symbol)) {
                         self.directory_prefix(bound, importer_url_stable)
                     } else {
-                        require::initializer(symbol, self.semantic)
+                        semantic_util::initializer(symbol, self.semantic)
                             .and_then(|init| self.directory_prefix(init, importer_url_stable))
                     };
                 self.resolving.remove(&symbol);
@@ -850,7 +845,7 @@ impl<'a, 's> PathEval<'a, 's> {
             | Expression::ArrowFunctionExpression(_) => Some(true),
             Expression::Identifier(identifier)
                 if identifier.name == "undefined"
-                    && require::referenced_symbol(identifier, self.semantic.scoping())
+                    && semantic_util::referenced_symbol(identifier, self.semantic.scoping())
                         .is_none() =>
             {
                 Some(false)
@@ -863,14 +858,14 @@ impl<'a, 's> PathEval<'a, 's> {
                 else {
                     return None;
                 };
-                if !require::plain_object_expression(object) {
+                if !ast_util::plain_object_expression(object) {
                     return None;
                 }
                 let property = object.properties.iter().find_map(|entry| {
                     let ObjectPropertyKind::ObjectProperty(property) = entry else {
                         return None;
                     };
-                    (require::property_key(&property.key)? == member.property.name.as_str())
+                    (ast_util::property_key(&property.key)? == member.property.name.as_str())
                         .then_some(&property.value)
                 });
                 property.map_or(Some(false), |value| self.static_truthiness(value))
@@ -900,7 +895,7 @@ impl<'a, 's> PathEval<'a, 's> {
             .iter()
             .map(|argument| {
                 let expression = argument.as_expression()?.without_parentheses();
-                if is_import_meta_dirname(expression) {
+                if ast_util::is_import_meta_dirname(expression) {
                     return importer_url_stable.then(|| PathValue::Rooted(self.base.to_path_buf()));
                 }
                 self.path_value(expression, false)
@@ -920,7 +915,7 @@ impl<'a, 's> PathEval<'a, 's> {
                 if matches!(identifier.name.as_str(), "__dirname" | "__filename") {
                     return None;
                 }
-                let symbol = require::referenced_symbol(identifier, self.semantic.scoping())?;
+                let symbol = semantic_util::referenced_symbol(identifier, self.semantic.scoping())?;
                 if !self.resolving.insert(symbol) {
                     return None;
                 }
@@ -946,7 +941,7 @@ impl<'a, 's> PathEval<'a, 's> {
                 let mut tail: Option<RelativePathTail> = None;
                 for argument in &call.arguments {
                     let value = argument.as_expression()?.without_parentheses();
-                    if let Some(literal) = literal_string(value) {
+                    if let Some(literal) = semantic_util::literal_source(value, self.semantic) {
                         append_literal_segments(&mut tail.as_mut()?.suffix, literal)?;
                     } else {
                         let inner = self.relative_tail(value)?;
@@ -967,11 +962,11 @@ impl<'a, 's> PathEval<'a, 's> {
         call: &CallExpression<'a>,
         importer_url_stable: bool,
     ) -> Option<PathValue> {
-        let callee_expression = call_callee(&call.callee);
+        let callee_expression = ast_util::call_callee(&call.callee);
         if is_local_function_callee(callee_expression, self.semantic) {
             return None;
         }
-        if require::named_import(
+        if semantic_util::named_import(
             callee_expression,
             self.semantic,
             "fileURLToPath",
@@ -984,7 +979,7 @@ impl<'a, 's> PathEval<'a, 's> {
             if !importer_url_stable {
                 return None;
             }
-            if require::is_import_meta_url(argument) {
+            if ast_util::is_import_meta_url(argument) {
                 return self
                     .context
                     .module
@@ -1006,9 +1001,15 @@ impl<'a, 's> PathEval<'a, 's> {
                     return None;
                 }
                 let argument = call.arguments.first()?.as_expression()?;
-                let specifier = require::static_string(argument, self.semantic)?;
-                return self.resolve_specifier_path(&specifier);
+                let specifier = semantic_util::static_string(argument, self.semantic)?;
+                return self.resolve_specifier_path(&specifier, false);
             }
+        }
+        if let Some(specifier) = import_meta_resolve_specifier(call, self.semantic) {
+            if !importer_url_stable {
+                return None;
+            }
+            return self.resolve_specifier_path(&specifier, true);
         }
         let Some(helper) = path_helper_call(call, self.semantic) else {
             return self.imported_path_call(call);
@@ -1026,7 +1027,7 @@ impl<'a, 's> PathEval<'a, 's> {
             .iter()
             .map(|argument| {
                 let expression = argument.as_expression()?.without_parentheses();
-                if is_import_meta_dirname(expression) {
+                if ast_util::is_import_meta_dirname(expression) {
                     return importer_url_stable.then(|| PathValue::Rooted(self.base.to_path_buf()));
                 }
                 self.path_value(expression, importer_url_stable)
@@ -1039,10 +1040,10 @@ impl<'a, 's> PathEval<'a, 's> {
         })
     }
 
-    fn resolve_specifier_path(&self, specifier: &str) -> Option<PathValue> {
+    fn resolve_specifier_path(&self, specifier: &str, is_import: bool) -> Option<PathValue> {
         let resolver = self.context.resolver?;
         let importer = self.base.join("__thinpack_resolve__.js");
-        let conditions = Conditions::with_custom(false, self.context.custom_conditions);
+        let conditions = Conditions::with_custom(is_import, self.context.custom_conditions);
         resolver
             .resolve_path_with_conditions(specifier, &importer, conditions)
             .ok()
@@ -1053,22 +1054,120 @@ impl<'a, 's> PathEval<'a, 's> {
         let module = self.context.module?;
         crate::path_calls::imported_call(module, self.semantic, self.context, call)
     }
+
+    /// The local path a `new URL(<relative literal>, <base>)` expression names.
+    ///
+    /// The constructor has to be the untouched global or the immutable named
+    /// import from `url`, and the base has to be this module's `import.meta.url`
+    /// or a literal `import.meta.resolve(<package>)` file URL.
+    fn url_path(
+        &mut self,
+        expression: &NewExpression<'a>,
+        importer_url_stable: bool,
+    ) -> Option<PathBuf> {
+        if !importer_url_stable
+            || !semantic_util::is_url_constructor(&expression.callee, self.semantic)
+        {
+            return None;
+        }
+        let base_expression = expression.arguments.get(1)?.as_expression()?;
+        let base = self.url_base_directory(base_expression, importer_url_stable)?;
+        let target = ast_util::literal_string(expression.arguments.first()?.as_expression()?)?;
+        relative_path(target, &base)
+    }
+
+    fn url_base_directory(
+        &mut self,
+        expression: &Expression<'a>,
+        importer_url_stable: bool,
+    ) -> Option<PathBuf> {
+        if ast_util::is_import_meta_url(expression) {
+            return Some(self.base.to_path_buf());
+        }
+        match expression.without_parentheses() {
+            Expression::CallExpression(call) => {
+                let specifier = import_meta_resolve_specifier(call, self.semantic)?;
+                if !importer_url_stable {
+                    return None;
+                }
+                let PathValue::Rooted(path) = self.resolve_specifier_path(&specifier, true)? else {
+                    return None;
+                };
+                path.parent().map(Path::to_path_buf)
+            }
+            Expression::Identifier(identifier) => {
+                let symbol = semantic_util::referenced_symbol(identifier, self.semantic.scoping())?;
+                if !self.resolving.insert(symbol) {
+                    return None;
+                }
+                let directory = semantic_util::initializer(symbol, self.semantic)
+                    .and_then(|init| self.url_base_directory(init, importer_url_stable));
+                self.resolving.remove(&symbol);
+                directory
+            }
+            _ => None,
+        }
+    }
+
+    /// The local path a literal module URL expression names: a relative
+    /// `new URL(<literal>, import.meta.url)`, a `new URL(<literal>,
+    /// import.meta.resolve(<package>))`, or `fileURLToPath(...)` around one.
+    fn module_url_path(
+        &mut self,
+        expression: &'a Expression<'a>,
+        importer_url_stable: bool,
+    ) -> Option<PathBuf> {
+        match expression.without_parentheses() {
+            Expression::NewExpression(url) => self.url_path(url, importer_url_stable),
+            Expression::StaticMemberExpression(member) if member.property.name == "href" => {
+                let Expression::NewExpression(url) = member.object.without_parentheses() else {
+                    return None;
+                };
+                self.url_path(url, importer_url_stable)
+            }
+            Expression::CallExpression(call) => {
+                if semantic_util::named_import(
+                    &call.callee,
+                    self.semantic,
+                    "fileURLToPath",
+                    &["node:url", "url"],
+                ) {
+                    let [argument] = call.arguments.as_slice() else {
+                        return None;
+                    };
+                    let argument = argument.as_expression()?;
+                    if !importer_url_stable {
+                        return None;
+                    }
+                    if ast_util::is_import_meta_url(argument) {
+                        return self.context.module.map(Path::to_path_buf);
+                    }
+                    return self.module_url_path(argument, importer_url_stable);
+                }
+                let specifier = import_meta_resolve_specifier(call, self.semantic)?;
+                if !importer_url_stable {
+                    return None;
+                }
+                match self.resolve_specifier_path(&specifier, true)? {
+                    PathValue::Rooted(path) => Some(path),
+                    PathValue::Relative(_) | PathValue::CwdRelative => None,
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
-/// The path a `new URL(<relative literal>, import.meta.url)` expression names.
-///
-/// The constructor has to be the unmodified global or the immutable named import
-/// from `url`, and this module's URL has to stay its own.
-pub(crate) fn url_path<'a>(
-    expression: &NewExpression<'a>,
+/// The local path a literal module URL expression names: a relative
+/// `new URL(<literal>, import.meta.url)` or its `.href` string.
+pub(crate) fn module_url_path<'a>(
+    expression: &'a Expression<'a>,
     base: &Path,
     semantic: &Semantic<'a>,
     importer_url_stable: bool,
+    context: PathContext<'_>,
 ) -> Option<PathBuf> {
-    if !importer_url_stable || !require::is_url_constructor(&expression.callee, semantic) {
-        return None;
-    }
-    relative_url_path(&expression.arguments, base)
+    PathEval::new(base, semantic, context).module_url_path(expression, importer_url_stable)
 }
 
 /// The path named by a relative URL literal based at `import.meta.url`.
@@ -1076,18 +1175,32 @@ pub(crate) fn relative_url_path(arguments: &[Argument<'_>], base: &Path) -> Opti
     if !arguments
         .get(1)
         .and_then(Argument::as_expression)
-        .is_some_and(require::is_import_meta_url)
+        .is_some_and(ast_util::is_import_meta_url)
     {
         return None;
     }
-    let target = match arguments.first()?.as_expression()?.without_parentheses() {
-        Expression::StringLiteral(literal) => literal.value.as_str()?,
-        Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
-            template.quasis.first()?.value.cooked?.as_str()?
-        }
-        _ => return None,
-    };
+    let target = ast_util::literal_string(arguments.first()?.as_expression()?)?;
     relative_path(target, base)
+}
+
+/// The literal specifier of `import.meta.resolve(<literal>)`.
+fn import_meta_resolve_specifier(
+    call: &CallExpression<'_>,
+    semantic: &Semantic<'_>,
+) -> Option<String> {
+    let Expression::StaticMemberExpression(member) = call.callee.without_parentheses() else {
+        return None;
+    };
+    if member.property.name != "resolve"
+        || !matches!(
+            member.object.without_parentheses(),
+            Expression::ImportMeta(_)
+        )
+    {
+        return None;
+    }
+    let argument = call.arguments.first()?.as_expression()?;
+    semantic_util::static_string(argument, semantic)
 }
 
 /// The path a module-relative `new URL(<expression>)` names when the URL is built
@@ -1105,7 +1218,7 @@ pub(crate) fn evaluate_module_url<'a>(
     let Expression::NewExpression(url) = expression.without_parentheses() else {
         return None;
     };
-    if !importer_url_stable || !require::is_url_constructor(&url.callee, semantic) {
+    if !importer_url_stable || !semantic_util::is_url_constructor(&url.callee, semantic) {
         return None;
     }
     let [argument] = url.arguments.as_slice() else {
@@ -1136,29 +1249,29 @@ fn module_url_string<'a>(
             Some(value)
         }
         Expression::Identifier(identifier) => {
-            let symbol = require::referenced_symbol(identifier, semantic.scoping())?;
+            let symbol = semantic_util::referenced_symbol(identifier, semantic.scoping())?;
             if !visiting.insert(symbol) {
                 return None;
             }
-            let value = require::initializer(symbol, semantic)
+            let value = semantic_util::initializer(symbol, semantic)
                 .and_then(|init| module_url_string(init, module, semantic, visiting));
             visiting.remove(&symbol);
             value
         }
-        Expression::StaticMemberExpression(_) if require::is_import_meta_url(expression) => {
+        Expression::StaticMemberExpression(_) if ast_util::is_import_meta_url(expression) => {
             Some(module.to_string_lossy().into_owned())
         }
         Expression::CallExpression(call) => {
             if call.arguments.len() != 1 {
                 return None;
             }
-            let callee = call_callee(&call.callee);
+            let callee = ast_util::call_callee(&call.callee);
             let Expression::Identifier(identifier) = callee else {
                 return None;
             };
             let name = identifier.name.as_str();
             if !matches!(name, "dirname" | "extname")
-                || !require::named_import(callee, semantic, name, &["node:path", "path"])
+                || !semantic_util::named_import(callee, semantic, name, &["node:path", "path"])
             {
                 return None;
             }
@@ -1204,11 +1317,6 @@ fn relative_path(literal: &str, base: &Path) -> Option<PathBuf> {
     Some(normalize(&base.join(relative)))
 }
 
-fn is_import_meta_dirname(expression: &Expression<'_>) -> bool {
-    matches!(expression, Expression::StaticMemberExpression(member)
-        if member.property.name == "dirname" && matches!(member.object, Expression::ImportMeta(_)))
-}
-
 fn is_path_helper_receiver(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
     require::module_source(expression, semantic)
         .is_some_and(|source| PATH_MODULES.contains(&source))
@@ -1222,11 +1330,11 @@ fn is_opaque_module_receiver(expression: &Expression<'_>, semantic: &Semantic<'_
     let Expression::Identifier(identifier) = expression.without_parentheses() else {
         return false;
     };
-    let Some(symbol) = require::referenced_symbol(identifier, semantic.scoping()) else {
+    let Some(symbol) = semantic_util::referenced_symbol(identifier, semantic.scoping()) else {
         return false;
     };
     let Some(Expression::CallExpression(call)) =
-        require::initializer(symbol, semantic).map(Expression::without_parentheses)
+        semantic_util::initializer(symbol, semantic).map(Expression::without_parentheses)
     else {
         return false;
     };
@@ -1245,7 +1353,7 @@ fn is_local_function_callee(expression: &Expression<'_>, semantic: &Semantic<'_>
     let Expression::Identifier(identifier) = expression else {
         return false;
     };
-    let Some(symbol) = require::referenced_symbol(identifier, semantic.scoping()) else {
+    let Some(symbol) = semantic_util::referenced_symbol(identifier, semantic.scoping()) else {
         return false;
     };
     match semantic.symbol_declaration(symbol).kind() {

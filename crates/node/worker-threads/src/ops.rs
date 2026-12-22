@@ -39,7 +39,7 @@ fn op_worker_channel() -> OpValue {
 fn op_worker_spawn(
     #[string] script: String,
     #[string] eval_source: Option<String>,
-    eval_module: bool,
+    eval_module: Option<bool>,
     #[serde] argv: Vec<String>,
     #[buffer(copy)] data: Vec<u8>,
     #[buffer(copy)] environment_data: Vec<u8>,
@@ -47,10 +47,11 @@ fn op_worker_spawn(
     parent_port: u32,
     parent_peer: u32,
 ) -> Result<u32, JsErrorBox> {
-    let entry = match eval_source {
-        Some(source) if eval_module => WorkerEntry::ModuleEval(source),
-        Some(source) => WorkerEntry::Eval(source),
-        None => WorkerEntry::File(PathBuf::from(&script)),
+    let entry = match (eval_source, eval_module) {
+        (Some(source), Some(true)) => WorkerEntry::ModuleEval(source),
+        (Some(source), Some(false)) => WorkerEntry::Eval(source),
+        (Some(source), None) => WorkerEntry::AutoEval(source),
+        (None, _) => WorkerEntry::File(PathBuf::from(&script)),
     };
     let spec = WorkerSpec {
         entry,
@@ -65,7 +66,7 @@ fn op_worker_spawn(
     worker::spawn(spec).map_err(|error| JsErrorBox::generic(error.to_string()))
 }
 
-#[op2(fast)]
+#[op2]
 fn op_worker_terminate(id: u32) {
     worker::terminate(id);
 }
@@ -77,15 +78,15 @@ struct WorkerExit {
     error: Option<worker::WorkerError>,
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[serde]
 async fn op_worker_exit(id: u32) -> WorkerExit {
-    let code = u32::from(!worker::wait_exit(id).await);
-    // Reading the outcome releases the completed worker record in thinpack-core.
-    WorkerExit {
-        code,
-        error: worker::worker_error(id),
-    }
+    let (code, error) = match worker::wait_outcome(id).await {
+        Some(Ok(())) => (0, None),
+        Some(Err(error)) => (1, Some(error)),
+        None => (1, None),
+    };
+    WorkerExit { code, error }
 }
 
 #[op2]
@@ -127,7 +128,7 @@ fn op_worker_env(state: &mut OpState) -> String {
         .map_or_else(String::new, |context| std::mem::take(&mut context.env))
 }
 
-#[op2(fast)]
+#[op2]
 fn op_port_send(destination: u32, #[buffer(copy)] data: Vec<u8>) {
     worker::send(destination, data);
 }
@@ -138,18 +139,18 @@ fn op_port_take(port: u32) -> Vec<u8> {
     worker::try_take(port).unwrap_or_default()
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[buffer]
 async fn op_port_wait(port: u32) -> Vec<u8> {
     worker::wait(port).await.unwrap_or_default()
 }
 
-#[op2(fast)]
+#[op2]
 fn op_port_finish(port: u32) {
     worker::finish(port);
 }
 
-#[op2(fast)]
+#[op2]
 fn op_port_close(port: u32) {
     worker::close(port);
 }

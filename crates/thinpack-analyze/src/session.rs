@@ -14,32 +14,9 @@ use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 use crate::cache::{ModuleCache, ModuleSource, ParseArenas};
 use crate::{
     Analysis, DirectoryExpansion, Error, FileOutcome, ParsedModule, Reach, StaticDir,
-    StaticDirPolicy, TargetPlatform, Usage, WalkOutput, Warning, manifest, native_addon,
+    StaticDirPolicy, TargetPlatform, Usage, WalkOutput, Warning, manifest, native_addon, pkg_util,
     record_static_dir,
 };
-
-/// The root `package.json` of the dependency package containing `path`, when
-/// `path` lives under `node_modules`. The resolver reads manifests for bare
-/// package resolution, but a package entered through a direct bin/subpath path
-/// can still probe its own `package.json` at run time.
-fn installed_package_manifest(path: &Path) -> Option<PathBuf> {
-    if !thinpack_resolve::is_under_node_modules(path) {
-        return None;
-    }
-    let components: Vec<_> = path.components().collect();
-    let node_modules = components
-        .iter()
-        .rposition(|component| component.as_os_str() == "node_modules")?;
-    let start = node_modules + 1;
-    let first = components.get(start)?.as_os_str().to_string_lossy();
-    let width = if first.starts_with('@') { 2 } else { 1 };
-    let end = start + width;
-    if components.len() <= end {
-        return None;
-    }
-    let root: PathBuf = components[..end].iter().collect();
-    Some(root.join("package.json"))
-}
 
 pub(crate) struct NoStaticDirs;
 
@@ -104,6 +81,8 @@ pub(crate) struct AnalysisSession<'a, P: StaticDirPolicy> {
     optional_unparsed: FxHashMap<PathBuf, Error>,
     /// Cached `optionalDependencies` lists per module directory.
     optional_dependencies: FxHashMap<PathBuf, Rc<[String]>>,
+    /// Cached `os`/`cpu`/`libc` target-match results per dependency `package.json`.
+    platform_matches: FxHashMap<PathBuf, bool>,
     /// Package manifests already inspected for runtime asset declarations.
     discovered_packages: FxHashSet<PathBuf>,
     /// Nearest package manifest found for a directory outside `node_modules`.
@@ -158,6 +137,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             optional_modules: FxHashMap::default(),
             optional_unparsed: FxHashMap::default(),
             optional_dependencies: FxHashMap::default(),
+            platform_matches: FxHashMap::default(),
             discovered_packages: FxHashSet::default(),
             manifest_roots: FxHashMap::default(),
             builtins: BTreeMap::new(),
@@ -231,7 +211,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         let mut manifests = self.resolver.manifests();
         let mut contents = self.resolver.into_manifest_contents();
         for path in files.iter().chain(&data_files) {
-            let Some(manifest) = installed_package_manifest(path) else {
+            let Some(manifest) = pkg_util::installed_package_manifest(path) else {
                 continue;
             };
             if manifests.contains(&manifest) {
@@ -443,6 +423,26 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         deps
     }
 
+    fn is_excluded_platform_package(&mut self, resolved: &Path) -> bool {
+        if !thinpack_resolve::is_under_node_modules(resolved) {
+            return false;
+        }
+        let Some(manifest_path) = pkg_util::installed_package_manifest(resolved) else {
+            return false;
+        };
+        if let Some(&matches) = self.platform_matches.get(&manifest_path) {
+            return !matches;
+        }
+        let matches = self
+            .resolver
+            .manifest_bytes(&manifest_path)
+            .ok()
+            .flatten()
+            .is_none_or(|bytes| manifest::matches_target_bytes(&bytes, self.target));
+        self.platform_matches.insert(manifest_path, matches);
+        !matches
+    }
+
     fn walk_dependencies(
         &mut self,
         path: &Path,
@@ -460,18 +460,10 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             // omitted with a warning instead of failing the pack. The inherited edge is
             // deliberately excluded here: `record_builtin` decides whether to link an
             // optional builtin from the reference itself.
-            let direct_optional = usage.optional
-                || is_dependency_metadata(specifier, *is_import)
-                || thinpack_resolve::is_optional_dependency(specifier, &optional_dependencies);
-            if record_builtin(
-                specifier,
-                direct_optional,
-                path,
-                &mut self.builtins,
-                &mut self.output.warnings,
-            )? {
-                continue;
-            }
+            let is_optional_dep =
+                thinpack_resolve::is_optional_dependency(specifier, &optional_dependencies);
+            let direct_optional =
+                usage.optional || is_dependency_metadata(specifier, *is_import) || is_optional_dep;
             // Every file under an optional edge is optional, however the file itself
             // reaches its dependencies. Required targets are visited first, so a file
             // also reachable by a required edge still fails the pack. A deferred
@@ -479,21 +471,51 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             // missing transitive dependency in the loaded subtree only fails if
             // that path runs.
             let optional_edge = optional_subtree || direct_optional;
+            if record_builtin(
+                specifier,
+                optional_edge,
+                path,
+                &mut self.builtins,
+                &mut self.output.warnings,
+            )? {
+                continue;
+            }
             let target_optional =
                 optional_edge || (usage.deferred && *is_import && !usage.resolve_only);
             let conditions = Conditions::with_custom(*is_import, self.custom_conditions);
-            let Some(resolved) = resolve_dependency(
-                specifier,
-                usage.with_optional(optional_edge),
-                path,
-                &self.resolver,
-                conditions,
-                self.allow_missing,
-                &mut self.output.warnings,
-            )?
-            else {
-                continue;
+            let skip_missing_other_platform = is_optional_dep
+                && manifest::optional_dependency_targets_other_platform(
+                    thinpack_resolve::package_name(specifier),
+                    self.target,
+                );
+            let resolved = match self
+                .resolver
+                .resolve_path_with_conditions(specifier, path, conditions)
+            {
+                Ok(resolved) => resolved,
+                Err(error)
+                    if skip_missing_other_platform
+                        && matches!(error, thinpack_resolve::Error::NotFound) =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    handle_resolve_error(
+                        error,
+                        specifier,
+                        usage.with_optional(optional_edge),
+                        path,
+                        &self.resolver,
+                        self.allow_missing,
+                        &mut self.output.warnings,
+                    )?;
+                    continue;
+                }
             };
+            if (optional_edge || usage.conditional) && self.is_excluded_platform_package(&resolved)
+            {
+                continue;
+            }
             // A deferred require of a non-module file is an asset, not code:
             // Node only reads it if the function runs, and a binary such as a
             // font must not be parsed as JavaScript during packing.
@@ -517,6 +539,13 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                     && let Some(bins) = parsed.bin_selections.get(specifier)
                 {
                     self.include_selected_bins(&resolved, bins, optional_edge)?;
+                } else if thinpack_resolve::is_javascript(&resolved)
+                    && !specifier.starts_with('.')
+                    && !Path::new(specifier).is_absolute()
+                    && let Some(bins) = parsed.bin_selections.get(specifier)
+                    && let Some(manifest) = self.package_manifest_path(&resolved)
+                {
+                    self.include_selected_bins(&manifest, bins, optional_edge)?;
                 }
                 if thinpack_resolve::is_javascript(&resolved) {
                     if optional_edge {
@@ -645,7 +674,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
 
     fn package_manifest_path(&mut self, path: &Path) -> Option<PathBuf> {
         if thinpack_resolve::is_under_node_modules(path) {
-            let manifest = installed_package_manifest(path)?;
+            let manifest = pkg_util::installed_package_manifest(path)?;
             return self.resolver.is_file(&manifest).then_some(manifest);
         }
         let directory = path.parent()?;
@@ -712,7 +741,9 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 continue;
             }
             for name in names {
-                if let Some(root) = self.resolve_package_directory(&name, package_root) {
+                if let Some(root) =
+                    pkg_util::resolve_package_root(&name, package_root, &self.resolver)
+                {
                     self.include_package_runtime(&root, reach);
                 } else {
                     self.output.warnings.push(Warning {
@@ -781,20 +812,6 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         self.resolver
             .resolve_path_with_conditions(target, manifest_path, conditions)
             .ok()
-    }
-
-    fn resolve_package_directory(&self, name: &str, from: &Path) -> Option<PathBuf> {
-        if name.starts_with('.') || name.starts_with('/') {
-            return None;
-        }
-        let package = Path::new(name);
-        for lookup in thinpack_resolve::node_module_paths(from) {
-            let root = lookup.join(package);
-            if self.resolver.is_file(&root.join("package.json")) {
-                return Some(root);
-            }
-        }
-        None
     }
 
     fn include_package_runtime(&mut self, root: &Path, reach: Reach) {
@@ -911,11 +928,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
 /// never runs must not stop the pack. The app's own relative manifests stay
 /// required.
 fn is_dependency_metadata(specifier: &str, is_import: bool) -> bool {
-    !is_import
-        && specifier.ends_with("/package.json")
-        && !specifier.starts_with('.')
-        && !specifier.starts_with('#')
-        && !Path::new(specifier).is_absolute()
+    !is_import && specifier.ends_with("/package.json") && pkg_util::is_package_specifier(specifier)
 }
 
 /// A dependency package that requires a bare package its own manifest does not
@@ -923,31 +936,27 @@ fn is_dependency_metadata(specifier: &str, is_import: bool) -> bool {
 /// reach it from an optional feature; warn like a conditional dependency instead
 /// of failing the whole pack.
 fn is_undeclared_dependency(specifier: &str, from: &Path, resolver: &Resolver<'_>) -> bool {
-    !specifier.starts_with('.')
-        && !specifier.starts_with('/')
-        && !specifier.starts_with('#')
-        && !specifier.starts_with("node:")
+    pkg_util::is_package_specifier(specifier)
         && thinpack_resolve::is_under_node_modules(from)
         && resolver.declared_dependency(from, specifier) == Some(false)
 }
 
-/// Resolves one dependency edge. `None` means an optional, `--allow-missing`, or
-/// resolve-only target is absent: each warns because the app owns the failure. A
-/// resolve-only reference locates a path without loading it, so a missing target
-/// needs no bytes and fails at run time exactly as it does under Node. Any other
-/// resolution error fails the pack.
-fn resolve_dependency(
+/// Handles one failed dependency resolution. Returning `Ok(())` means an
+/// optional, `--allow-missing`, or resolve-only target is absent: each warns
+/// because the app owns the failure. A resolve-only reference locates a path
+/// without loading it, so a missing target needs no bytes and fails at run time
+/// exactly as it does under Node. Any other resolution error fails the pack.
+fn handle_resolve_error(
+    error: thinpack_resolve::Error,
     specifier: &str,
     usage: Usage,
     from: &Path,
     resolver: &Resolver<'_>,
-    conditions: Conditions<'_>,
     allow_missing: &BTreeSet<String>,
     warnings: &mut Vec<Warning>,
-) -> Result<Option<PathBuf>, Error> {
-    match resolver.resolve_path_with_conditions(specifier, from, conditions) {
-        Ok(path) => Ok(Some(path)),
-        Err(error) if usage.optional => {
+) -> Result<(), Error> {
+    match error {
+        error if usage.optional => {
             let status = if matches!(error, thinpack_resolve::Error::NotFound) {
                 "is missing"
             } else {
@@ -960,9 +969,9 @@ fn resolve_dependency(
                 ),
                 strict: false,
             });
-            Ok(None)
+            Ok(())
         }
-        Err(error) if usage.conditional => {
+        error if usage.conditional => {
             let status = if matches!(error, thinpack_resolve::Error::NotFound) {
                 "is missing"
             } else {
@@ -975,9 +984,9 @@ fn resolve_dependency(
                 ),
                 strict: false,
             });
-            Ok(None)
+            Ok(())
         }
-        Err(error) if allow_missing.contains(thinpack_resolve::package_name(specifier)) => {
+        error if allow_missing.contains(thinpack_resolve::package_name(specifier)) => {
             warnings.push(Warning {
                 message: format!(
                     "{}: dependency `{specifier}` excluded by --allow-missing ({error})",
@@ -985,9 +994,9 @@ fn resolve_dependency(
                 ),
                 strict: false,
             });
-            Ok(None)
+            Ok(())
         }
-        Err(error)
+        error
             if matches!(error, thinpack_resolve::Error::NotFound)
                 && usage.deferred
                 && is_undeclared_dependency(specifier, from, resolver) =>
@@ -999,9 +1008,9 @@ fn resolve_dependency(
                 ),
                 strict: false,
             });
-            Ok(None)
+            Ok(())
         }
-        Err(error) if usage.resolve_only && matches!(error, thinpack_resolve::Error::NotFound) => {
+        error if usage.resolve_only && matches!(error, thinpack_resolve::Error::NotFound) => {
             warnings.push(Warning {
                 message: format!(
                     "{}: resolve-only target `{specifier}` is missing ({error}); the reference is kept and fails at run time if reached",
@@ -1009,9 +1018,9 @@ fn resolve_dependency(
                 ),
                 strict: false,
             });
-            Ok(None)
+            Ok(())
         }
-        Err(error) if matches!(error, thinpack_resolve::Error::NotFound) && usage.deferred => {
+        error if matches!(error, thinpack_resolve::Error::NotFound) && usage.deferred => {
             warnings.push(Warning {
                 message: format!(
                     "{}: deferred dependency `{specifier}` is missing ({error}); it is only resolved if that code path runs",
@@ -1019,9 +1028,9 @@ fn resolve_dependency(
                 ),
                 strict: false,
             });
-            Ok(None)
+            Ok(())
         }
-        Err(error) => Err(Error::Resolve {
+        error => Err(Error::Resolve {
             specifier: specifier.to_owned(),
             from: from.to_path_buf(),
             message: error.to_string(),

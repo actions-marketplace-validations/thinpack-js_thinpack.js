@@ -26,11 +26,19 @@ pub const FORMAT_VERSION: u32 = 7;
 /// readable so existing artifacts remain usable.
 const LEGACY_FORMAT_VERSION: u32 = 6;
 
-/// Maximum uncompressed payload blob length accepted by writers and readers.
+/// Maximum uncompressed payload blob length accepted by solid and unchunked
+/// writers and readers.
 ///
 /// Solid Brotli frames also carry their exact uncompressed length; this caps
 /// legacy streams and rejects declared lengths that would exhaust memory.
 pub const MAX_BLOB_LEN: u64 = 256 * 1024 * 1024;
+
+/// Maximum uncompressed payload blob length accepted by chunked Brotli writers
+/// and readers.
+///
+/// Individual chunks remain bounded by [`MAX_BLOB_LEN`], so lazy chunk
+/// decompression stays memory-safe.
+pub const MAX_CHUNKED_BLOB_LEN: u64 = 1024 * 1024 * 1024;
 
 /// Checks that an uncompressed payload blob of `length` bytes fits the
 /// payload format.
@@ -42,10 +50,29 @@ pub fn check_blob_len(length: usize) -> Result<(), Error> {
     check_blob_len_u64(u64::try_from(length).unwrap_or(u64::MAX))
 }
 
+/// Checks that an uncompressed chunked payload blob of `length` bytes fits the
+/// payload format.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when `length` exceeds [`MAX_CHUNKED_BLOB_LEN`].
+pub fn check_chunked_blob_len(length: usize) -> Result<(), Error> {
+    check_chunked_blob_len_u64(u64::try_from(length).unwrap_or(u64::MAX))
+}
+
 fn check_blob_len_u64(length: u64) -> Result<(), Error> {
     if length > MAX_BLOB_LEN {
         return Err(Error::Invalid(format!(
             "payload blob length {length} exceeds the {MAX_BLOB_LEN} byte (256 MiB) limit"
+        )));
+    }
+    Ok(())
+}
+
+fn check_chunked_blob_len_u64(length: u64) -> Result<(), Error> {
+    if length > MAX_CHUNKED_BLOB_LEN {
+        return Err(Error::Invalid(format!(
+            "payload blob length {length} exceeds the {MAX_CHUNKED_BLOB_LEN} byte (1 GiB) limit"
         )));
     }
     Ok(())
@@ -452,18 +479,63 @@ fn check_payload_blob_len(blob: &[u8], compression: Compression) -> Result<(), E
     match compression {
         Compression::None => check_blob_len(blob.len()),
         Compression::Brotli => {
-            let declared = blob.get(..8).map_or(0, |bytes| {
-                u64::from_le_bytes(bytes.try_into().expect("eight bytes"))
-            });
+            let (declared, _) = split_brotli_frame(blob)?;
             check_blob_len_u64(declared)
         }
         Compression::ChunkedBrotli => {
-            let declared = blob.get(4..12).map_or(0, |bytes| {
-                u64::from_le_bytes(bytes.try_into().expect("eight bytes"))
-            });
-            check_blob_len_u64(declared)
+            let header = blob
+                .get(..16)
+                .ok_or_else(|| Error::Invalid("invalid Brotli chunk table".to_owned()))?;
+            let chunk_size = u64::from(u32::from_le_bytes(
+                header[..4].try_into().expect("four bytes"),
+            ));
+            if chunk_size == 0 || chunk_size > MAX_BLOB_LEN {
+                return Err(Error::Invalid("invalid Brotli chunk table".to_owned()));
+            }
+            let declared = u64::from_le_bytes(header[4..12].try_into().expect("eight bytes"));
+            check_chunked_blob_len_u64(declared)
         }
     }
+}
+
+#[cfg(feature = "encode")]
+fn prepare_payload_prefix(
+    manifest: &Manifest,
+    blob: &[u8],
+    compression: Compression,
+) -> Result<(Vec<u8>, u64), Error> {
+    check_payload_blob_len(blob, compression)?;
+    let mut prefix = Vec::new();
+    push_payload_prefix(&mut prefix, manifest, blob.len(), compression)?;
+    let payload_len = prefix
+        .len()
+        .checked_add(blob.len())
+        .and_then(|length| u64::try_from(length).ok())
+        .ok_or_else(|| Error::Invalid("payload too large".to_owned()))?;
+    Ok((prefix, payload_len))
+}
+
+/// Writes a payload (header prefix and encoded blob, without a trailer) to
+/// `output` without copying the blob into a second buffer. A
+/// [`Compression::Brotli`] blob must be a framed stream from [`compress_brotli`].
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when the manifest or blob does not fit the payload
+/// format, or when writing to `output` fails.
+#[cfg(feature = "encode")]
+pub fn write_payload(
+    manifest: &Manifest,
+    blob: &[u8],
+    compression: Compression,
+    output: &mut impl Write,
+) -> Result<u64, Error> {
+    let (prefix, payload_len) = prepare_payload_prefix(manifest, blob, compression)?;
+    output
+        .write_all(&prefix)
+        .and_then(|()| output.write_all(blob))
+        .map_err(|error| Error::Invalid(format!("cannot write payload: {error}")))?;
+    Ok(payload_len)
 }
 
 /// # Errors
@@ -503,14 +575,7 @@ pub fn write_artifact(
     compression: Compression,
     output: &Path,
 ) -> Result<ArtifactSize, Error> {
-    check_payload_blob_len(blob, compression)?;
-    let mut prefix = Vec::new();
-    push_payload_prefix(&mut prefix, manifest, blob.len(), compression)?;
-    let payload_len = prefix
-        .len()
-        .checked_add(blob.len())
-        .and_then(|length| u64::try_from(length).ok())
-        .ok_or_else(|| Error::Invalid("payload too large".to_owned()))?;
+    let (prefix, payload_len) = prepare_payload_prefix(manifest, blob, compression)?;
 
     let mut template_file = File::open(template).map_err(|error| {
         Error::Invalid(format!(
@@ -604,19 +669,36 @@ pub fn read_manifest_from_executable(path: &Path) -> Result<Option<Manifest>, Er
         .transpose()
 }
 
+/// Reads only the manifest and stored payload length from an already-open
+/// trailer-framed artifact without reopening the file or decompressing the blob.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when the trailer is missing, the payload framing
+/// is truncated or invalid, reading fails, or the manifest does not decode.
+pub fn read_manifest_summary_from_file(
+    file: &mut File,
+    file_len: u64,
+) -> Result<(Manifest, u64), Error> {
+    let io_error = |error: &std::io::Error| Error::Invalid(error.to_string());
+    let payload = read_trailer_payload_location(file, file_len, io_error)?
+        .ok_or_else(|| Error::Invalid("no thinpack trailer".to_owned()))?;
+    let (_, manifest, _) = read_payload_header(file, payload, io_error)?;
+    Ok((manifest, payload.len))
+}
+
 fn read_payload_header(
     file: &mut (impl Read + Seek),
     payload: PayloadLocation,
-    path: &Path,
+    io_error: impl Fn(&std::io::Error) -> Error,
 ) -> Result<(PayloadCompression, Manifest, u64), Error> {
-    let io_error = |error| executable_error(path, &error);
     let mut header = [0; 5];
     if payload.len < (header.len() + 4) as u64 {
         return Err(Error::Invalid("unexpected end of payload".to_owned()));
     }
     file.seek(SeekFrom::Start(payload.start))
         .and_then(|_| file.read_exact(&mut header))
-        .map_err(io_error)?;
+        .map_err(|error| io_error(&error))?;
     let compression = PayloadCompression::from_byte(header[0])?;
     let manifest_len = u32::from_le_bytes(header[1..].try_into().expect("4 bytes"));
     let blob_length_offset = header.len() as u64 + u64::from(manifest_len);
@@ -631,7 +713,7 @@ fn read_payload_header(
     let mut blob_length = [0; 4];
     file.read_exact(&mut manifest)
         .and_then(|()| file.read_exact(&mut blob_length))
-        .map_err(io_error)?;
+        .map_err(|error| io_error(&error))?;
     let blob_len = u64::from(u32::from_le_bytes(blob_length));
     if payload.len - blob_offset != blob_len {
         return Err(Error::Invalid(
@@ -647,7 +729,8 @@ fn read_payload_manifest(
     payload: PayloadLocation,
     path: &Path,
 ) -> Result<Manifest, Error> {
-    read_payload_header(file, payload, path).map(|(_, manifest, _)| manifest)
+    read_payload_header(file, payload, |error| executable_error(path, error))
+        .map(|(_, manifest, _)| manifest)
 }
 
 fn read_payload_from_reader(
@@ -656,7 +739,8 @@ fn read_payload_from_reader(
     path: &Path,
 ) -> Result<Pack, Error> {
     let io_error = |error| executable_error(path, &error);
-    let (compression, manifest, blob_len) = read_payload_header(file, payload, path)?;
+    let (compression, manifest, blob_len) =
+        read_payload_header(file, payload, |error| executable_error(path, error))?;
     let blob_len_usize = usize::try_from(blob_len)
         .map_err(|_| Error::Invalid("payload is too large for this platform".to_owned()))?;
     let blob = match compression {
@@ -735,37 +819,45 @@ struct PayloadLocation {
     len: u64,
 }
 
+fn read_trailer_payload_location(
+    file: &mut (impl Read + Seek),
+    file_len: u64,
+    io_error: impl Fn(&std::io::Error) -> Error,
+) -> Result<Option<PayloadLocation>, Error> {
+    let Some(trailer_start) = file_len.checked_sub(TRAILER_LEN as u64) else {
+        return Ok(None);
+    };
+    let mut trailer = [0u8; TRAILER_LEN];
+    file.seek(SeekFrom::Start(trailer_start))
+        .and_then(|_| file.read_exact(&mut trailer))
+        .map_err(|error| io_error(&error))?;
+    let Some(payload_len) = trailer_payload_len(&trailer) else {
+        return Ok(None);
+    };
+    let start = trailer_start
+        .checked_sub(payload_len)
+        .ok_or_else(|| Error::Invalid("payload length exceeds the executable size".to_owned()))?;
+    Ok(Some(PayloadLocation {
+        start,
+        len: payload_len,
+    }))
+}
+
 fn open_executable(path: &Path) -> Result<(File, Option<PayloadLocation>), Error> {
-    let io_error = |error| executable_error(path, &error);
-    let mut file = File::open(path).map_err(io_error)?;
-    let length = file.metadata().map_err(io_error)?.len();
+    let io_error = |error: &std::io::Error| executable_error(path, error);
+    let mut file = File::open(path).map_err(|error| io_error(&error))?;
+    let length = file.metadata().map_err(|error| io_error(&error))?.len();
     if length < TRAILER_LEN as u64 {
         return Ok((file, None));
     }
-
-    let mut trailer = [0u8; TRAILER_LEN];
-    let trailer_len = i64::try_from(TRAILER_LEN)
-        .map_err(|_| Error::Invalid("trailer is too large".to_owned()))?;
-    file.seek(SeekFrom::End(-trailer_len))
-        .and_then(|_| file.read_exact(&mut trailer))
-        .map_err(io_error)?;
-    let Some(payload_len) = trailer_payload_len(&trailer) else {
+    let Some(payload) = read_trailer_payload_location(&mut file, length, io_error)? else {
         #[cfg(target_os = "macos")]
         let payload = macho_payload_location(&mut file, length, path)?;
         #[cfg(not(target_os = "macos"))]
         let payload = None;
         return Ok((file, payload));
     };
-    let start = (length - TRAILER_LEN as u64)
-        .checked_sub(payload_len)
-        .ok_or_else(|| Error::Invalid("payload length exceeds the executable size".to_owned()))?;
-    Ok((
-        file,
-        Some(PayloadLocation {
-            start,
-            len: payload_len,
-        }),
-    ))
+    Ok((file, Some(payload)))
 }
 
 fn executable_error(path: &Path, error: &std::io::Error) -> Error {
@@ -1202,10 +1294,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn chunked_blob_length_limit_boundary_is_exact() {
+        let solid_limit = usize::try_from(MAX_BLOB_LEN).expect("solid limit fits usize");
+        let chunked_limit =
+            usize::try_from(MAX_CHUNKED_BLOB_LEN).expect("chunked limit fits usize");
+        assert!(check_chunked_blob_len(solid_limit + 1).is_ok());
+        assert!(check_chunked_blob_len(chunked_limit).is_ok());
+        let error = check_chunked_blob_len(chunked_limit + 1)
+            .expect_err("length over the chunked payload limit must be rejected")
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "payload blob length {} exceeds the {MAX_CHUNKED_BLOB_LEN} byte (1 GiB) limit",
+                chunked_limit + 1
+            )
+        );
+
+        let chunk_size = 128 * 1024u32;
+        let header = |size: u32, len: u64, count: u32| {
+            let mut bytes = Vec::with_capacity(16);
+            bytes.extend_from_slice(&size.to_le_bytes());
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(&count.to_le_bytes());
+            bytes
+        };
+        assert_eq!(
+            chunked::parse_header(&header(
+                chunk_size,
+                MAX_CHUNKED_BLOB_LEN,
+                u32::try_from(MAX_CHUNKED_BLOB_LEN / u64::from(chunk_size)).unwrap()
+            ))
+            .unwrap(),
+            (
+                chunk_size as usize,
+                chunked_limit,
+                chunked_limit / chunk_size as usize
+            )
+        );
+        let over_error = chunked::parse_header(&header(chunk_size, MAX_CHUNKED_BLOB_LEN + 1, 0))
+            .expect_err("chunked reader header over 1 GiB must be rejected")
+            .to_string();
+        assert!(over_error.contains("1 GiB"), "{over_error}");
+        assert!(
+            ChunkedBlob::read(&header(chunk_size, MAX_CHUNKED_BLOB_LEN + 1, 0))
+                .expect_err("ChunkedBlob::read must reject lengths over 1 GiB")
+                .to_string()
+                .contains("1 GiB")
+        );
+        assert!(chunked::parse_header(&header(0, 1, 1)).is_err());
+        assert!(
+            chunked::parse_header(&header(u32::try_from(MAX_BLOB_LEN).unwrap() + 1, 1, 1)).is_err()
+        );
+    }
+
     #[cfg(feature = "encode")]
     #[test]
     fn compressed_frames_over_the_limit_are_rejected_by_header() {
         let limit = MAX_BLOB_LEN;
+        let chunked_limit = MAX_CHUNKED_BLOB_LEN;
         assert!(check_payload_blob_len(&[], Compression::None).is_ok());
 
         let over_brotli = (limit + 1).to_le_bytes();
@@ -1215,16 +1363,21 @@ mod tests {
         assert!(error.contains("exceeds"), "{error}");
         assert!(check_payload_blob_len(&limit.to_le_bytes(), Compression::Brotli).is_ok());
 
-        let mut over_chunked = Vec::new();
-        over_chunked.extend_from_slice(&(128 * 1024u32).to_le_bytes());
-        over_chunked.extend_from_slice(&(limit + 1).to_le_bytes());
-        over_chunked.extend_from_slice(&0u32.to_le_bytes());
-        let error = check_payload_blob_len(&over_chunked, Compression::ChunkedBrotli)
+        let mut chunked_header = Vec::new();
+        chunked_header.extend_from_slice(&(128 * 1024u32).to_le_bytes());
+        chunked_header.extend_from_slice(&(chunked_limit + 1).to_le_bytes());
+        chunked_header.extend_from_slice(&0u32.to_le_bytes());
+        let error = check_payload_blob_len(&chunked_header, Compression::ChunkedBrotli)
             .expect_err("oversized chunked header must be rejected")
             .to_string();
         assert!(error.contains("exceeds"), "{error}");
-        let mut ok_chunked = over_chunked.clone();
-        ok_chunked[4..12].copy_from_slice(&limit.to_le_bytes());
-        assert!(check_payload_blob_len(&ok_chunked, Compression::ChunkedBrotli).is_ok());
+        chunked_header[4..12].copy_from_slice(&(limit + 1).to_le_bytes());
+        assert!(check_payload_blob_len(&chunked_header, Compression::ChunkedBrotli).is_ok());
+        chunked_header[4..12].copy_from_slice(&chunked_limit.to_le_bytes());
+        assert!(check_payload_blob_len(&chunked_header, Compression::ChunkedBrotli).is_ok());
+        chunked_header[..4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(check_payload_blob_len(&chunked_header, Compression::ChunkedBrotli).is_err());
+        chunked_header[..4].copy_from_slice(&(u32::try_from(limit).unwrap() + 1).to_le_bytes());
+        assert!(check_payload_blob_len(&chunked_header, Compression::ChunkedBrotli).is_err());
     }
 }

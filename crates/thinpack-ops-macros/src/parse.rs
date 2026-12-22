@@ -93,7 +93,6 @@ fn ensure(ok: bool, span: Span, message: impl Into<String>) -> syn::Result<()> {
 }
 
 struct Flags {
-    reentrant: Option<Span>,
     async_flag: Option<(AsyncKind, Span)>,
     required: Option<(usize, Span)>,
 }
@@ -127,7 +126,6 @@ const RESULT_RETURN: &str = "`Result` only valid as return type";
 
 fn parse_flags(tokens: TokenStream) -> syn::Result<Flags> {
     (|input: ParseStream<'_>| {
-        let (mut fast, mut nofast, mut reentrant) = (None, None, None);
         let (mut async_flag, mut required) = (None, None);
         while !input.is_empty() {
             let (name, span) = if input.peek(Token![async]) {
@@ -137,16 +135,7 @@ fn parse_flags(tokens: TokenStream) -> syn::Result<Flags> {
                 let ident: Ident = input.parse()?;
                 (ident.to_string(), ident.span())
             };
-            if matches!(name.as_str(), "fast" | "nofast") && input.peek(syn::token::Paren) {
-                return fail(span, format!("`{name}` takes no arguments"));
-            }
             match name.as_str() {
-                "fast" if fast.is_some() => return fail(span, "duplicate `fast`"),
-                "fast" => fast = Some(span),
-                "nofast" if nofast.is_some() => return fail(span, "duplicate `nofast`"),
-                "nofast" => nofast = Some(span),
-                "reentrant" if reentrant.is_some() => return fail(span, "duplicate `reentrant`"),
-                "reentrant" => reentrant = Some(span),
                 "async" if async_flag.is_some() => {
                     return fail(span, "duplicate `async` attribute");
                 }
@@ -162,14 +151,7 @@ fn parse_flags(tokens: TokenStream) -> syn::Result<Flags> {
                 input.parse::<Token![,]>()?;
             }
         }
-        if let (Some(_), Some(nofast)) = (fast, nofast) {
-            return fail(nofast, "`fast` conflicts with `nofast`");
-        }
-        if let (Some(_), Some(reentrant)) = (fast, reentrant) {
-            return fail(reentrant, "`reentrant` conflicts with `fast`");
-        }
         Ok(Flags {
-            reentrant,
             async_flag,
             required,
         })
@@ -230,11 +212,10 @@ pub(crate) fn parse_op(attr: TokenStream, item: TokenStream) -> syn::Result<Pars
         return fail(span, message);
     }
     let return_value = parse_output(&func, return_attr)?;
-    let async_kind = match (is_async, flags.async_flag, flags.reentrant) {
-        (true, _, Some(span)) => return fail(span, "`reentrant` only valid for sync ops"),
-        (true, flag, None) => Some(flag.map_or(AsyncKind::Eager, |(kind, _)| kind)),
-        (false, Some((_, span)), _) => return fail(span, "`async` requires an `async fn`"),
-        (false, None, _) => None,
+    let async_kind = match (is_async, flags.async_flag) {
+        (true, flag) => Some(flag.map_or(AsyncKind::Eager, |(kind, _)| kind)),
+        (false, Some((_, span))) => return fail(span, "`async` requires an `async fn`"),
+        (false, None) => None,
     };
     let name = func.sig.ident.clone();
     let visibility = func.vis.clone();
@@ -440,7 +421,7 @@ fn parse_state_arg(ty: &Type, attr: Option<ValueAttr>) -> syn::Result<Option<Sta
         {
             Some(StateKind::Shared)
         }
-        _ if type_text(ty).contains("OpState") => {
+        _ if contains_op_state(ty) => {
             return fail(ty.span(), "unsupported `OpState` shape");
         }
         _ => None,
@@ -458,8 +439,54 @@ fn last_segment(ty: &Type) -> Option<&PathSegment> {
         _ => None,
     }
 }
-fn type_text(ty: &Type) -> String {
-    ty.to_token_stream().to_string().replace(' ', "")
+fn any_type_path(ty: &Type, predicate: &impl Fn(&syn::TypePath) -> bool) -> bool {
+    match ty {
+        Type::Path(path) => {
+            predicate(path)
+                || path
+                    .qself
+                    .as_ref()
+                    .is_some_and(|qself| any_type_path(&qself.ty, predicate))
+                || path.path.segments.iter().any(|segment| {
+                    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+                        return false;
+                    };
+                    args.args.iter().any(|arg| {
+                        matches!(arg, GenericArgument::Type(inner) if any_type_path(inner, predicate))
+                    })
+                })
+        }
+        Type::Reference(reference) => any_type_path(&reference.elem, predicate),
+        Type::Slice(slice) => any_type_path(&slice.elem, predicate),
+        Type::Array(array) => any_type_path(&array.elem, predicate),
+        Type::Paren(paren) => any_type_path(&paren.elem, predicate),
+        Type::Group(group) => any_type_path(&group.elem, predicate),
+        Type::Tuple(tuple) => tuple
+            .elems
+            .iter()
+            .any(|elem| any_type_path(elem, predicate)),
+        _ => false,
+    }
+}
+fn contains_op_state(ty: &Type) -> bool {
+    any_type_path(ty, &|path| {
+        path.path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "OpState")
+    })
+}
+fn contains_v8_path(ty: &Type) -> bool {
+    any_type_path(ty, &|path| {
+        let len = path.path.segments.len();
+        len > 1
+            && path
+                .path
+                .segments
+                .iter()
+                .take(len - 1)
+                .any(|segment| segment.ident == "v8")
+    })
 }
 fn type_arg<'a>(ty: &Type, segment: &'a PathSegment, count: usize) -> syn::Result<&'a Type> {
     if let PathArguments::AngleBracketed(args) = &segment.arguments
@@ -497,7 +524,7 @@ fn classify_base(ty: &Type, attr: Option<ValueAttr>, is_return: bool) -> syn::Re
         return classify_base(&paren.elem, attr, is_return);
     }
     let span = ty.span();
-    if type_text(ty).contains("v8::") {
+    if contains_v8_path(ty) {
         return fail(span, "V8 handle types unsupported");
     }
     if is_unit_type(ty) {
@@ -689,6 +716,12 @@ mod tests {
         assert!(!parsed.return_value.fallible);
         let parsed = parse_with(
             "",
+            "fn op(#[serde] config: MyOpStateConfig, #[serde] meta: my_v8::Config) {}",
+        )
+        .expect("segment matching must not reject user types containing OpState or v8");
+        assert_eq!(parsed.inputs.len(), 2);
+        let parsed = parse_with(
+            "",
             "#[buffer] fn op(#[buffer] data: JsBuffer) -> Option<JsBuffer> { todo!() }",
         )
         .expect("JsBuffer returns");
@@ -705,29 +738,13 @@ mod tests {
             mode("async(lazy)", "async fn op() {}"),
             Some(AsyncKind::Lazy)
         );
-        for attrs in [
-            "",
-            "fast",
-            "nofast",
-            "nofast, reentrant",
-            "reentrant",
-            "required(0)",
-        ] {
+        for attrs in ["", "required(0)"] {
             parse_with(attrs, "fn op(a: u32) {}").expect("sync attribute combination");
         }
-        for attrs in [
-            "async",
-            "async(lazy)",
-            "async(lazy), fast",
-            "fast, async(lazy)",
-            "async(lazy), fast, required(1)",
-        ] {
+        for attrs in ["async", "async(lazy)", "async(lazy), required(1)"] {
             parse_with(attrs, "async fn op(a: u32) {}").expect("async attribute combination");
         }
         for (attrs, source, needle) in [
-            ("fast, nofast", "fn op() {}", "conflict"),
-            ("fast, reentrant", "fn op() {}", "reentrant"),
-            ("async, reentrant", "async fn op() {}", "reentrant"),
             ("async", "fn op() {}", "requires an `async fn`"),
             ("async", "async fn op(state: &OpState) {}", "OpState"),
             ("", "fn op(state: Arc<Mutex<OpState>>) {}", "OpState"),
@@ -771,7 +788,7 @@ mod tests {
             ("", "#[buffer(copy)] fn op()->Vec<u8>{vec![]}", "without"),
             ("", "fn op(#[bigint] v: u32) {}", "#[bigint]"),
             ("", "fn op(#[smi] v: f64) {}", "integer"),
-            ("", "fn op(v: Result<u32, OpError>) {}", "return type"),
+            ("", "fn op(v: Result<u32, JsError>) {}", "return type"),
             ("", "#[serde] fn op() {}", "unit return"),
             ("", "fn op(v: JsBuffer) {}", "#[buffer]"),
             ("required", "fn op(a: u32) {}", "parenthesized"),
@@ -802,7 +819,7 @@ mod tests {
 
     #[test]
     fn parses_const_required_and_mutable_buffer_arguments() {
-        let parsed = parse_with("fast", "const fn op(a: u32) -> u32 { a + 1 }").expect("const op");
+        let parsed = parse_with("", "const fn op(a: u32) -> u32 { a + 1 }").expect("const op");
         assert!(
             parsed.function.sig.constness.is_some(),
             "const qualifier must be preserved on the inner function"
@@ -810,7 +827,7 @@ mod tests {
         assert_eq!(parsed.required, None);
 
         let parsed = parse_with(
-            "async(lazy), fast, required(2)",
+            "async(lazy), required(2)",
             "async fn op(state: Rc<RefCell<OpState>>, a: u32, b: u32) {}",
         )
         .expect("required async op");

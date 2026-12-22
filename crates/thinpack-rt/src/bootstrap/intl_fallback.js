@@ -149,7 +149,6 @@
   // Only Collator, DateTimeFormat and NumberFormat may be called without `new`;
   // the other constructors require it, matching ECMA-402/Node.
   const install = (name, Impl, callWithoutNew = false) => {
-    if (typeof intl[name] === "function") return;
     const value = callWithoutNew ? callable(name, Impl) : Impl;
     Object.defineProperty(intl, name, {
       value, writable: true, configurable: true,
@@ -167,8 +166,18 @@
 
   let cldr;
   const getCldr = () => cldr ??= require("node:thinpack/internal/intl_cldr");
+  let displayNamesData;
+  const getDisplayNamesData = () =>
+    displayNamesData ??= require("node:thinpack/internal/intl_display_names");
 
-  const intlOps = () => globalThis.__thinpack?.core?.ops;
+  const toStringValue = (value) => {
+    if (typeof value === "symbol") {
+      throw new TypeError("Cannot convert a Symbol value to a string");
+    }
+    return String(value);
+  };
+
+  const intlOps = () => globalThis.__thinpack.core.ops;
 
   const parseFixedOffset = (text) => {
     const match = /^([+-])(\d{2})(?::?(\d{2}))?$/.exec(text);
@@ -221,26 +230,16 @@
     return canonicalizeLocale(requested);
   };
 
-  const opDefaultZone = (tzEnv, hasProcessEnv) => {
-    const ops = intlOps();
-    if (ops && typeof ops.op_intl_default_time_zone === "function") {
-      return ops.op_intl_default_time_zone(tzEnv, hasProcessEnv);
-    }
-    return "UTC";
-  };
+  const opDefaultZone = (tzEnv, hasProcessEnv) =>
+    intlOps().op_intl_default_time_zone(tzEnv, hasProcessEnv);
 
   const opZoneOffset = (zone, timestampMs) => {
-    const ops = intlOps();
-    if (ops && typeof ops.op_intl_time_zone_offset === "function") {
-      const raw = ops.op_intl_time_zone_offset(zone, timestampMs);
-      const separator = raw.indexOf("\0");
-      return {
-        offset: Number(raw.slice(0, separator)),
-        dst: raw.slice(separator + 1) === "1",
-      };
-    }
-    const date = new Date(timestampMs);
-    return { offset: -date.getTimezoneOffset() * 60, dst: false };
+    const raw = intlOps().op_intl_time_zone_offset(zone, timestampMs);
+    const separator = raw.indexOf("\0");
+    return {
+      offset: Number(raw.slice(0, separator)),
+      dst: raw.slice(separator + 1) === "1",
+    };
   };
 
   const resolveTimeZone = (data, requested) => {
@@ -312,13 +311,28 @@
     return { year, month, day };
   };
 
-  const toEpochMs = (value) => {
-    if (value === undefined) return Date.now();
-    const number = value instanceof Date ? value.getTime() : Number(value);
+  const clipEpochMs = (number) => {
     if (!Number.isFinite(number)) throw new RangeError("Invalid time value");
     const clipped = Math.trunc(number);
     if (Math.abs(clipped) > 8_640_000_000_000_000) throw new RangeError("Invalid time value");
-    return clipped;
+    return clipped === 0 ? 0 : clipped;
+  };
+
+  const toEpochMs = (value) => {
+    if (value === undefined) return Date.now();
+    const number = value instanceof Date ? value.getTime() : Number(value);
+    return clipEpochMs(number);
+  };
+
+  // Follows ECMA-402 PartitionDateTimeRangePattern: reject undefined with TypeError,
+  // convert both endpoints with ToNumber before checking finiteness / TimeClip.
+  const parseRangeEndpoints = (startDate, endDate) => {
+    if (startDate === undefined || endDate === undefined) {
+      throw new TypeError("Invalid time value");
+    }
+    const start = Number(startDate);
+    const end = Number(endDate);
+    return [clipEpochMs(start), clipEpochMs(end)];
   };
 
   const DATE_STYLES = {
@@ -339,6 +353,7 @@
     year: ["numeric", "2-digit"],
     month: ["numeric", "2-digit", "long", "short", "narrow"],
     day: ["numeric", "2-digit"],
+    dayPeriod: ["narrow", "short", "long"],
     hour: ["numeric", "2-digit"],
     minute: ["numeric", "2-digit"],
     second: ["numeric", "2-digit"],
@@ -348,7 +363,22 @@
     hourCycle: ["h11", "h12", "h23", "h24"],
   };
 
-  const buildDateTimeParts = (formatter, epochMs, offsetSeconds, dst) => {
+  // English CLDR 48.0 day-period rules matching ICU 78.3 / Node.js v26.13.1.
+  // "noon" applies at 12:00 exact across the displayed minute/second precision.
+  const formatDayPeriod = (style, hour24, minute, second, hasMinute, hasSecond) => {
+    if (hour24 < 12) return "in the morning";
+    if (hour24 === 12 && (!hasMinute || minute === 0) && (!hasSecond || second === 0)) {
+      return style === "narrow" ? "n" : "noon";
+    }
+    if (hour24 < 18) return "in the afternoon";
+    if (hour24 < 21) return "in the evening";
+    return "at night";
+  };
+
+  // U+2009 THIN SPACE + U+2013 EN DASH + U+2009 THIN SPACE (CLDR en range separator).
+  const RANGE_SEPARATOR = "\u2009\u2013\u2009";
+
+  const buildDateTimeSegments = (formatter, epochMs, offsetSeconds, dst) => {
     const data = getCldr();
     const locale = data.locale;
     const options = formatter._formatFields;
@@ -436,17 +466,11 @@
     const timeParts = [];
     const hourCycle = formatter._hourCycle;
     const hour12Mode = hourCycle === "h11" || hourCycle === "h12";
-    let dayPeriod;
-    if (hourCycle === "h11") {
-      dayPeriod = hour24 < 12 ? "am" : "pm";
-    } else if (hourCycle === "h12") {
-      dayPeriod = hour24 < 12 ? "am" : "pm";
-    } else {
-      dayPeriod = hour24 < 12 ? "am" : "pm";
-    }
+    const dayPeriod = hour24 < 12 ? "am" : "pm";
     const hasHour = options.hour !== undefined;
     const hasMinute = options.minute !== undefined;
     const hasSecond = options.second !== undefined;
+    let dayPeriodText;
     let shownHour = hour24;
     if (hourCycle === "h11") shownHour = hour24 % 12;
     else if (hourCycle === "h12") shownHour = hour24 % 12 === 0 ? 12 : hour24 % 12;
@@ -478,7 +502,10 @@
       }
       if (hour12Mode) {
         literal(timeParts, " ");
-        append(timeParts, "dayPeriod", locale.dayPeriods[dayPeriod]);
+        dayPeriodText = options.dayPeriod !== undefined
+          ? formatDayPeriod(options.dayPeriod, hour24, minute, second, hasMinute, hasSecond)
+          : locale.dayPeriods[dayPeriod];
+        append(timeParts, "dayPeriod", dayPeriodText);
       }
     } else if (hasMinute) {
       append(timeParts, "minute", minuteText());
@@ -505,11 +532,24 @@
         .slice(0, formatter._fractionalSecondDigits);
       append(timeParts, "fractionalSecond", text);
     }
+    if (!hasHour && options.dayPeriod !== undefined) {
+      dayPeriodText = formatDayPeriod(
+        options.dayPeriod,
+        hour24,
+        minute,
+        second,
+        hasMinute,
+        hasSecond,
+      );
+      if (timeParts.length > 0) literal(timeParts, " ");
+      append(timeParts, "dayPeriod", dayPeriodText);
+    }
 
     const parts = [];
     if (dateParts.length > 0 && timeParts.length > 0) {
       const weekdayOnly = options.weekday !== undefined && !hasMonth && !hasDay && !hasYear &&
-        options.era === undefined;
+        options.era === undefined &&
+        (hasHour || hasMinute || hasSecond || formatter._fractionalSecondDigits !== undefined);
       const useAt = options.month === "long" ||
         formatter._dateStyle === "full" || formatter._dateStyle === "long";
       for (const part of dateParts) parts.push(part);
@@ -521,8 +561,9 @@
       for (const part of timeParts) parts.push(part);
     }
 
+    let tzName;
     if (options.timeZoneName !== undefined) {
-      const name = displayTimeZoneName(
+      tzName = displayTimeZoneName(
         data,
         formatter._zone,
         options.timeZoneName,
@@ -530,191 +571,372 @@
         dst,
       );
       if (parts.length > 0) literal(parts, timeParts.length > 0 ? " " : ", ");
-      append(parts, "timeZoneName", name);
+      append(parts, "timeZoneName", tzName);
     }
-    return parts;
+    return {
+      dateParts,
+      timeParts,
+      tzName,
+      eraIndex,
+      year: civil.year,
+      month: civil.month,
+      dayPeriodText,
+      parts,
+    };
   };
 
-  let nativeDateTimeFormat = false;
-  if (typeof intl.DateTimeFormat === "function") {
-    try {
-      nativeDateTimeFormat =
-        new intl.DateTimeFormat("en-US", { dateStyle: "full" })
-          .resolvedOptions().dateStyle === "full";
-    } catch {
-      nativeDateTimeFormat = false;
-    }
-  }
-  if (!nativeDateTimeFormat) {
-    function DateTimeFormat(locales, options) {
-      if (!(this instanceof DateTimeFormat)) return new DateTimeFormat(locales, options);
-      const data = getCldr();
-      const source = options === undefined || options === null ? {} : Object(options);
-      const read = (name) => {
-        const value = source[name];
-        return value === undefined ? undefined : value;
-      };
-      const enumOption = (name) => {
-        const value = read(name);
-        if (value === undefined) return undefined;
-        const text = String(value);
-        if (!ENUM_VALUES[name].includes(text)) {
-          throw new RangeError(
-            `Value ${text} out of range for Intl.DateTimeFormat options property ${name}`,
-          );
-        }
-        return text;
-      };
+  const buildDateTimeParts = (formatter, epochMs, offsetSeconds, dst) =>
+    buildDateTimeSegments(formatter, epochMs, offsetSeconds, dst).parts;
 
-      const dateStyle = enumOption("dateStyle");
-      const timeStyle = enumOption("timeStyle");
-      const timeZoneName = enumOption("timeZoneName");
-      const hourCycleOption = enumOption("hourCycle");
-      const rawHour12 = read("hour12");
-      const hour12 = rawHour12 === undefined ? undefined : Boolean(rawHour12);
-      let fractionalSecondDigits = read("fractionalSecondDigits");
-      if (fractionalSecondDigits !== undefined) {
-        fractionalSecondDigits = Number(fractionalSecondDigits);
-        if (!Number.isInteger(fractionalSecondDigits) ||
-            fractionalSecondDigits < 1 || fractionalSecondDigits > 3) {
-          throw new RangeError(
-            "Value out of range for Intl.DateTimeFormat options property fractionalSecondDigits",
-          );
-        }
+  const sameParts = (left, right) => {
+    if (left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index += 1) {
+      if (left[index].type !== right[index].type || left[index].value !== right[index].value) {
+        return false;
       }
-      const requestedTimeZone = read("timeZone");
-      const timeZone = requestedTimeZone === undefined
-        ? resolveDefaultTimeZone(data)
-        : resolveTimeZone(data, requestedTimeZone);
-
-      let fields = {};
-      let formatFields = {};
-      let hourCycle;
-      if (dateStyle !== undefined || timeStyle !== undefined) {
-        for (const name of [
-          "weekday", "era", "year", "month", "day", "hour", "minute", "second",
-          "timeZoneName", "fractionalSecondDigits", "dayPeriod",
-        ]) {
-          if (read(name) !== undefined) throw new TypeError("Invalid option : option");
-        }
-        if (dateStyle !== undefined) Object.assign(formatFields, DATE_STYLES[dateStyle]);
-        if (timeStyle !== undefined) {
-          Object.assign(formatFields, TIME_STYLES[timeStyle]);
-          if (hour12 !== undefined) hourCycle = hour12 ? "h12" : "h23";
-          else if (hourCycleOption !== undefined) hourCycle = hourCycleOption;
-          else hourCycle = "h12";
-        }
-      } else {
-        fields = {
-          weekday: enumOption("weekday"),
-          era: enumOption("era"),
-          year: enumOption("year"),
-          month: enumOption("month"),
-          day: enumOption("day"),
-          hour: enumOption("hour"),
-          minute: enumOption("minute"),
-          second: enumOption("second"),
-        };
-        const hasHour = fields.hour !== undefined;
-        if (hasHour) {
-          if (hour12 !== undefined) hourCycle = hour12 ? "h12" : "h23";
-          else if (hourCycleOption !== undefined) hourCycle = hourCycleOption;
-          else hourCycle = "h12";
-          if (hourCycle === "h23" || hourCycle === "h24") fields.hour = "2-digit";
-        }
-        if (fractionalSecondDigits !== undefined && fields.second === undefined &&
-            (hasHour || fields.minute !== undefined)) {
-          fields.second = "2-digit";
-        }
-        const hasMinute = fields.minute !== undefined;
-        const hasSecond = fields.second !== undefined;
-        const pairedMinuteSecond = hasHour || (hasMinute && hasSecond);
-        if (hasMinute) fields.minute = pairedMinuteSecond ? "2-digit" : "numeric";
-        if (hasSecond) fields.second = pairedMinuteSecond ? "2-digit" : "numeric";
-        const hasDate = fields.year !== undefined || fields.month !== undefined ||
-          fields.day !== undefined;
-        const hasTime = hasHour || hasMinute || hasSecond ||
-          fractionalSecondDigits !== undefined;
-        if (fields.weekday === undefined && !hasDate && !hasTime) {
-          fields.year = "numeric";
-          fields.month = "numeric";
-          fields.day = "numeric";
-        }
-        formatFields = { ...fields };
-        if (timeZoneName !== undefined) formatFields.timeZoneName = timeZoneName;
-      }
-      this._locale = resolveLocale(locales);
-      this._fields = fields;
-      this._formatFields = formatFields;
-      this._fractionalSecondDigits = dateStyle === undefined && timeStyle === undefined
-        ? fractionalSecondDigits
-        : undefined;
-      this._dateStyle = dateStyle;
-      this._timeStyle = timeStyle;
-      this._timeZone = timeZone.resolved;
-      this._zone = timeZone.zone;
-      this._hourCycle = hourCycle;
     }
-    DateTimeFormat.supportedLocalesOf = supportedLocalesOf;
-    DateTimeFormat.prototype.format = function format(value) {
-      const epochMs = toEpochMs(value);
-      const { offset, dst } = opZoneOffset(this._zone, epochMs);
-      return buildDateTimeParts(this, epochMs, offset, dst)
-        .map((part) => part.value).join("");
-    };
-    DateTimeFormat.prototype.formatToParts = function formatToParts(value) {
-      const epochMs = toEpochMs(value);
-      const { offset, dst } = opZoneOffset(this._zone, epochMs);
-      return buildDateTimeParts(this, epochMs, offset, dst);
-    };
-    DateTimeFormat.prototype.resolvedOptions = function resolvedOptions() {
-      const result = {
-        locale: this._locale || "en-US",
-        calendar: "gregory",
-        numberingSystem: "latn",
-      };
-      if (this._timeZone !== undefined) result.timeZone = this._timeZone;
-      if (this._hourCycle !== undefined) {
-        result.hourCycle = this._hourCycle;
-        result.hour12 = this._hourCycle === "h11" || this._hourCycle === "h12";
+    return true;
+  };
+
+  const appendTagged = (out, type, value, source) => {
+    out.push({ type, value, source });
+  };
+
+  const appendTimeRange = (out, options, fractionalSecondDigits, startSeg, endSeg) => {
+    const hasTz = options.timeZoneName !== undefined;
+    const canCollapseEnd = options.second === undefined && fractionalSecondDigits === undefined;
+    const shareTz = hasTz && canCollapseEnd && startSeg.tzName === endSeg.tzName;
+    const shareDayPeriod = options.hour !== undefined && canCollapseEnd &&
+      startSeg.dayPeriodText !== undefined &&
+      startSeg.dayPeriodText === endSeg.dayPeriodText &&
+      (!hasTz || shareTz);
+
+    const startTime = shareDayPeriod ? startSeg.timeParts.slice(0, -2) : startSeg.timeParts;
+    const endTime = shareDayPeriod ? endSeg.timeParts.slice(0, -2) : endSeg.timeParts;
+    for (const part of startTime) appendTagged(out, part.type, part.value, "startRange");
+    if (hasTz && !shareTz) {
+      appendTagged(out, "literal", " ", "startRange");
+      appendTagged(out, "timeZoneName", startSeg.tzName, "startRange");
+    }
+    appendTagged(out, "literal", RANGE_SEPARATOR, "shared");
+    for (const part of endTime) appendTagged(out, part.type, part.value, "endRange");
+    if (shareDayPeriod) {
+      appendTagged(out, "literal", " ", "shared");
+      appendTagged(out, "dayPeriod", startSeg.dayPeriodText, "shared");
+    }
+    if (shareTz) {
+      appendTagged(out, "literal", " ", "shared");
+      appendTagged(out, "timeZoneName", startSeg.tzName, "shared");
+    } else if (hasTz) {
+      appendTagged(out, "literal", " ", "endRange");
+      appendTagged(out, "timeZoneName", endSeg.tzName, "endRange");
+    }
+  };
+
+  // Follows ECMA-402 PartitionDateTimeRangePattern with CLDR 48.0 en range collapsing.
+  const buildDateTimeRangeParts = (formatter, startMs, endMs) => {
+    const startZone = opZoneOffset(formatter._zone, startMs);
+    const endZone = opZoneOffset(formatter._zone, endMs);
+    const startSeg = buildDateTimeSegments(formatter, startMs, startZone.offset, startZone.dst);
+    const endSeg = buildDateTimeSegments(formatter, endMs, endZone.offset, endZone.dst);
+
+    if (sameParts(startSeg.parts, endSeg.parts)) {
+      return startSeg.parts.map((part) => ({
+        type: part.type,
+        value: part.value,
+        source: "shared",
+      }));
+    }
+
+    const options = formatter._formatFields;
+    const hasDate = startSeg.dateParts.length > 0;
+    const hasTime = startSeg.timeParts.length > 0;
+    const hasTz = options.timeZoneName !== undefined;
+    const out = [];
+
+    if (hasDate && hasTime && sameParts(startSeg.dateParts, endSeg.dateParts)) {
+      for (const part of startSeg.dateParts) appendTagged(out, part.type, part.value, "shared");
+      appendTagged(out, "literal", ", ", "shared");
+      appendTimeRange(out, options, formatter._fractionalSecondDigits, startSeg, endSeg);
+      return out;
+    }
+
+    if (!hasDate && hasTime) {
+      appendTimeRange(out, options, formatter._fractionalSecondDigits, startSeg, endSeg);
+      return out;
+    }
+
+    if (hasDate && !hasTime && !hasTz) {
+      const hasEra = options.era !== undefined;
+      const hasYear = options.year !== undefined;
+      const hasDay = options.day !== undefined;
+      const monthTextual =
+        options.month === "long" || options.month === "short" || options.month === "narrow";
+      const sameEra = !hasEra || startSeg.eraIndex === endSeg.eraIndex;
+      const sameYear = !hasYear || startSeg.year === endSeg.year;
+
+      if (monthTextual && sameEra && sameYear && startSeg.month === endSeg.month &&
+          hasDay && options.weekday === undefined) {
+        appendTagged(out, "month", startSeg.dateParts[0].value, "shared");
+        appendTagged(out, "literal", " ", "shared");
+        appendTagged(out, "day", startSeg.dateParts[2].value, "startRange");
+        appendTagged(out, "literal", RANGE_SEPARATOR, "shared");
+        appendTagged(out, "day", endSeg.dateParts[2].value, "endRange");
+        if (hasYear) {
+          appendTagged(out, "literal", ", ", "shared");
+          appendTagged(out, "year", startSeg.dateParts[4].value, "shared");
+        }
+        if (hasEra) {
+          appendTagged(out, "literal", " ", "shared");
+          appendTagged(out, "era", startSeg.dateParts[hasYear ? 6 : 4].value, "shared");
+        }
+        return out;
       }
-      if (this._dateStyle !== undefined || this._timeStyle !== undefined) {
-        if (this._dateStyle !== undefined) result.dateStyle = this._dateStyle;
-        if (this._timeStyle !== undefined) result.timeStyle = this._timeStyle;
-        return result;
+      if (sameEra) {
+        const tailCount = monthTextual && sameYear && hasYear
+          ? (hasEra ? 4 : 2)
+          : (hasEra ? 2 : 0);
+        if (tailCount > 0) {
+          for (const part of startSeg.dateParts.slice(0, -tailCount)) {
+            appendTagged(out, part.type, part.value, "startRange");
+          }
+          appendTagged(out, "literal", RANGE_SEPARATOR, "shared");
+          for (const part of endSeg.dateParts.slice(0, -tailCount)) {
+            appendTagged(out, part.type, part.value, "endRange");
+          }
+          for (const part of startSeg.dateParts.slice(-tailCount)) {
+            appendTagged(out, part.type, part.value, "shared");
+          }
+          return out;
+        }
       }
-      const fields = this._fields;
+    }
+
+    for (const part of startSeg.parts) appendTagged(out, part.type, part.value, "startRange");
+    appendTagged(out, "literal", RANGE_SEPARATOR, "shared");
+    for (const part of endSeg.parts) appendTagged(out, part.type, part.value, "endRange");
+    return out;
+  };
+
+  function DateTimeFormat(locales, options) {
+    if (!(this instanceof DateTimeFormat)) return new DateTimeFormat(locales, options);
+    const data = getCldr();
+    const source = options === undefined || options === null ? {} : Object(options);
+    const read = (name) => {
+      const value = source[name];
+      return value === undefined ? undefined : value;
+    };
+    const enumOption = (name) => {
+      const value = read(name);
+      if (value === undefined) return undefined;
+      const text = String(value);
+      if (!ENUM_VALUES[name].includes(text)) {
+        throw new RangeError(
+          `Value ${text} out of range for Intl.DateTimeFormat options property ${name}`,
+        );
+      }
+      return text;
+    };
+
+    const dateStyle = enumOption("dateStyle");
+    const timeStyle = enumOption("timeStyle");
+    const timeZoneName = enumOption("timeZoneName");
+    const hourCycleOption = enumOption("hourCycle");
+    const dayPeriod = enumOption("dayPeriod");
+    const rawHour12 = read("hour12");
+    const hour12 = rawHour12 === undefined ? undefined : Boolean(rawHour12);
+    let fractionalSecondDigits = read("fractionalSecondDigits");
+    if (fractionalSecondDigits !== undefined) {
+      fractionalSecondDigits = Number(fractionalSecondDigits);
+      if (!Number.isInteger(fractionalSecondDigits) ||
+          fractionalSecondDigits < 1 || fractionalSecondDigits > 3) {
+        throw new RangeError(
+          "Value out of range for Intl.DateTimeFormat options property fractionalSecondDigits",
+        );
+      }
+    }
+    const requestedTimeZone = read("timeZone");
+    const timeZone = requestedTimeZone === undefined
+      ? resolveDefaultTimeZone(data)
+      : resolveTimeZone(data, requestedTimeZone);
+
+    let fields = {};
+    let formatFields = {};
+    let hourCycle;
+    if (dateStyle !== undefined || timeStyle !== undefined) {
       for (const name of [
-        "weekday", "era", "year", "month", "day",
-        "hour", "minute", "second",
+        "weekday", "era", "year", "month", "day", "hour", "minute", "second",
+        "timeZoneName", "fractionalSecondDigits", "dayPeriod",
       ]) {
-        if (fields[name] !== undefined) result[name] = fields[name];
+        if (read(name) !== undefined) throw new TypeError("Invalid option : option");
       }
-      if (this._fractionalSecondDigits !== undefined) {
-        result.fractionalSecondDigits = this._fractionalSecondDigits;
+      if (dateStyle !== undefined) Object.assign(formatFields, DATE_STYLES[dateStyle]);
+      if (timeStyle !== undefined) {
+        Object.assign(formatFields, TIME_STYLES[timeStyle]);
+        if (hour12 !== undefined) hourCycle = hour12 ? "h12" : "h23";
+        else if (hourCycleOption !== undefined) hourCycle = hourCycleOption;
+        else hourCycle = "h12";
       }
-      if (this._formatFields.timeZoneName !== undefined) {
-        result.timeZoneName = this._formatFields.timeZoneName;
+    } else {
+      fields = {
+        weekday: enumOption("weekday"),
+        era: enumOption("era"),
+        year: enumOption("year"),
+        month: enumOption("month"),
+        day: enumOption("day"),
+        hour: enumOption("hour"),
+        minute: enumOption("minute"),
+        second: enumOption("second"),
+      };
+      const hasHour = fields.hour !== undefined;
+      if (hasHour) {
+        if (hour12 !== undefined) hourCycle = hour12 ? "h12" : "h23";
+        else if (hourCycleOption !== undefined) hourCycle = hourCycleOption;
+        else hourCycle = "h12";
+        if (hourCycle === "h23" || hourCycle === "h24") fields.hour = "2-digit";
       }
-      return result;
-    };
-    Object.defineProperty(intl, "DateTimeFormat", {
-      value: DateTimeFormat, writable: true, configurable: true,
-    });
+      if (dayPeriod !== undefined && (!hasHour || hourCycle === "h11" || hourCycle === "h12")) {
+        fields.dayPeriod = dayPeriod;
+      }
+      if (fractionalSecondDigits !== undefined && fields.second === undefined &&
+          (hasHour || fields.minute !== undefined)) {
+        fields.second = "2-digit";
+      }
+      const hasMinute = fields.minute !== undefined;
+      const hasSecond = fields.second !== undefined;
+      const pairedMinuteSecond = hasHour || (hasMinute && hasSecond);
+      if (hasMinute) fields.minute = pairedMinuteSecond ? "2-digit" : "numeric";
+      if (hasSecond) fields.second = pairedMinuteSecond ? "2-digit" : "numeric";
+      const hasDate = fields.year !== undefined || fields.month !== undefined ||
+        fields.day !== undefined;
+      const hasTime = hasHour || hasMinute || hasSecond ||
+        fractionalSecondDigits !== undefined || fields.dayPeriod !== undefined;
+      if (fields.weekday === undefined && !hasDate && !hasTime) {
+        fields.year = "numeric";
+        fields.month = "numeric";
+        fields.day = "numeric";
+      }
+      formatFields = { ...fields };
+      if (timeZoneName !== undefined) formatFields.timeZoneName = timeZoneName;
+    }
+    this._locale = resolveLocale(locales);
+    this._fields = fields;
+    this._formatFields = formatFields;
+    this._fractionalSecondDigits = dateStyle === undefined && timeStyle === undefined
+      ? fractionalSecondDigits
+      : undefined;
+    this._dateStyle = dateStyle;
+    this._timeStyle = timeStyle;
+    this._timeZone = timeZone.resolved;
+    this._zone = timeZone.zone;
+    this._hourCycle = hourCycle;
   }
+  DateTimeFormat.supportedLocalesOf = supportedLocalesOf;
+  Object.defineProperty(DateTimeFormat.prototype, "format", {
+    configurable: true,
+    enumerable: false,
+    get() {
+      if (!(this instanceof DateTimeFormat)) {
+        throw new TypeError(
+          "Method get Intl.DateTimeFormat.prototype.format called on incompatible receiver",
+        );
+      }
+      if (this._boundFormat === undefined) {
+        const formatter = this;
+        const bound = (value) => {
+          const epochMs = toEpochMs(value);
+          const { offset, dst } = opZoneOffset(formatter._zone, epochMs);
+          return buildDateTimeParts(formatter, epochMs, offset, dst)
+            .map((part) => part.value).join("");
+        };
+        Object.defineProperty(bound, "name", { value: "", configurable: true });
+        Object.defineProperty(this, "_boundFormat", {
+          value: bound, writable: true, configurable: true,
+        });
+      }
+      return this._boundFormat;
+    },
+  });
+  DateTimeFormat.prototype.formatToParts = function formatToParts(value) {
+    const epochMs = toEpochMs(value);
+    const { offset, dst } = opZoneOffset(this._zone, epochMs);
+    return buildDateTimeParts(this, epochMs, offset, dst);
+  };
+  DateTimeFormat.prototype.formatRange = function formatRange(startDate, endDate) {
+    if (!(this instanceof DateTimeFormat)) {
+      throw new TypeError(
+        "Method Intl.DateTimeFormat.prototype.formatRange called on incompatible receiver",
+      );
+    }
+    const [startMs, endMs] = parseRangeEndpoints(startDate, endDate);
+    return buildDateTimeRangeParts(this, startMs, endMs).map((part) => part.value).join("");
+  };
+  DateTimeFormat.prototype.formatRangeToParts = function formatRangeToParts(startDate, endDate) {
+    if (!(this instanceof DateTimeFormat)) {
+      throw new TypeError(
+        "Method Intl.DateTimeFormat.prototype.formatRangeToParts called on incompatible receiver",
+      );
+    }
+    const [startMs, endMs] = parseRangeEndpoints(startDate, endDate);
+    return buildDateTimeRangeParts(this, startMs, endMs);
+  };
+  DateTimeFormat.prototype.resolvedOptions = function resolvedOptions() {
+    const result = {
+      locale: this._locale || "en-US",
+      calendar: "gregory",
+      numberingSystem: "latn",
+    };
+    if (this._timeZone !== undefined) result.timeZone = this._timeZone;
+    if (this._hourCycle !== undefined) {
+      result.hourCycle = this._hourCycle;
+      result.hour12 = this._hourCycle === "h11" || this._hourCycle === "h12";
+    }
+    if (this._dateStyle !== undefined || this._timeStyle !== undefined) {
+      if (this._dateStyle !== undefined) result.dateStyle = this._dateStyle;
+      if (this._timeStyle !== undefined) result.timeStyle = this._timeStyle;
+      return result;
+    }
+    const fields = this._fields;
+    for (const name of [
+      "weekday", "era", "year", "month", "day",
+      "dayPeriod", "hour", "minute", "second",
+    ]) {
+      if (fields[name] !== undefined) result[name] = fields[name];
+    }
+    if (this._fractionalSecondDigits !== undefined) {
+      result.fractionalSecondDigits = this._fractionalSecondDigits;
+    }
+    if (this._formatFields.timeZoneName !== undefined) {
+      result.timeZoneName = this._formatFields.timeZoneName;
+    }
+    return result;
+  };
+  Object.defineProperty(intl, "DateTimeFormat", {
+    value: DateTimeFormat, writable: true, configurable: true,
+  });
 
   install("NumberFormat", class NumberFormat {
+    #format;
+
     constructor(locales, options) {
       this._locale = locales;
       this._options = options || {};
     }
-    format(value) {
-      if (this._locale === "ja-JP" && this._options.style === "currency" &&
-          this._options.currency === "JPY") {
-        return "\u00a5" +
-          String(Math.trunc(Number(value))).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    get format() {
+      if (this.#format === undefined) {
+        const formatter = this;
+        const bound = (value) => {
+          if (formatter._locale === "ja-JP" && formatter._options.style === "currency" &&
+              formatter._options.currency === "JPY") {
+            return "\u00a5" +
+              String(Math.trunc(Number(value))).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+          }
+          return String(value);
+        };
+        Object.defineProperty(bound, "name", { value: "", configurable: true });
+        this.#format = bound;
       }
-      return String(value);
+      return this.#format;
     }
     formatToParts(value) { return [{ type: "integer", value: String(value) }]; }
     resolvedOptions() { return { locale: this._locale || "en-US" }; }
@@ -740,12 +962,25 @@
     return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
   };
   install("Collator", class Collator {
+    #compare;
+
     constructor(locales, options) {
       this._locale = locales;
       this._options = options || {};
     }
-    compare(left, right) {
-      return naturalCompare(String(left), String(right), Boolean(this._options.numeric));
+    get compare() {
+      if (this.#compare === undefined) {
+        const formatter = this;
+        const bound = (left, right) =>
+          naturalCompare(
+            toStringValue(left),
+            toStringValue(right),
+            Boolean(formatter._options.numeric),
+          );
+        Object.defineProperty(bound, "name", { value: "", configurable: true });
+        this.#compare = bound;
+      }
+      return this.#compare;
     }
     resolvedOptions() {
       return {
@@ -769,12 +1004,10 @@
   const listParts = (formatter, values) => {
     const items = Array.from(values, (value) => String(value));
     const type = formatter._options.type || "conjunction";
-    const style = formatter._options.style || "long";
     const parts = [];
     for (let index = 0; index < items.length; index++) {
       if (index > 0) {
         let literal = ", ";
-        if (style === "narrow" || style === "short") literal = ", ";
         if (items.length === 2) {
           literal = type === "disjunction" ? " or " : type === "unit" ? ", " : " and ";
         } else if (index === items.length - 1) {
@@ -837,6 +1070,337 @@
     get [Symbol.toStringTag]() { return "Intl.Locale"; }
   });
 
+  const invalidLanguageTag = (tag) => {
+    throw new RangeError(`Invalid language tag: ${tag}`);
+  };
+
+  const parseLocaleTag = (input) => {
+    const tag = typeof input === "string" ? input : toStringValue(input);
+    if (tag.length === 0 || !/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(tag)) {
+      invalidLanguageTag(tag);
+    }
+    const parts = tag.split("-");
+    const language = parts[0];
+    if (!/^[A-Za-z]{2,3}$/.test(language) && !/^[A-Za-z]{5,8}$/.test(language)) {
+      invalidLanguageTag(tag);
+    }
+    const base = [language.toLowerCase()];
+    let index = 1;
+    if (index < parts.length && /^[A-Za-z]{4}$/.test(parts[index])) {
+      const script = parts[index++].toLowerCase();
+      base.push(script[0].toUpperCase() + script.slice(1));
+    }
+    if (index < parts.length &&
+        (/^[A-Za-z]{2}$/.test(parts[index]) || /^\d{3}$/.test(parts[index]))) {
+      base.push(parts[index++].toUpperCase());
+    }
+    while (index < parts.length &&
+           (/^[A-Za-z0-9]{5,8}$/.test(parts[index]) ||
+            /^\d[A-Za-z0-9]{3}$/.test(parts[index]))) {
+      base.push(parts[index++].toLowerCase());
+    }
+    const extension = [];
+    while (index < parts.length) {
+      const singleton = parts[index++];
+      if (singleton.length !== 1) invalidLanguageTag(tag);
+      const privateUse = singleton.toLowerCase() === "x";
+      const pattern = privateUse ? /^[A-Za-z0-9]{1,8}$/ : /^[A-Za-z0-9]{2,8}$/;
+      const start = extension.length;
+      extension.push(singleton.toLowerCase());
+      while (index < parts.length && parts[index].length !== 1) {
+        const segment = parts[index++];
+        if (!pattern.test(segment)) invalidLanguageTag(tag);
+        extension.push(segment.toLowerCase());
+      }
+      if (extension.length === start + 1) invalidLanguageTag(tag);
+    }
+    const baseTag = base.join("-");
+    return {
+      language: language.toLowerCase(),
+      base: baseTag,
+      full: extension.length === 0 ? baseTag : `${baseTag}-${extension.join("-")}`,
+    };
+  };
+
+  const canonicalizeLocaleList = (locales) => {
+    if (locales === undefined) return [];
+    if (typeof locales === "string") return [parseLocaleTag(locales)];
+    if (locales === null) {
+      throw new TypeError("Cannot convert undefined or null to object");
+    }
+    if (Array.isArray(locales)) {
+      const tags = [];
+      for (const entry of locales) {
+        if (typeof entry === "string") {
+          tags.push(parseLocaleTag(entry));
+        } else if (entry !== null && typeof entry === "object") {
+          tags.push(parseLocaleTag(toStringValue(entry)));
+        } else {
+          throw new TypeError("Language ID should be string or object.");
+        }
+      }
+      return tags;
+    }
+    const LocaleCtor = intl.Locale;
+    if (typeof LocaleCtor === "function" && locales instanceof LocaleCtor) {
+      return [parseLocaleTag(toStringValue(locales))];
+    }
+    return [];
+  };
+
+  const resolveDisplayNamesLocale = (locales, data) => {
+    for (const tag of canonicalizeLocaleList(locales)) {
+      const language = tag.language;
+      if (language === "und") continue;
+      const canonical = data.languageAliases[language] ?? language;
+      if (data.languages[language] !== undefined || data.languages[canonical] !== undefined) {
+        if (canonical === language) return tag.base;
+        return `${canonical}${tag.base.slice(language.length)}`;
+      }
+    }
+    return "en-US";
+  };
+
+  const parseDisplayLanguageTag = (tag) => {
+    if (!/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(tag)) {
+      throw new RangeError("invalid_argument");
+    }
+    const parts = tag.split("-");
+    const language = parts[0];
+    if (!/^[A-Za-z]{2,3}$/.test(language) && !/^[A-Za-z]{5,8}$/.test(language)) {
+      throw new RangeError("invalid_argument");
+    }
+    const parsed = {
+      language: language.toLowerCase(),
+      script: undefined,
+      region: undefined,
+      variants: [],
+    };
+    let index = 1;
+    if (index < parts.length && /^[A-Za-z]{4}$/.test(parts[index])) {
+      const script = parts[index++].toLowerCase();
+      parsed.script = script[0].toUpperCase() + script.slice(1);
+    }
+    if (index < parts.length &&
+        (/^[A-Za-z]{2}$/.test(parts[index]) || /^\d{3}$/.test(parts[index]))) {
+      parsed.region = parts[index++].toUpperCase();
+    }
+    while (index < parts.length) {
+      const variant = parts[index++];
+      if (!/^[A-Za-z0-9]{5,8}$/.test(variant) && !/^\d[A-Za-z0-9]{3}$/.test(variant)) {
+        throw new RangeError("invalid_argument");
+      }
+      parsed.variants.push(variant.toLowerCase());
+    }
+    return parsed;
+  };
+
+  const displayLanguageName = (data, parsed, style, fallback, languageDisplay) => {
+    const variantNames = [];
+    let unknownVariant = false;
+    for (const variant of parsed.variants) {
+      const name = data.variants[variant];
+      if (name === undefined) {
+        unknownVariant = true;
+        variantNames.push(variant.toUpperCase());
+      } else {
+        variantNames.push(name);
+      }
+    }
+    if (unknownVariant && fallback === "none") return undefined;
+
+    const rawLanguage = parsed.language;
+    const canonicalLanguage = data.languageAliases[rawLanguage] ?? rawLanguage;
+    const languageName = data.languages[rawLanguage] ?? data.languages[canonicalLanguage];
+    const shortName = data.languageShort[rawLanguage] ?? data.languageShort[canonicalLanguage];
+    let baseName;
+    if (rawLanguage === "und") {
+      baseName = fallback === "none" ? undefined : "root";
+    } else if (languageName === undefined) {
+      baseName = undefined;
+    } else {
+      baseName = style === "long" ? languageName : (shortName ?? languageName);
+    }
+
+    if (baseName === undefined) {
+      if (fallback === "none") return undefined;
+      const parts = [];
+      if (parsed.script !== undefined) {
+        const scriptName = data.scripts[parsed.script];
+        parts.push(scriptName === undefined
+          ? parsed.script
+          : style === "long" ? scriptName : (data.scriptShort[parsed.script] ?? scriptName));
+      }
+      if (parsed.region !== undefined) {
+        const regionName = data.regions[parsed.region];
+        parts.push(regionName === undefined
+          ? parsed.region
+          : style === "long" ? regionName : (data.regionShort[parsed.region] ?? regionName));
+      }
+      parts.push(...variantNames);
+      return parts.length === 0 ? rawLanguage : `${rawLanguage} (${parts.join(", ")})`;
+    }
+
+    const components = [];
+    if (parsed.script !== undefined) {
+      const scriptName = data.scripts[parsed.script];
+      if (scriptName === undefined) {
+        if (fallback === "none") return undefined;
+        components.push(parsed.script);
+      } else {
+        components.push(
+          style === "long" ? scriptName : (data.scriptShort[parsed.script] ?? scriptName),
+        );
+      }
+    }
+    if (parsed.region !== undefined) {
+      const regionName = data.regions[parsed.region];
+      if (regionName === undefined) {
+        if (fallback === "none") return undefined;
+        components.push(parsed.region);
+      } else {
+        components.push(
+          style === "long" ? regionName : (data.regionShort[parsed.region] ?? regionName),
+        );
+      }
+    }
+    if (parsed.script !== undefined || parsed.region !== undefined) {
+      const keyParts = [canonicalLanguage];
+      if (parsed.script !== undefined) keyParts.push(parsed.script);
+      if (parsed.region !== undefined) keyParts.push(parsed.region);
+      const key = keyParts.join("-");
+      if (languageDisplay === "dialect" && data.languageDialects[key] !== undefined) {
+        const dialect = style === "long"
+          ? data.languageDialects[key]
+          : (data.languageDialectShort[key] ?? data.languageDialects[key]);
+        return variantNames.length === 0
+          ? dialect
+          : `${dialect} (${variantNames.join(", ")})`;
+      }
+    }
+    const parts = components.concat(variantNames);
+    return parts.length === 0 ? baseName : `${baseName} (${parts.join(", ")})`;
+  };
+
+  install("DisplayNames", class DisplayNames {
+    #locale;
+    #style;
+    #type;
+    #fallback;
+    #languageDisplay;
+
+    static supportedLocalesOf(locales) {
+      const data = getDisplayNamesData();
+      return canonicalizeLocaleList(locales)
+        .filter(({ language }) =>
+          language !== "und" &&
+          (data.languages[language] !== undefined ||
+           data.languageAliases[language] !== undefined))
+        .map(({ full }) => full);
+    }
+
+    constructor(locales, options) {
+      if (options === null || typeof options !== "object" || Array.isArray(options)) {
+        throw new TypeError("invalid_argument");
+      }
+      const data = getDisplayNamesData();
+      const enumOption = (name, values, value) => {
+        const raw = options[name];
+        if (raw === undefined) return value;
+        const text = toStringValue(raw);
+        if (!values.includes(text)) {
+          throw new RangeError(
+            `Value ${text} out of range for Intl.DisplayNames options property ${name}`,
+          );
+        }
+        return text;
+      };
+      enumOption("localeMatcher", ["lookup", "best fit"], "best fit");
+      const style = enumOption("style", ["long", "short", "narrow"], "long");
+      const rawType = options.type;
+      if (rawType === undefined) throw new TypeError("invalid_argument");
+      const type = toStringValue(rawType);
+      if (!["language", "region", "script", "currency", "calendar", "dateTimeField"]
+        .includes(type)) {
+        throw new RangeError(
+          `Value ${type} out of range for Intl.DisplayNames options property type`,
+        );
+      }
+      const fallback = enumOption("fallback", ["code", "none"], "code");
+      const languageDisplay = enumOption(
+        "languageDisplay",
+        ["dialect", "standard"],
+        "dialect",
+      );
+      this.#locale = resolveDisplayNamesLocale(locales, data);
+      this.#style = style;
+      this.#type = type;
+      this.#fallback = fallback;
+      this.#languageDisplay = languageDisplay;
+    }
+
+    resolvedOptions() {
+      const result = {
+        locale: this.#locale,
+        style: this.#style,
+        type: this.#type,
+        fallback: this.#fallback,
+      };
+      if (this.#type === "language") result.languageDisplay = this.#languageDisplay;
+      return result;
+    }
+
+    get [Symbol.toStringTag]() { return "Intl.DisplayNames"; }
+
+    of(code) {
+      const data = getDisplayNamesData();
+      const text = toStringValue(code);
+      const style = this.#style;
+      const fallback = this.#fallback;
+      if (this.#type === "language") {
+        return displayLanguageName(
+          data,
+          parseDisplayLanguageTag(text),
+          style,
+          fallback,
+          this.#languageDisplay,
+        );
+      }
+      if (this.#type === "region") {
+        if (!/^(?:[A-Za-z]{2}|\d{3})$/.test(text)) {
+          throw new RangeError("invalid_argument");
+        }
+        let name = data.regions[text];
+        if (name === undefined) return fallback === "none" ? undefined : text;
+        if (style !== "long") name = data.regionShort[text] ?? name;
+        return name;
+      }
+      if (this.#type === "script") {
+        if (text === "") return fallback === "none" ? undefined : "";
+        if (!/^[A-Za-z]{4}$/.test(text)) throw new RangeError("invalid_argument");
+        let name = data.scripts[text];
+        if (name === undefined) return fallback === "none" ? undefined : text;
+        if (style !== "long") name = data.scriptShort[text] ?? name;
+        return name;
+      }
+      if (this.#type === "currency") {
+        if (!/^[A-Za-z]{3}$/.test(text)) throw new RangeError("invalid_argument");
+        const name = data.currencies[text.toUpperCase()];
+        return name === undefined ? (fallback === "none" ? undefined : text) : name;
+      }
+      if (this.#type === "calendar") {
+        if (!/^[A-Za-z0-9]{3,8}(?:-[A-Za-z0-9]{3,8})*$/.test(text)) {
+          throw new RangeError("invalid_argument");
+        }
+        const name = data.calendars[text];
+        return name === undefined ? (fallback === "none" ? undefined : text) : name;
+      }
+      const names = data.dateTimeFields[text];
+      if (names === undefined) throw new RangeError("invalid_argument");
+      return names[style === "long" ? 0 : style === "short" ? 1 : 2];
+    }
+  });
+
   install("RelativeTimeFormat", class RelativeTimeFormat {
     constructor(locales) { this._locale = locales; }
     format(value, unit) { return `${value} ${unit}`; }
@@ -872,12 +1436,10 @@
     }
   });
 
-  if (typeof intl.getCanonicalLocales !== "function") {
-    Object.defineProperty(intl, "getCanonicalLocales", {
-      value: (locales) => Array.isArray(locales) ? locales.slice() : (locales ? [locales] : []),
-      writable: true, configurable: true,
-    });
-  }
+  Object.defineProperty(intl, "getCanonicalLocales", {
+    value: (locales) => Array.isArray(locales) ? locales.slice() : (locales ? [locales] : []),
+    writable: true, configurable: true,
+  });
   Object.defineProperty(globalThis, "Intl", {
     value: intl, writable: true, configurable: true, enumerable: false,
   });

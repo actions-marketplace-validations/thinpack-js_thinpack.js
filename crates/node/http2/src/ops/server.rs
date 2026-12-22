@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::io;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -7,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use h2::Reason;
 use h2::server::Connection as ServerConnection;
-use thinpack_node_net::TakenStream;
+use thinpack_node_net::{ListenerKind, TakenStream, stream_info};
 use thinpack_ops::{JsErrorBox, OpState, op2};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -21,55 +20,6 @@ use super::{
     Http2State, Outbound, SessionCommand, Stream, http2_error, insert_session, invalid, io_error,
     new_session, next_stream_id, session_of,
 };
-
-enum ListenerKind {
-    Tcp(TcpListener),
-    #[cfg(unix)]
-    Unix(tokio::net::UnixListener),
-}
-
-impl ListenerKind {
-    async fn accept(&self) -> io::Result<TakenStream> {
-        match self {
-            Self::Tcp(listener) => {
-                let (stream, _) = listener.accept().await?;
-                let _ = stream.set_nodelay(true);
-                Ok(TakenStream::Tcp(stream))
-            }
-            #[cfg(unix)]
-            Self::Unix(listener) => {
-                let (stream, _) = listener.accept().await?;
-                Ok(TakenStream::Unix(stream))
-            }
-        }
-    }
-}
-
-fn stream_info(stream: &TakenStream) -> SessionInfo {
-    match stream {
-        TakenStream::Tcp(tcp) => SessionInfo {
-            local: tcp
-                .local_addr()
-                .map_or_default(|address| address.to_string()),
-            remote: tcp
-                .peer_addr()
-                .map_or_default(|address| address.to_string()),
-        },
-        #[cfg(unix)]
-        TakenStream::Unix(unix) => SessionInfo {
-            local: unix
-                .local_addr()
-                .ok()
-                .and_then(|address| address.as_pathname().map(|path| path.display().to_string()))
-                .unwrap_or_default(),
-            remote: unix
-                .peer_addr()
-                .ok()
-                .and_then(|address| address.as_pathname().map(|path| path.display().to_string()))
-                .unwrap_or_default(),
-        },
-    }
-}
 
 pub(super) struct Listener {
     kind: ListenerKind,
@@ -123,7 +73,7 @@ fn register_listener(
     ListenerInfo { id, local }
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[serde]
 pub(super) async fn op_http2_listen(
     state: Rc<RefCell<OpState>>,
@@ -144,7 +94,7 @@ pub(super) async fn op_http2_listen(
     ))
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 #[serde]
 pub(super) async fn op_http2_listen_secure(
     state: Rc<RefCell<OpState>>,
@@ -177,7 +127,7 @@ pub(super) async fn op_http2_listen_secure(
 }
 
 #[cfg(unix)]
-#[op2(fast)]
+#[op2]
 #[serde]
 pub(super) fn op_http2_listen_unix(
     state: &OpState,
@@ -195,7 +145,7 @@ pub(super) fn op_http2_listen_unix(
 }
 
 #[cfg(not(unix))]
-#[op2(fast)]
+#[op2]
 #[serde]
 pub(super) fn op_http2_listen_unix(
     _state: &OpState,
@@ -208,7 +158,7 @@ pub(super) fn op_http2_listen_unix(
 }
 
 #[cfg(unix)]
-#[op2(fast)]
+#[op2]
 #[serde]
 pub(super) fn op_http2_listen_secure_unix(
     state: &OpState,
@@ -232,7 +182,7 @@ pub(super) fn op_http2_listen_secure_unix(
 }
 
 #[cfg(not(unix))]
-#[op2(fast)]
+#[op2]
 #[serde]
 pub(super) fn op_http2_listen_secure_unix(
     _state: &OpState,
@@ -248,7 +198,7 @@ pub(super) fn op_http2_listen_secure_unix(
     ))
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_http2_listener_close(state: &OpState, listener_id: u32) {
     let state = state.borrow::<Arc<Http2State>>();
     let listener = state.listeners().remove(&listener_id);
@@ -258,7 +208,7 @@ pub(super) fn op_http2_listener_close(state: &OpState, listener_id: u32) {
     }
 }
 
-#[op2(fast)]
+#[op2]
 pub(super) fn op_http2_set_secure_context(
     state: &OpState,
     listener_id: u32,
@@ -283,7 +233,7 @@ pub(super) fn op_http2_set_secure_context(
     Ok(())
 }
 
-#[op2(async(lazy), fast)]
+#[op2(async(lazy))]
 pub(super) async fn op_http2_accept_session(
     state: Rc<RefCell<OpState>>,
     listener_id: u32,
@@ -301,7 +251,8 @@ pub(super) async fn op_http2_accept_session(
         }
     };
     let mut stream = accepted.map_err(io_error)?;
-    let info = stream_info(&stream);
+    let (local, remote) = stream_info(&stream);
+    let info = SessionInfo { local, remote };
     let acceptor = listener
         .acceptor
         .lock()

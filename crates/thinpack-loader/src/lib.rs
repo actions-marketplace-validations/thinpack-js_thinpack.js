@@ -151,7 +151,7 @@ pub fn commonjs_script(path: &Path, source: &str) -> Option<(String, String)> {
 }
 
 /// The diagnostic for TypeScript read from the host: packing strips types only in
-/// the payload, and the runtime links no TypeScript parser of its own.
+/// the payload, and the runtime strips host TypeScript only when `ts_strip` is linked.
 pub(crate) fn unstripped_typescript(fs: &ModuleFs, path: &Path) -> Option<String> {
     (thinpack_resolve::is_typescript(path) && !fs.is_packed(path)).then(|| {
         format!(
@@ -159,6 +159,15 @@ pub(crate) fn unstripped_typescript(fs: &ModuleFs, path: &Path) -> Option<String
             fs.js_path(path)
         )
     })
+}
+
+/// Whether `path` uses a TypeScript extension accepted by strip-only mode
+/// (`.ts`, `.mts`, `.cts`, excluding `.tsx`).
+pub(crate) fn is_strippable_typescript(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("ts" | "mts" | "cts")
+    )
 }
 
 fn strip_hashbang(source: &str) -> Cow<'_, str> {
@@ -238,8 +247,10 @@ pub fn run(runtime: &mut thinpack_core::Runtime) -> Result<(), thinpack_core::Er
 mod tests {
     #[cfg(feature = "esm-hooks")]
     mod hooks;
+    mod import_meta;
     mod require_cache;
     mod require_esm;
+    mod ts_strip;
 
     use super::commonjs_script;
     use std::path::Path;

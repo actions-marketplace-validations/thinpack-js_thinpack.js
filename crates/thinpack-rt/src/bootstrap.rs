@@ -17,6 +17,10 @@ pub(crate) fn init() -> Extension {
             thinpack_js::js!("bootstrap/abort_controller.js"),
         ),
         ExtensionFileSource::new_compressed(
+            "node:thinpack/internal/locks",
+            thinpack_js::js!("bootstrap/locks.js"),
+        ),
+        ExtensionFileSource::new_compressed(
             "node:thinpack/internal/intl_fallback",
             thinpack_js::js!("bootstrap/intl_fallback.js"),
         ),
@@ -24,13 +28,21 @@ pub(crate) fn init() -> Extension {
             "node:thinpack/internal/intl_cldr",
             thinpack_js::js!("bootstrap/intl_cldr.js"),
         ),
+        ExtensionFileSource::new_compressed(
+            "node:thinpack/internal/intl_display_names",
+            thinpack_js::js!("bootstrap/intl_display_names.js"),
+        ),
     ];
 
-    Extension {
+    let mut extension = Extension {
         name: "thinpack_bootstrap",
         js_files: Cow::Borrowed(JS),
         lazy_loaded_js_files: Cow::Borrowed(LAZY),
         ops: Cow::Borrowed(crate::intl::OPS),
         ..Default::default()
+    };
+    for &op in crate::navigator::OPS {
+        extension.ops.to_mut().push(op);
     }
+    extension
 }
