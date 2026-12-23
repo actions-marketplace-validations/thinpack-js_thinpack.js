@@ -11,11 +11,18 @@
     return options?.level ?? constants.Z_DEFAULT_COMPRESSION;
   };
 
-  const toBuffer = (data) => {
-    if (typeof data === "string") return Buffer.from(data);
-    if (ArrayBuffer.isView(data)) {
-      return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  const isSharedBuffer = (buffer) =>
+    typeof SharedArrayBuffer === "function" && buffer instanceof SharedArrayBuffer;
+
+  const toNativeBytes = (data) => {
+    if (data instanceof Uint8Array && !isSharedBuffer(data.buffer)) {
+      return data;
     }
+    if (ArrayBuffer.isView(data)) {
+      const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      return isSharedBuffer(bytes.buffer) ? bytes.slice() : bytes;
+    }
+    if (isSharedBuffer(data)) return new Uint8Array(data).slice();
     return Buffer.from(data);
   };
 
@@ -205,7 +212,7 @@
         const id = this.#ensureStream();
         promise = ops.op_zlib_stream_write_async(
           id,
-          Buffer.from(chunk),
+          toNativeBytes(chunk),
           flushFlag,
         );
       } catch (error) {
@@ -283,9 +290,7 @@
       const id = this.#ensureStream();
       const data = chunk === undefined
         ? Buffer.alloc(0)
-        : Buffer.isBuffer(chunk)
-          ? chunk
-          : Buffer.from(chunk);
+        : toNativeBytes(chunk);
       const config = flushConfig(this.#format);
       const effectiveFlush = flushFlag === undefined ? this.#finishFlushFlag : flushFlag;
       const shouldFinish = flushFlag === undefined || effectiveFlush === config.defaultFinishFlush;
@@ -398,7 +403,7 @@
   }
 
   const sync = (format, data, options) => {
-    const input = toBuffer(data);
+    const input = toNativeBytes(data);
     const config = flushConfig(format);
     const flush = validateFlushFlag(
       "flush",
@@ -438,6 +443,9 @@
       callback = options;
       options = {};
     }
+    if (typeof callback !== "function") {
+      throw new TypeError("The \"callback\" argument must be of type function");
+    }
     const config = flushConfig(format);
     const flush = validateFlushFlag(
       "flush",
@@ -453,11 +461,24 @@
       config.max,
       config.defaultFinishFlush,
     );
-    const run = async () => {
-      const input = toBuffer(data);
-      if (flush === config.defaultFlush && finishFlush === config.defaultFinishFlush) {
-        return ops.op_zlib_transform_async(format, input, ...parameters(format, options));
+    if (flush === config.defaultFlush && finishFlush === config.defaultFinishFlush) {
+      const input = toNativeBytes(data);
+      let promise;
+      try {
+        promise = ops.op_zlib_transform_async(
+          format,
+          input,
+          ...parameters(format, options),
+        );
+      } catch (error) {
+        queueMicrotask(() => callback(opError(error)));
+        return;
       }
+      complete(promise, callback);
+      return;
+    }
+    const run = async () => {
+      const input = toNativeBytes(data);
       const id = ops.op_zlib_stream_create(format, ...parameters(format, options));
       try {
         const head = wrap(await ops.op_zlib_stream_write_async(id, input, flush));
@@ -472,7 +493,7 @@
 
   const stream = (Ctor) => (options) => new Ctor(options);
 
-  const crc32 = (data, value = 0) => ops.op_zlib_crc32(toBuffer(data), Number(value) >>> 0);
+  const crc32 = (data, value = 0) => ops.op_zlib_crc32(toNativeBytes(data), Number(value) >>> 0);
 
   module.exports = {
     constants,

@@ -609,13 +609,17 @@ function tryReadSyncWithUserBuffer(fd, isUserFd, buffer, byteLengthName) {
  *   }} [options]
  * @returns {string | Buffer}
  */
+const kDefaultReadFileOptions = Object.freeze({ flag: 'r' });
+const kDefaultBigIntOptions = Object.freeze({ __proto__: null, bigint: false });
+const kDefaultStatSyncOptions = Object.freeze({ __proto__: null, bigint: false, throwIfNoEntry: true });
+
 function readFileSync(path, options) {
   const h = vfsState.handlers;
   if (h !== null) {
     const result = h.readFileSync(path, options);
     if (result !== undefined) return result;
   }
-  options = getOptions(options, { flag: 'r' });
+  options = getOptions(options, kDefaultReadFileOptions);
   validateReadFileBufferOptions(options);
   const hasUserBuffer = options.buffer !== undefined;
 
@@ -2012,14 +2016,14 @@ function fstat(fd, options = { __proto__: null, bigint: false }, callback) {
  *   ) => any} callback
  * @returns {void}
  */
-function lstat(path, options = { __proto__: null, bigint: false }, callback) {
+function lstat(path, options = kDefaultBigIntOptions, callback) {
   if (typeof options === 'function') {
     callback = options;
     options = kEmptyObject;
   } else if (options === null || typeof options !== 'object') {
     options = kEmptyObject;
   } else {
-    options = getOptions(options, { bigint: false });
+    options = getOptions(options, kDefaultBigIntOptions);
   }
 
   const h = vfsState.handlers;
@@ -2052,14 +2056,14 @@ function lstat(path, options = { __proto__: null, bigint: false }, callback) {
  *   ) => any} callback
  * @returns {void}
  */
-function stat(path, options = { __proto__: null, bigint: false, throwIfNoEntry: true }, callback) {
+function stat(path, options = kDefaultBigIntOptions, callback) {
   if (typeof options === 'function') {
     callback = options;
     options = kEmptyObject;
   } else if (options === null || typeof options !== 'object') {
     options = kEmptyObject;
   } else {
-    options = getOptions(options, { bigint: false });
+    options = getOptions(options, kDefaultBigIntOptions);
   }
 
   const h = vfsState.handlers;
@@ -2076,7 +2080,7 @@ function stat(path, options = { __proto__: null, bigint: false, throwIfNoEntry: 
   binding.stat(path, options.bigint, req, options.throwIfNoEntry);
 }
 
-function statfs(path, options = { __proto__: null, bigint: false }, callback) {
+function statfs(path, options = kDefaultBigIntOptions, callback) {
   if (typeof options === 'function') {
     callback = options;
     options = kEmptyObject;
@@ -2117,7 +2121,7 @@ function statfs(path, options = { __proto__: null, bigint: false }, callback) {
  * @param {{ bigint?: boolean; }} [options]
  * @returns {Stats | undefined}
  */
-function fstatSync(fd, options = { __proto__: null, bigint: false }) {
+function fstatSync(fd, options = kDefaultBigIntOptions) {
   const h = vfsState.handlers;
   if (h !== null) {
     const result = h.fstatSync(fd);
@@ -2140,7 +2144,7 @@ function fstatSync(fd, options = { __proto__: null, bigint: false }) {
  *   }} [options]
  * @returns {Stats | undefined}
  */
-function lstatSync(path, options = { __proto__: null, bigint: false, throwIfNoEntry: true }) {
+function lstatSync(path, options = kDefaultStatSyncOptions) {
   const h = vfsState.handlers;
   if (h !== null) {
     try {
@@ -2180,7 +2184,7 @@ function lstatSync(path, options = { __proto__: null, bigint: false, throwIfNoEn
  *   }} [options]
  * @returns {Stats}
  */
-function statSync(path, options = { __proto__: null, bigint: false, throwIfNoEntry: true }) {
+function statSync(path, options = kDefaultStatSyncOptions) {
   const h = vfsState.handlers;
   if (h !== null) {
     try {
@@ -2203,7 +2207,7 @@ function statSync(path, options = { __proto__: null, bigint: false, throwIfNoEnt
   return getStatsFromBinding(stats);
 }
 
-function statfsSync(path, options = { __proto__: null, bigint: false }) {
+function statfsSync(path, options = kDefaultBigIntOptions) {
   const h = vfsState.handlers;
   if (h !== null) {
     const result = h.statfsSync(path, options);

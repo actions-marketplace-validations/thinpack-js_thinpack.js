@@ -28,7 +28,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.6"
+version = "0.8.8"
 edition = "2024"
 license = "MIT"
 
@@ -164,10 +164,43 @@ opt-level = 3
 [profile.release.package.oxc_semantic]
 opt-level = 3
 
+[profile.release.package.oxc_allocator]
+opt-level = 3
+
+[profile.release.package.oxc_ast]
+opt-level = 3
+
+[profile.release.package.oxc_ast_visit]
+opt-level = 3
+
+[profile.release.package.oxc_span]
+opt-level = 3
+
+[profile.release.package.oxc_str]
+opt-level = 3
+
+[profile.release.package.aho-corasick]
+opt-level = 3
+
+[profile.release.package.glob]
+opt-level = 3
+
+[profile.release.package.rayon]
+opt-level = 3
+
+[profile.release.package.thinpack-link]
+opt-level = 3
+
 [profile.release.package.swc_ecma_parser]
 opt-level = 3
 
 [profile.release.package.swc_ts_fast_strip]
+opt-level = 3
+
+# `rquickjs-sys` does not call `cc::Build::opt_level(3)` like `v8x` did; without
+# this override it inherits `opt-level = "z"` and compiles QuickJS with `-Oz` on
+# Clang. Linux release scripts still pass `-Os` in `CFLAGS`.
+[profile.release.package.rquickjs-sys]
 opt-level = 3
 
 [profile.release.build-override]
