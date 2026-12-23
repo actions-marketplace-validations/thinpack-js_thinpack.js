@@ -11,12 +11,12 @@ use rustc_hash::{FxBuildHasher, FxHashSet};
 use crate::dispatch::{DispatchError, dispatch_with_origin};
 use crate::dispatch::{InstalledOp, OpDispatcher};
 use crate::error::{CoreError, JsError};
-use crate::extension::{DirectOpOutput, Extension, OpDecl};
+use crate::extension::{Extension, OpDecl};
 use crate::loader::ModuleLoader;
 use crate::module::{ModuleId, ModuleRegistry, ModuleStatus, Registration};
 use crate::op_state::OpState;
 use crate::qjs_backend::RQuickJsRuntime;
-use crate::state::{CoreState, SettledOp, SettledValue};
+use crate::state::CoreState;
 use crate::value::{OpId, OpValue, PromiseId};
 
 /// Result of invoking an op from the engine-facing binding.
@@ -480,8 +480,7 @@ impl RuntimeCore {
                 timer: sleep.as_pin_mut(),
             };
             match wait.await {
-                LoopWait::Settled(promise_id, value) => {
-                    self.state.borrow_mut().queue_settlement(promise_id, value);
+                LoopWait::Settled => {
                     self.flush_settlements()?;
                     self.drain_jobs()?;
                     return Ok(Turn::Work);
@@ -518,57 +517,10 @@ impl RuntimeCore {
         Ok(ran)
     }
 
-    fn flush_direct_settlement(
-        &self,
-        promise_id: PromiseId,
-        output: Result<DirectOpOutput, JsError>,
-        host: bool,
-    ) -> Result<(), CoreError> {
-        if host {
-            let result = self.runtime.resolve_direct_host_output(output);
-            self.state
-                .borrow_mut()
-                .host_results
-                .insert(promise_id, result);
-        } else {
-            self.runtime
-                .resolve_direct_promise(promise_id, output)
-                .map_err(CoreError::Backend)?;
-        }
-        Ok(())
-    }
-
     fn flush_settlements(&self) -> Result<(), CoreError> {
-        loop {
-            let Some(SettledOp {
-                promise_id,
-                value,
-                host,
-            }) = self.state.borrow_mut().queued_settlements.pop_front()
-            else {
-                break;
-            };
-            #[cfg(test)]
-            match value {
-                SettledValue::Value(OpValue::Error(error)) => self
-                    .runtime
-                    .reject_promise(promise_id, &error)
-                    .map_err(CoreError::Backend)?,
-                SettledValue::Value(value) => self
-                    .runtime
-                    .resolve_promise(promise_id, value)
-                    .map_err(CoreError::Backend)?,
-                SettledValue::Direct(output) => {
-                    self.flush_direct_settlement(promise_id, output, host)?;
-                }
-            }
-            #[cfg(not(test))]
-            {
-                let SettledValue::Direct(output) = value;
-                self.flush_direct_settlement(promise_id, output, host)?;
-            }
-        }
-        Ok(())
+        self.runtime
+            .flush_settlements(&self.state)
+            .map_err(CoreError::Backend)
     }
 
     fn finish_backend_call<T>(&self, result: Result<T, CoreError>) -> Result<T, CoreError> {
@@ -590,7 +542,7 @@ impl RuntimeCore {
 }
 
 enum LoopWait {
-    Settled(PromiseId, SettledValue),
+    Settled,
     Timer,
     NoWork,
 }
@@ -606,13 +558,10 @@ impl Future for WaitForEvent<'_> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<LoopWait> {
         let this = self.get_mut();
         if let Some(state) = this.next_op.take() {
-            let polled = state.borrow_mut().poll_pending_ops(cx);
-            match polled {
-                Poll::Ready(Some((promise_id, value))) => {
-                    return Poll::Ready(LoopWait::Settled(promise_id, value));
-                }
+            match state.borrow_mut().poll_pending_ops(cx) {
+                Poll::Ready(true) => return Poll::Ready(LoopWait::Settled),
                 Poll::Pending => this.next_op = Some(state),
-                Poll::Ready(None) => {}
+                Poll::Ready(false) => {}
             }
         }
         if this

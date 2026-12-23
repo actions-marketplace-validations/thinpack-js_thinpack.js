@@ -182,18 +182,58 @@ pub(super) async fn op_net_read(
     Ok(buffer[..read].to_vec())
 }
 
-#[op2(async(lazy))]
+macro_rules! try_write_prefix {
+    ($stream:expr, $data:expr) => {{
+        let mut offset = 0;
+        while offset < $data.len() {
+            match $stream.try_write(&$data[offset..]) {
+                Ok(0) => return Err(io_error(io::ErrorKind::WriteZero.into())),
+                Ok(written) => offset += written,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(io_error(error)),
+            }
+        }
+        offset
+    }};
+}
+
+fn try_write_connection(connection: &Connection, data: &[u8]) -> Result<usize, JsErrorBox> {
+    Ok(match &connection.stream {
+        Transport::Tcp(stream) => try_write_prefix!(stream, data),
+        #[cfg(unix)]
+        Transport::Stream(stream) => try_write_prefix!(stream, data),
+        Transport::Pipe(_) => 0,
+    })
+}
+
+#[op2]
+pub(super) fn op_net_try_write(
+    state: &OpState,
+    id: u32,
+    #[buffer] data: &[u8],
+) -> Result<u32, JsErrorBox> {
+    let state = state.borrow::<Rc<NetState>>();
+    let connection = connection_of(state, id)?;
+    let written = try_write_connection(&connection, data)?;
+    Ok(u32::try_from(written).unwrap_or(u32::MAX))
+}
+
+#[op2(async)]
 pub(super) async fn op_net_write(
     state: Rc<RefCell<OpState>>,
     id: u32,
     #[buffer(copy)] data: Vec<u8>,
 ) -> Result<u32, JsErrorBox> {
     let state = Rc::clone(state.borrow().borrow::<Rc<NetState>>());
-    connection_of(&state, id)?
-        .stream
-        .write_all(&data)
-        .await
-        .map_err(io_error)?;
+    let connection = connection_of(&state, id)?;
+    let offset = try_write_connection(&connection, &data)?;
+    if offset < data.len() {
+        connection
+            .stream
+            .write_all(&data[offset..])
+            .await
+            .map_err(io_error)?;
+    }
     Ok(u32::try_from(data.len()).unwrap_or(u32::MAX))
 }
 

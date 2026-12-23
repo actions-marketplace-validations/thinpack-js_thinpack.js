@@ -5179,45 +5179,20 @@ var require_body = __commonJS({
         stream.cancel("Response object has been garbage collected").catch(noop);
       }
     });
+    function createInMemoryByteStream(bytes) {
+      return new ReadableStream({
+        start(controller) {
+          if (bytes !== null && bytes.byteLength > 0) {
+            controller.enqueue(bytes);
+          }
+          controller.close();
+        },
+        type: "bytes"
+      });
+    }
+    __name(createInMemoryByteStream, "createInMemoryByteStream");
     function extractBody(object, keepalive = false) {
       let stream = null;
-      if (webidl.is.ReadableStream(object)) {
-        stream = object;
-      } else if (webidl.is.Blob(object)) {
-        stream = object.stream();
-      } else {
-        stream = new ReadableStream({
-          start() {
-          },
-          async pull(controller) {
-            const result = action();
-            const iterator = result?.[Symbol.asyncIterator]?.();
-            if (iterator == null) {
-              if (result?.length && !isErrored(stream)) {
-                controller.enqueue(typeof result === "string" ? utf8Encoder().encode(result) : new Uint8Array(result));
-              }
-              queueMicrotask(() => readableStreamClose(controller));
-              return;
-            }
-            while (true) {
-              const { value, done } = await iterator.next();
-              if (done) {
-                queueMicrotask(() => readableStreamClose(controller));
-                return;
-              }
-              if (value.length && !isErrored(stream)) {
-                controller.enqueue(new Uint8Array(value));
-                return;
-              }
-            }
-          },
-          cancel(reason) {
-            return action()[Symbol.asyncIterator]?.().return(reason);
-          },
-          type: "bytes"
-        });
-      }
-      assert(webidl.is.ReadableStream(stream));
       let action = null;
       let source = null;
       let length = null;
@@ -5225,11 +5200,19 @@ var require_body = __commonJS({
       if (typeof object === "string") {
         source = object;
         type = "text/plain;charset=UTF-8";
+        const encodedBytes = source.length > 0 ? utf8Encoder().encode(source) : null;
+        length = encodedBytes !== null ? encodedBytes.byteLength : 0;
+        stream = createInMemoryByteStream(encodedBytes);
       } else if (webidl.is.URLSearchParams(object)) {
         source = object.toString();
         type = "application/x-www-form-urlencoded;charset=UTF-8";
+        const encodedBytes = source.length > 0 ? utf8Encoder().encode(source) : null;
+        length = encodedBytes !== null ? encodedBytes.byteLength : 0;
+        stream = createInMemoryByteStream(encodedBytes);
       } else if (webidl.is.BufferSource(object)) {
         source = webidl.util.getCopyOfBytesHeldByBufferSource(object);
+        length = source.byteLength;
+        stream = createInMemoryByteStream(length > 0 ? new Uint8Array(source) : null);
       } else if (webidl.is.FormData(object)) {
         const boundary = getFormDataBoundary(object);
         const prefix = `--${boundary}\r
@@ -5281,6 +5264,7 @@ Content-Type: ${value.type || "application/octet-stream"}\r
         action = /* @__PURE__ */ __name(() => parts, "action");
         type = `multipart/form-data; boundary=${boundary}`;
       } else if (webidl.is.Blob(object)) {
+        stream = object.stream();
         source = object;
         length = object.size;
         if (object.type) {
@@ -5324,11 +5308,42 @@ Content-Type: ${value.type || "application/octet-stream"}\r
             }
           }, { highWaterMark: 0 });
         }
+      } else if (webidl.is.ReadableStream(object)) {
+        stream = object;
       }
-      if (typeof source === "string" || isUint8Array(source)) {
-        action = /* @__PURE__ */ __name(() => source, "action");
-        length = typeof source === "string" ? utf8Encoder().encode(source).byteLength : source.length;
+      if (stream === null) {
+        stream = new ReadableStream({
+          start() {
+          },
+          async pull(controller) {
+            const result = action();
+            const iterator = result?.[Symbol.asyncIterator]?.();
+            if (iterator == null) {
+              if (result?.length && !isErrored(stream)) {
+                controller.enqueue(typeof result === "string" ? utf8Encoder().encode(result) : new Uint8Array(result));
+              }
+              queueMicrotask(() => readableStreamClose(controller));
+              return;
+            }
+            while (true) {
+              const { value, done } = await iterator.next();
+              if (done) {
+                queueMicrotask(() => readableStreamClose(controller));
+                return;
+              }
+              if (value.length && !isErrored(stream)) {
+                controller.enqueue(new Uint8Array(value));
+                return;
+              }
+            }
+          },
+          cancel(reason) {
+            return action()[Symbol.asyncIterator]?.().return(reason);
+          },
+          type: "bytes"
+        });
       }
+      assert(webidl.is.ReadableStream(stream));
       const body = { stream, source, length };
       return [body, type];
     }
@@ -5485,7 +5500,9 @@ Content-Type: ${value.type || "application/octet-stream"}\r
       cloneBody,
       mixinBody,
       streamRegistry,
-      bodyUnusable
+      bodyUnusable,
+      utf8Encoder,
+      createInMemoryByteStream
     };
   }
 });
@@ -6943,7 +6960,15 @@ var require_response = __commonJS({
   "lib/web/fetch/response.js"(exports2, module2) {
     "use strict";
     var { Headers, HeadersList, fill, getHeadersGuard, setHeadersGuard, setHeadersList } = require_headers();
-    var { extractBody, cloneBody, mixinBody, streamRegistry, bodyUnusable } = require_body();
+    var {
+      extractBody,
+      cloneBody,
+      mixinBody,
+      streamRegistry,
+      bodyUnusable,
+      utf8Encoder,
+      createInMemoryByteStream
+    } = require_body();
     var util = require_util();
     var { kEnumerableProperty } = util;
     var {
@@ -6982,12 +7007,16 @@ var require_response = __commonJS({
       static json(data, init = void 0) {
         webidl.argumentLengthCheck(arguments, 1, "Response.json");
         init = webidl.converters.ResponseInit(init);
-        const bytes = new TextEncoder("utf-8").encode(
+        const bytes = utf8Encoder().encode(
           serializeJavascriptValueToJSONString(data)
         );
-        const body = extractBody(bytes);
+        const body = {
+          stream: createInMemoryByteStream(bytes),
+          source: null,
+          length: bytes.byteLength
+        };
         const responseObject = fromInnerResponse(makeResponse({}), "response");
-        initializeResponse(responseObject, init, { body: body[0], type: "application/json" });
+        initializeResponse(responseObject, init, { body, type: "application/json" });
         return responseObject;
       }
       // Creates a redirect Response that redirects to url with status status.

@@ -405,7 +405,9 @@
     const copy = {};
     state.seen.set(value, copy);
     for (const key of objectKeys(value)) {
-      defineOwn(copy, key, cloneForSerialize(value[key], state));
+      const cloned = cloneForSerialize(value[key], state);
+      if (key === "__proto__") defineOwn(copy, key, cloned);
+      else copy[key] = cloned;
     }
     return copy;
   };
@@ -578,7 +580,9 @@
     const copy = {};
     state.memo.set(value, copy);
     for (const key of objectKeys(value)) {
-      defineOwn(copy, key, resolveDeserialized(value[key], state));
+      const resolved = resolveDeserialized(value[key], state);
+      if (key === "__proto__") defineOwn(copy, key, resolved);
+      else copy[key] = resolved;
     }
     return copy;
   };
@@ -649,12 +653,14 @@
           "could not deserialize value: invalid structured clone payload",
         );
       }
-      validateDecoded(
-        decoded,
-        new SetCtor(),
-        pinId,
-        parsed.forStorage,
-      );
+      if (pinId !== 0) {
+        validateDecoded(
+          decoded,
+          new SetCtor(),
+          pinId,
+          parsed.forStorage,
+        );
+      }
       if (decoded.placeholders.length === 0) {
         return decoded.root;
       }
@@ -798,22 +804,9 @@
     };
   }
 
-  const normalizePromiseError = (error) => {
-    if (error !== null && typeof error === "object") {
-      const message = error.message;
-      if (typeof message === "string" &&
-          message.startsWith("Could not find export '")) {
-        engineCore.normalizeModuleLinkError(error);
-      }
-    }
-    return error;
-  };
-  const wrapPromiseHandler = (handler, context, rejection) => {
+  const wrapPromiseHandler = (handler, context) => {
     if (typeof handler !== "function") return handler;
     return function () {
-      if (rejection && arguments.length > 0) {
-        arguments[0] = normalizePromiseError(arguments[0]);
-      }
       const previous = asyncContext;
       asyncContext = context;
       try {
@@ -823,34 +816,17 @@
       }
     };
   };
-  const rejectionWrappers = new WeakMapCtor();
-  const wrapRejectionHandler = (handler) => {
-    let wrapped = rejectionWrappers.get(handler);
-    if (wrapped === undefined) {
-      wrapped = function () {
-        if (arguments.length > 0) {
-          arguments[0] = normalizePromiseError(arguments[0]);
-        }
-        return reflectApply(handler, this, arguments);
-      };
-      rejectionWrappers.set(handler, wrapped);
-    }
-    return wrapped;
-  };
   hidden(core, "rawPromiseThen", (promise, onFulfilled, onRejected) =>
     rawPromiseThen.call(promise, onFulfilled, onRejected));
   PromiseCtor.prototype.then = function (onFulfilled, onRejected) {
     const context = asyncContext;
     if (context === undefined) {
-      if (typeof onRejected === "function") {
-        onRejected = wrapRejectionHandler(onRejected);
-      }
       return rawPromiseThen.call(this, onFulfilled, onRejected);
     }
     return rawPromiseThen.call(
       this,
-      wrapPromiseHandler(onFulfilled, context, false),
-      wrapPromiseHandler(onRejected, context, true),
+      wrapPromiseHandler(onFulfilled, context),
+      wrapPromiseHandler(onRejected, context),
     );
   };
 
