@@ -17,6 +17,8 @@
 
 use std::borrow::Cow;
 
+use thinpack_engine::js_lexer::{Lexer, TokenKind};
+
 const MIN_SOURCE_BYTES: usize = 64 * 1024;
 // QuickJS stores lexical-scope operands in 16 bits (65,535 scopes). Keep a
 // small margin below that limit for the scanner's conservative count.
@@ -67,29 +69,8 @@ fn rewrite_unicode_sets_regexes(source: &str) -> Option<String> {
     if !may_have_unicode_set_regex(source) {
         return None;
     }
-    let mut lexer = Lexer::new(source);
     let mut edits = Vec::new();
-    while let Some(token) = lexer.next_token() {
-        if token.kind != TokenKind::Regex {
-            continue;
-        }
-        let literal = &source[token.start..token.end];
-        let Some(slash) = literal.rfind('/') else {
-            continue;
-        };
-        if slash == 0 {
-            continue;
-        }
-        let flags = &literal[slash + 1..];
-        if !flags.contains('v') {
-            continue;
-        }
-        let pattern = &literal[1..slash];
-        let Some(rewritten) = rewrite_unicode_sets_pattern(pattern) else {
-            continue;
-        };
-        edits.push((token.start + 1, token.start + slash, rewritten));
-    }
+    collect_unicode_set_regex_edits(Lexer::new(source), 0, &mut edits);
     if edits.is_empty() {
         return None;
     }
@@ -102,6 +83,111 @@ fn rewrite_unicode_sets_regexes(source: &str) -> Option<String> {
     }
     output.push_str(&source[cursor..]);
     Some(output)
+}
+
+fn collect_unicode_set_regex_edits(
+    mut lexer: Lexer<'_>,
+    base_offset: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let source = lexer.source();
+    while let Some(token) = lexer.next_token() {
+        match token.kind {
+            TokenKind::Regex => {
+                collect_regex_edit(
+                    &source[token.start..token.end],
+                    base_offset + token.start,
+                    edits,
+                );
+            }
+            TokenKind::Template => {
+                collect_template_regex_edits(
+                    &source[token.start..token.end],
+                    base_offset + token.start,
+                    edits,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_regex_edit(literal: &str, abs_start: usize, edits: &mut Vec<(usize, usize, String)>) {
+    let Some(slash) = literal.rfind('/') else {
+        return;
+    };
+    if slash == 0 {
+        return;
+    }
+    let flags = &literal[slash + 1..];
+    if !flags.contains('v') {
+        return;
+    }
+    let pattern = &literal[1..slash];
+    let Some(rewritten) = rewrite_unicode_sets_pattern(pattern) else {
+        return;
+    };
+    edits.push((abs_start + 1, abs_start + slash, rewritten));
+}
+
+fn collect_template_regex_edits(
+    template: &str,
+    base_offset: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let bytes = template.as_bytes();
+    let mut pos = 1;
+    while pos < bytes.len() {
+        let Some(offset) = memchr::memchr3(b'`', b'\\', b'$', &bytes[pos..]) else {
+            return;
+        };
+        let byte = bytes[pos + offset];
+        pos += offset + 1;
+        match byte {
+            b'\\' => {
+                let Some(ch) = template[pos..].chars().next() else {
+                    return;
+                };
+                pos += ch.len_utf8();
+            }
+            b'`' => return,
+            b'$' if bytes.get(pos) == Some(&b'{') => {
+                pos += 1;
+                let expr_offset = base_offset + pos;
+                let mut inner = Lexer::nested(&template[pos..]);
+                let mut depth = 1usize;
+                while depth > 0 {
+                    let Some(token) = inner.next_token() else {
+                        return;
+                    };
+                    match token.kind {
+                        TokenKind::Punct => match &inner.source()[token.start..token.end] {
+                            "{" => depth += 1,
+                            "}" => depth -= 1,
+                            _ => {}
+                        },
+                        TokenKind::Regex => {
+                            collect_regex_edit(
+                                &inner.source()[token.start..token.end],
+                                expr_offset + token.start,
+                                edits,
+                            );
+                        }
+                        TokenKind::Template => {
+                            collect_template_regex_edits(
+                                &inner.source()[token.start..token.end],
+                                expr_offset + token.start,
+                                edits,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                pos += inner.pos();
+            }
+            _ => {}
+        }
+    }
 }
 
 fn may_have_unicode_set_regex(source: &str) -> bool {
@@ -118,7 +204,7 @@ fn may_have_unicode_set_regex(source: &str) -> bool {
             saw_v |= bytes[index] == b'v';
             index += 1;
         }
-        if saw_v && (index == bytes.len() || !is_identifier_continue(bytes[index])) {
+        if saw_v && (index == bytes.len() || !is_word_byte(bytes[index])) {
             return true;
         }
         search_from = slash + 1;
@@ -130,7 +216,7 @@ const fn is_regex_flag(byte: u8) -> bool {
     matches!(byte, b'd' | b'g' | b'i' | b'm' | b's' | b'u' | b'v' | b'y')
 }
 
-const fn is_identifier_continue(byte: u8) -> bool {
+const fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
 }
 
@@ -290,322 +376,6 @@ fn may_exceed_scope_limit(source: &str, scope_limit: u32) -> bool {
         index += 1;
     }
     false
-}
-
-const fn is_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TokenKind {
-    Word,
-    Number,
-    String,
-    Regex,
-    Template,
-    Punct,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Token {
-    start: usize,
-    end: usize,
-    kind: TokenKind,
-}
-
-struct Lexer<'a> {
-    source: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-    regex_allowed: bool,
-    pending_control_paren: bool,
-    control_parens: Vec<bool>,
-    prev_was_dot: bool,
-}
-
-impl<'a> Lexer<'a> {
-    fn new(source: &'a str) -> Self {
-        let mut lexer = Self::nested(source);
-        if lexer.bytes.starts_with(b"#!") {
-            lexer.skip_line();
-        }
-        lexer
-    }
-
-    const fn nested(source: &'a str) -> Self {
-        Self {
-            source,
-            bytes: source.as_bytes(),
-            pos: 0,
-            regex_allowed: true,
-            pending_control_paren: false,
-            control_parens: Vec::new(),
-            prev_was_dot: false,
-        }
-    }
-
-    fn next_token(&mut self) -> Option<Token> {
-        self.skip_trivia();
-        if self.pos >= self.bytes.len() {
-            return None;
-        }
-        let start = self.pos;
-        let byte = self.bytes[self.pos];
-        let (end, kind) = match byte {
-            b'\'' | b'"' => {
-                self.scan_string(byte);
-                (self.pos, TokenKind::String)
-            }
-            b'`' => {
-                self.pos += 1;
-                self.scan_template();
-                (self.pos, TokenKind::Template)
-            }
-            b'0'..=b'9' => {
-                self.scan_number();
-                (self.pos, TokenKind::Number)
-            }
-            b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'$' | 0x80..=0xff => {
-                self.scan_word();
-                (self.pos, TokenKind::Word)
-            }
-            b'/' if self.regex_allowed && self.scan_regex() => (self.pos, TokenKind::Regex),
-            _ => self.scan_punct(start),
-        };
-        self.finish_token(kind, start, end);
-        Some(Token { start, end, kind })
-    }
-
-    fn skip_trivia(&mut self) {
-        while self.pos < self.bytes.len() {
-            let byte = self.bytes[self.pos];
-            if matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) {
-                self.pos += 1;
-                continue;
-            }
-            if self.bytes[self.pos..].starts_with(b"//") {
-                self.skip_line();
-                continue;
-            }
-            if self.bytes[self.pos..].starts_with(b"/*") {
-                self.skip_block_comment();
-                continue;
-            }
-            break;
-        }
-    }
-
-    fn skip_line(&mut self) {
-        match memchr::memchr(b'\n', &self.bytes[self.pos..]) {
-            Some(offset) => self.pos += offset,
-            None => self.pos = self.bytes.len(),
-        }
-    }
-
-    fn skip_block_comment(&mut self) {
-        self.pos += 2;
-        while let Some(offset) = memchr::memchr(b'*', &self.bytes[self.pos..]) {
-            self.pos += offset + 1;
-            if self.bytes.get(self.pos) == Some(&b'/') {
-                self.pos += 1;
-                return;
-            }
-        }
-        self.pos = self.bytes.len();
-    }
-
-    fn skip_char(&mut self) {
-        if let Some(ch) = self.source[self.pos..].chars().next() {
-            self.pos += ch.len_utf8();
-        }
-    }
-
-    fn scan_string(&mut self, quote: u8) {
-        self.pos += 1;
-        while let Some(offset) = memchr::memchr2(quote, b'\\', &self.bytes[self.pos..]) {
-            let byte = self.bytes[self.pos + offset];
-            self.pos += offset + 1;
-            if byte == b'\\' {
-                self.skip_char();
-            } else {
-                return;
-            }
-        }
-        self.pos = self.bytes.len();
-    }
-
-    fn scan_template(&mut self) {
-        while let Some(offset) = memchr::memchr3(b'`', b'\\', b'$', &self.bytes[self.pos..]) {
-            let byte = self.bytes[self.pos + offset];
-            self.pos += offset + 1;
-            match byte {
-                b'\\' => self.skip_char(),
-                b'`' => return,
-                b'$' if self.bytes.get(self.pos) == Some(&b'{') => {
-                    self.pos += 1;
-                    self.skip_template_expression();
-                }
-                _ => {}
-            }
-        }
-        self.pos = self.bytes.len();
-    }
-
-    fn skip_template_expression(&mut self) {
-        let mut inner = Self::nested(&self.source[self.pos..]);
-        let mut depth = 1usize;
-        while depth > 0 {
-            let Some(token) = inner.next_token() else {
-                self.pos = self.bytes.len();
-                return;
-            };
-            if token.kind == TokenKind::Punct {
-                match &inner.source[token.start..token.end] {
-                    "{" => depth += 1,
-                    "}" => depth -= 1,
-                    _ => {}
-                }
-            }
-        }
-        self.pos += inner.pos;
-    }
-
-    const fn scan_number(&mut self) {
-        while self.pos < self.bytes.len() {
-            let byte = self.bytes[self.pos];
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    const fn scan_word(&mut self) {
-        while self.pos < self.bytes.len() {
-            let byte = self.bytes[self.pos];
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80 {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn scan_regex(&mut self) -> bool {
-        let start = self.pos;
-        self.pos += 1;
-        let mut in_class = false;
-        while self.pos < self.bytes.len() {
-            let byte = self.bytes[self.pos];
-            match byte {
-                b'\\' => {
-                    self.pos += 1;
-                    if matches!(self.bytes.get(self.pos), Some(b'\n' | b'\r') | None) {
-                        break;
-                    }
-                    self.skip_char();
-                }
-                b'[' => {
-                    in_class = true;
-                    self.pos += 1;
-                }
-                b']' => {
-                    in_class = false;
-                    self.pos += 1;
-                }
-                b'/' if !in_class => {
-                    self.pos += 1;
-                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic()
-                    {
-                        self.pos += 1;
-                    }
-                    return true;
-                }
-                b'\n' | b'\r' => break,
-                _ => self.pos += 1,
-            }
-        }
-        self.pos = start + 1;
-        false
-    }
-
-    fn scan_punct(&mut self, start: usize) -> (usize, TokenKind) {
-        let bytes = self.bytes;
-        let byte = bytes[start];
-        let next = bytes.get(start + 1).copied();
-        if matches!(
-            (byte, next),
-            (b'=', Some(b'>')) | (b'+', Some(b'+')) | (b'-', Some(b'-')) | (b'?', Some(b'.'))
-        ) {
-            self.pos = start + 2;
-        } else {
-            self.pos = start + 1;
-        }
-        (self.pos, TokenKind::Punct)
-    }
-
-    fn finish_token(&mut self, kind: TokenKind, start: usize, end: usize) {
-        let text = &self.source[start..end];
-        let was_dot = self.prev_was_dot;
-        self.prev_was_dot = matches!(text, "." | "?.");
-        match kind {
-            TokenKind::Word => {
-                let control = !was_dot
-                    && matches!(text, "if" | "while" | "for" | "with" | "switch" | "catch");
-                self.pending_control_paren = control;
-                self.regex_allowed = !was_dot && keyword_allows_regex(text);
-            }
-            TokenKind::Number | TokenKind::String | TokenKind::Regex | TokenKind::Template => {
-                self.pending_control_paren = false;
-                self.regex_allowed = false;
-            }
-            TokenKind::Punct => match text {
-                "(" => {
-                    let pending = self.pending_control_paren;
-                    self.control_parens.push(pending);
-                    self.pending_control_paren = false;
-                    self.regex_allowed = true;
-                }
-                ")" => {
-                    let control = self.control_parens.pop().unwrap_or(false);
-                    self.pending_control_paren = false;
-                    self.regex_allowed = control;
-                }
-                "]" | "++" | "--" | "." | "?." => {
-                    self.pending_control_paren = false;
-                    self.regex_allowed = false;
-                }
-                _ => {
-                    self.pending_control_paren = false;
-                    self.regex_allowed = true;
-                }
-            },
-        }
-    }
-}
-
-fn keyword_allows_regex(word: &str) -> bool {
-    matches!(
-        word,
-        "return"
-            | "throw"
-            | "case"
-            | "delete"
-            | "void"
-            | "typeof"
-            | "new"
-            | "in"
-            | "instanceof"
-            | "of"
-            | "yield"
-            | "await"
-            | "else"
-            | "do"
-            | "extends"
-            | "default"
-            | "export"
-    )
 }
 
 #[derive(Clone, Copy)]
@@ -980,6 +750,16 @@ const f = /\p{ASCII_Hex_Digit}-/v;";
         assert!(
             transformed.contains(r"/\p{ASCII_Hex_Digit}\x2d/v"),
             "{transformed}"
+        );
+    }
+
+    #[test]
+    fn rewrites_unicode_sets_regex_literals_inside_template_interpolations() {
+        let source = r"const s = `/-256/v ${/-256/v.test(x)} ${`nested ${/a&&b/v}`}`;";
+        let transformed = transform_source(source);
+        assert_eq!(
+            transformed,
+            r"const s = `/-256/v ${/\x2d256/v.test(x)} ${`nested ${/a\x26&b/v}`}`;"
         );
     }
 
