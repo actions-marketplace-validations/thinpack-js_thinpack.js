@@ -23,6 +23,8 @@ mod cache;
 
 mod dotenv;
 
+mod error_format;
+
 mod esm_detect;
 
 mod intl;
@@ -60,6 +62,19 @@ fn main() -> ExitCode {
             env::remove_var(WAMR_LIBRARY_ENV);
         }
         thinpack_core::install_wasm_library_path(path);
+    }
+    if let Some(raw) = env::var_os(thinpack_loader::HOST_CONDITIONS_ENV) {
+        // SAFETY: startup is single-threaded and no user code has run yet.
+        unsafe {
+            env::remove_var(thinpack_loader::HOST_CONDITIONS_ENV);
+        }
+        let conditions = raw
+            .to_string_lossy()
+            .split(',')
+            .filter(|condition| !condition.is_empty())
+            .map(str::to_owned)
+            .collect();
+        thinpack_loader::install_host_conditions(conditions);
     }
     let packed = match packed_payload() {
         Ok(packed) => packed.map(Arc::new),

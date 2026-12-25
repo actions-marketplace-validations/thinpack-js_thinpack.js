@@ -323,8 +323,9 @@ fn evaluates_scripts_exceptions_and_unhandled_rejections() {
 
     let plain = core.evaluate("throw 'plain'").unwrap_err();
     let plain_ex = plain.exception().expect("plain throw");
-    assert_eq!(plain_ex.name, "Error");
+    assert_eq!(plain_ex.name, "");
     assert_eq!(plain_ex.message, "plain");
+    assert_eq!(plain_ex.to_string(), "plain");
     assert_eq!(plain_ex.stack, None);
     assert!(matches!(
         core.evaluate("(() => {})").unwrap_err(),
@@ -352,8 +353,9 @@ fn evaluates_scripts_exceptions_and_unhandled_rejections() {
         .expect("plain reject");
     let plain_rejections = core.unhandled_rejections().expect("plain snap");
     assert_eq!(plain_rejections.len(), 1);
-    assert_eq!(plain_rejections[0].name, "Error");
+    assert_eq!(plain_rejections[0].name, "");
     assert_eq!(plain_rejections[0].message, "plain reason");
+    assert_eq!(plain_rejections[0].to_string(), "plain reason");
     assert_eq!(plain_rejections[0].stack, None);
 }
 
@@ -1808,5 +1810,41 @@ fn js_error_properties_keep_code_synced() {
             .filter(|(k, _)| k == "code")
             .count(),
         1
+    );
+}
+
+#[test]
+fn js_error_display_deduplicates_header_already_present_in_stack() {
+    assert_eq!(
+        JsError::generic("boom")
+            .with_stack("Error: boom\n    at <anonymous> (/app/boom.js:1:11)")
+            .to_string(),
+        "Error: boom\n    at <anonymous> (/app/boom.js:1:11)"
+    );
+    assert_eq!(
+        JsError::generic("boom")
+            .with_stack("Error: boom")
+            .to_string(),
+        "Error: boom"
+    );
+    assert_eq!(
+        JsError::generic("")
+            .with_stack("Error\n    at <anonymous> (/app/boom.js:1:11)")
+            .to_string(),
+        "Error\n    at <anonymous> (/app/boom.js:1:11)"
+    );
+    assert_eq!(
+        JsError::generic("Cannot find module 'x'")
+            .with_code("MODULE_NOT_FOUND")
+            .with_stack("Error: Cannot find module 'x'\n    at load (thinpack:loader:1:1)\n")
+            .to_string(),
+        "Error [MODULE_NOT_FOUND]: Cannot find module 'x'\n    at load (thinpack:loader:1:1)"
+    );
+    assert_eq!(
+        JsError::generic("boom")
+            .with_code("ERR_BOOM")
+            .with_stack("Error [ERR_BOOM]: boom\n    at main.js:2:3")
+            .to_string(),
+        "Error [ERR_BOOM]: boom\n    at main.js:2:3"
     );
 }

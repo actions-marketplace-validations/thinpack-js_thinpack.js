@@ -6,6 +6,7 @@ mod source_scan;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::ffi::{CString, c_char};
+use std::fmt;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
@@ -26,7 +27,9 @@ use self::source_scan::{
 };
 use super::convert::{engine_helpers, error_property_arguments};
 use super::core::WeakPromiseHookController;
-use super::error::{RQuickJsError, exception_details, map_engine_error};
+use super::error::{
+    RQuickJsError, exception_details, map_engine_error, map_engine_error_recording,
+};
 use crate::error::JsError;
 use crate::loader::{ModuleFormat, ModuleHost, ModuleLoader, ModuleSource};
 use crate::module::ModuleStatus;
@@ -308,7 +311,7 @@ impl ModuleStore {
         let message = format!(
             "The requested module '{specifier}' does not provide an export named '{export}'"
         );
-        let stack = format!("    at {referrer}:{line}:1\n");
+        let stack = format!("SyntaxError: {message}\n    at {referrer}:{line}:1");
         Some((message, stack))
     }
 
@@ -486,7 +489,7 @@ impl Resolver for RegisteredModules {
             .host_guard()
             .map_err(|error| throw_module_error(ctx, &error))?;
         let attributes = import_attribute_pairs(attributes)?;
-        let host = JsModuleHost { ctx };
+        let host = JsModuleHost::new(ctx);
         let resolved = loader
             .resolve_with_attributes(name, base, &attributes, &host)
             .map_err(|error| throw_module_error(ctx, &error))?;
@@ -525,7 +528,7 @@ impl Loader for RegisteredModules {
             let _guard = self
                 .host_guard()
                 .map_err(|error| throw_module_error(ctx, &error))?;
-            let host = JsModuleHost { ctx };
+            let host = JsModuleHost::new(ctx);
             let module_source = Rc::new(
                 loader
                     .load(name, &host)
@@ -922,8 +925,26 @@ fn eval_module_ptr<'js>(
     evaluated.map(|value| (value, graph))
 }
 
-struct JsModuleHost<'a, 'js> {
+/// [`ModuleHost`] adapter backed by a borrowed `rquickjs` context.
+///
+/// Used by the engine's module resolver/loader and by direct-op glue that needs
+/// to invoke same-realm JavaScript module helpers through [`ModuleHost`].
+pub struct JsModuleHost<'a, 'js> {
     ctx: &'a Ctx<'js>,
+}
+
+impl fmt::Debug for JsModuleHost<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsModuleHost").finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'js> JsModuleHost<'a, 'js> {
+    /// Wraps a borrowed `rquickjs` context as a [`ModuleHost`].
+    #[must_use]
+    pub const fn new(ctx: &'a Ctx<'js>) -> Self {
+        Self { ctx }
+    }
 }
 
 impl ModuleHost for JsModuleHost<'_, '_> {
@@ -1040,7 +1061,7 @@ fn resolve_entry_source(
         return Err(JsError::generic(format!("module `{specifier}` is not registered")).into());
     };
     let _guard = registered.host_guard()?;
-    let host = JsModuleHost { ctx };
+    let host = JsModuleHost::new(ctx);
     let resolved = loader.resolve_with_attributes(specifier, "", &[], &host)?;
     let canonical = resolved.specifier;
     let existed = registered.modules.borrow().sources.contains_key(&canonical);
@@ -1102,6 +1123,7 @@ pub(crate) fn precompile_module_in_ctx(
     ctx: &Ctx<'_>,
     registered: &RegisteredModules,
     specifier: &str,
+    formatted_slot: &RefCell<Option<String>>,
 ) -> Result<(), RQuickJsError> {
     let source_present = registered.modules.borrow().sources.contains_key(specifier);
     if !source_present && registered.loader.borrow().is_none() {
@@ -1110,7 +1132,9 @@ pub(crate) fn precompile_module_in_ctx(
     match ensure_entry_declared(ctx, registered, specifier) {
         Ok(_) => Ok(()),
         Err(EnsureJsError::Module(error)) => Err(RQuickJsError::JsException(error)),
-        Err(EnsureJsError::Js(error)) => Err(map_engine_error(ctx, error)),
+        Err(EnsureJsError::Js(error)) => {
+            Err(map_engine_error_recording(ctx, error, formatted_slot))
+        }
     }
 }
 
