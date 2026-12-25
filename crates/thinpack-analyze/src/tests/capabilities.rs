@@ -93,23 +93,79 @@ fn detects_fetch_globals() {
         "Response.json({});\n",
         "globalThis.Response.redirect('/x');\n",
         "const request = fetch;\nrequest('http://127.0.0.1/');\n",
-        "new WebSocket('ws://127.0.0.1:1');\n",
-        "const Socket = WebSocket;\nconsole.log(Socket.name);\n",
         "const { fetch: request } = globalThis;\nrequest('http://127.0.0.1/');\n",
     ];
     for source in cases {
         let fs = MemoryFs::new(&[("/app/main.js", source)]);
         let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
         let capabilities = capabilities(&analysis);
-        for name in [
-            "fetch", "http", "net", "tls", "crypto", "buffer", "stream", "zlib",
-        ] {
+        for name in ["fetch", "buffer", "events", "stream", "url", "util"] {
             assert!(
                 capabilities.iter().any(|capability| capability == name),
                 "{source} did not pull {name}: {capabilities:?}"
             );
         }
-        for name in ["http2", "sqlite"] {
+        for name in [
+            "websocket",
+            "crypto",
+            "http",
+            "net",
+            "tls",
+            "zlib",
+            "async_hooks",
+            "diagnostics_channel",
+            "assert",
+            "perf_hooks",
+            "worker_threads",
+            "path",
+            "http2",
+            "sqlite",
+            "intl",
+        ] {
+            assert!(
+                !capabilities.iter().any(|capability| capability == name),
+                "{source} pulled {name}: {capabilities:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn detects_websocket_global_separately_from_fetch() {
+    let cases = [
+        "new WebSocket('ws://127.0.0.1:1');\n",
+        "const Socket = WebSocket;\nconsole.log(Socket.name);\n",
+        "globalThis.WebSocket;\n",
+        "const { WebSocket: Socket } = globalThis;\nconsole.log(Socket);\n",
+    ];
+    for source in cases {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            analysis
+                .builtins
+                .contains_key("thinpack/internal/undici/websocket"),
+            "{source} missing websocket marker: {:?}",
+            analysis.builtins
+        );
+        let capabilities = capabilities(&analysis);
+        for name in ["websocket", "crypto", "net", "tls", "buffer", "stream"] {
+            assert!(
+                capabilities.iter().any(|capability| capability == name),
+                "{source} did not pull {name}: {capabilities:?}"
+            );
+        }
+        for name in [
+            "fetch",
+            "http",
+            "zlib",
+            "assert",
+            "perf_hooks",
+            "worker_threads",
+            "path",
+            "http2",
+            "sqlite",
+        ] {
             assert!(
                 !capabilities.iter().any(|capability| capability == name),
                 "{source} pulled {name}: {capabilities:?}"
@@ -127,9 +183,18 @@ fn fetch_selects_the_capability_and_its_closure() {
         "missing the fetch marker: {:?}",
         analysis.builtins
     );
-    // `http2` and `sqlite` stay out: undici guards both, so a fetch app must pack
-    // without them (and `--without http2`/`--without sqlite` must keep working).
-    for builtin in ["http2", "sqlite"] {
+    // `crypto`, `http2`, `tls`, and `sqlite` stay out: fetch uses native Rust
+    // HTTP/1.1 + rustls, guards SRI/http2 lazily, and WebSocket is separate.
+    for builtin in [
+        "crypto",
+        "http2",
+        "tls",
+        "http",
+        "net",
+        "zlib",
+        "sqlite",
+        "thinpack/internal/undici/websocket",
+    ] {
         assert!(
             !analysis.builtins.contains_key(builtin),
             "pulled {builtin}: {:?}",
@@ -137,9 +202,15 @@ fn fetch_selects_the_capability_and_its_closure() {
         );
     }
     let capabilities = capabilities(&analysis);
-    assert_eq!(capabilities.len(), 21);
+    assert_eq!(capabilities.len(), 10, "{capabilities:?}");
     assert!(capabilities.iter().any(|name| name == "fetch"));
     assert!(capabilities.iter().any(|name| name == "timers"));
+    assert!(!capabilities.iter().any(|name| name == "websocket"));
+    assert!(!capabilities.iter().any(|name| name == "crypto"));
+    assert!(!capabilities.iter().any(|name| name == "http"));
+    assert!(!capabilities.iter().any(|name| name == "net"));
+    assert!(!capabilities.iter().any(|name| name == "tls"));
+    assert!(!capabilities.iter().any(|name| name == "zlib"));
 }
 
 #[test]
@@ -174,8 +245,59 @@ fn shadowed_fetch_globals_do_not_pull_fetch() {
         let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
         let capabilities = capabilities(&analysis);
         assert!(
-            !capabilities.iter().any(|name| name == "fetch"),
-            "{source} pulled fetch: {capabilities:?}"
+            !capabilities
+                .iter()
+                .any(|name| name == "fetch" || name == "websocket"),
+            "{source} pulled fetch or websocket: {capabilities:?}"
+        );
+    }
+}
+
+#[test]
+fn detects_intl_global_and_locale_methods() {
+    for source in [
+        "new Intl.DateTimeFormat('en-US');\n",
+        "Intl.NumberFormat('de-DE').format(1);\n",
+        "globalThis.Intl.PluralRules;\n",
+        "const { Intl: I } = globalThis;\nconsole.log(I);\n",
+        "typeof Intl;\n",
+        "(1234).toLocaleString('de-DE');\n",
+        "new Date().toLocaleDateString('en-US', { timeZone: 'UTC' });\n",
+        "new Date().toLocaleTimeString('en-US');\n",
+        "'a'.localeCompare('b');\n",
+        "x?.toLocaleString('en-US');\n",
+        "x['toLocaleString']('en-US');\n",
+        "x.toLocaleString(...args);\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            analysis.global_modules.contains("intl"),
+            "{source} did not select intl: {:?}",
+            analysis.global_modules
+        );
+        let capabilities = capabilities(&analysis);
+        assert!(
+            capabilities.iter().any(|name| name == "intl"),
+            "{source} did not include intl: {capabilities:?}"
+        );
+    }
+
+    for source in [
+        "console.log('hello');\n",
+        "const Intl = { DateTimeFormat: class {} };\nnew Intl.DateTimeFormat();\n",
+        "(1234).toLocaleString();\n",
+        "new Date().toLocaleString();\n",
+        "new Date().toLocaleDateString();\n",
+        "new Date().toLocaleTimeString();\n",
+        "x.localeCompare();\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            !analysis.global_modules.contains("intl"),
+            "{source} selected intl: {:?}",
+            analysis.global_modules
         );
     }
 }

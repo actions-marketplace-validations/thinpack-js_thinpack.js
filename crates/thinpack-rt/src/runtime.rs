@@ -74,9 +74,27 @@ struct StartupEnv {
     fork_argv0: Option<String>,
     fork_exec_argv: Vec<String>,
     node_query: Option<String>,
-    node_options: Option<String>,
     self_script: bool,
     self_exec_depth: u32,
+}
+
+fn decode_fork_exec_argv(raw: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1f' => items.push(std::mem::take(&mut current)),
+            '\\' => match chars.next() {
+                Some('s') => current.push('\x1f'),
+                Some(escaped) => current.push(escaped),
+                None => current.push('\\'),
+            },
+            _ => current.push(ch),
+        }
+    }
+    items.push(current);
+    items
 }
 
 fn take_startup_env() -> StartupEnv {
@@ -88,9 +106,8 @@ fn take_startup_env() -> StartupEnv {
         fork_argv0: std::env::var(internal_env::FORK_ARGV0).ok(),
         fork_exec_argv: std::env::var(internal_env::FORK_EXEC_ARGV)
             .ok()
-            .map_or_default(|value| value.split('\0').map(str::to_owned).collect()),
+            .map_or_default(|value| decode_fork_exec_argv(&value)),
         node_query: std::env::var(internal_env::NODE_QUERY).ok(),
-        node_options: std::env::var("NODE_OPTIONS").ok(),
         self_script: std::env::var_os(internal_env::SELF_SCRIPT).is_some(),
         self_exec_depth: std::env::var(internal_env::SELF_EXEC)
             .ok()
@@ -189,7 +206,6 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
     }
 
     let parsed = match read_env_files(
-        startup.node_options.as_deref(),
         &startup.fork_exec_argv,
         startup.fork_entry.is_none() && startup.self_script,
     ) {
@@ -213,6 +229,7 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    #[cfg(feature = "node-wasm")]
     if pack
         .manifest
         .assets
@@ -220,7 +237,7 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         .any(|asset| asset.key == thinpack_pack::WASM_LIBRARY_ASSET)
     {
         let pack_for_wasm = Arc::clone(pack);
-        thinpack_engine::install_wasm_library_loader(move || {
+        thinpack_core::install_wasm_library_loader(move || {
             pack_for_wasm
                 .asset(thinpack_pack::WASM_LIBRARY_ASSET)
                 .map(std::borrow::Cow::into_owned)
@@ -271,7 +288,12 @@ pub(crate) fn warm_from_executable(path: &Path) -> Result<usize, Box<dyn std::er
 
 pub(crate) fn warm(pack: &Arc<Pack>) -> Result<usize, Box<dyn std::error::Error>> {
     validate_pack(pack)?;
-    prepare_bytecode_cache(pack.manifest.bytecode_cache);
+    // Explicit `--warm-cache` warms the on-disk bytecode cache even when the
+    // packed manifest defaults to `bytecode_cache = false`; `THINPACK_NO_BC_CACHE`
+    // still opts out.
+    if !prepare_bytecode_cache(true) {
+        return Ok(0);
+    }
     let input = Main::File(PathBuf::from(&pack.manifest.entry));
     let (fs, assets) = packed_parts(pack)?;
     let mut scripts = Vec::new();
@@ -297,6 +319,7 @@ pub(crate) fn warm(pack: &Arc<Pack>) -> Result<usize, Box<dyn std::error::Error>
     let compiled = scripts.len() + modules.len();
     event_loop(false)?.block_on(async move {
         let mut runtime = isolate_runtime(input, &fs, assets, false, false, None, None)?;
+        runtime.core_mut().set_prefer_embedded_bytecode(false);
         for (name, source) in scripts {
             runtime.execute_script(&name, &source)?;
         }
@@ -323,22 +346,29 @@ fn is_env_flag_enabled(value: Option<&std::ffi::OsStr>) -> bool {
         || trimmed.eq_ignore_ascii_case("off"))
 }
 
-fn prepare_bytecode_cache(manifest_enabled: bool) {
-    if !manifest_enabled
-        || is_env_flag_enabled(std::env::var_os("THINPACK_NO_BC_CACHE").as_deref())
-        || std::env::var_os("THINPACK_BC_CACHE_DIR").is_some_and(|value| !value.is_empty())
-    {
+fn prepare_bytecode_cache(manifest_enabled: bool) -> bool {
+    if is_env_flag_enabled(std::env::var_os("THINPACK_NO_BC_CACHE").as_deref()) {
         thinpack_core::set_bytecode_cache_dir(None);
-        return;
+        return false;
+    }
+    if std::env::var_os("THINPACK_BC_CACHE_DIR").is_some_and(|value| !value.is_empty()) {
+        thinpack_core::set_bytecode_cache_dir(None);
+        return true;
+    }
+    if !manifest_enabled {
+        thinpack_core::set_bytecode_cache_dir(None);
+        return false;
     }
     let Ok(root) = thinpack_secure_fs::cache_root() else {
-        return;
+        thinpack_core::set_bytecode_cache_dir(None);
+        return false;
     };
     thinpack_core::set_bytecode_cache_dir(Some(root.join("bytecode")));
+    true
 }
 
 fn prepare_run(fs: &ModuleFs, assets: &Assets) {
-    prepare_bytecode_cache(fs.bytecode_cache_enabled());
+    let _ = prepare_bytecode_cache(fs.bytecode_cache_enabled());
     #[cfg(feature = "node-worker-threads")]
     if registry::selected("worker_threads") {
         let worker_fs = fs.clone();
@@ -448,6 +478,7 @@ fn event_loop(enable_io: bool) -> Result<tokio::runtime::Runtime, std::io::Error
         feature = "node-net",
         feature = "node-dgram",
         feature = "node-dns",
+        feature = "node-fetch",
         feature = "node-tls",
         feature = "node-http2",
         feature = "node-child-process",
@@ -460,6 +491,7 @@ fn event_loop(enable_io: bool) -> Result<tokio::runtime::Runtime, std::io::Error
         feature = "node-net",
         feature = "node-dgram",
         feature = "node-dns",
+        feature = "node-fetch",
         feature = "node-tls",
         feature = "node-http2",
         feature = "node-child-process",
@@ -629,7 +661,19 @@ fn packed_parts(pack: &Arc<Pack>) -> Result<(ModuleFs, Assets), thinpack_pack::E
 mod tests {
     use std::ffi::OsStr;
 
-    use super::is_env_flag_enabled;
+    use super::{decode_fork_exec_argv, is_env_flag_enabled};
+
+    #[test]
+    fn decodes_escaped_fork_exec_argv_entries() {
+        assert_eq!(
+            decode_fork_exec_argv("--title=worker"),
+            vec!["--title=worker"]
+        );
+        assert_eq!(
+            decode_fork_exec_argv("--env-file=C:\\\\dir\\\\test.env\x1fa\\sb\x1fc\\\\sd\x1f"),
+            vec![r"--env-file=C:\dir\test.env", "a\x1fb", r"c\sd", ""]
+        );
+    }
 
     #[test]
     fn parses_no_bc_cache_env_flag_as_boolean() {

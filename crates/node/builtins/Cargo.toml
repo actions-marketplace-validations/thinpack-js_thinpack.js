@@ -25,11 +25,11 @@ all = [
     "diagnostics-channel",
     "domain",
     "events",
-    "fetch",
     "http",
     "https",
     "inspector",
     "module",
+    "napi",
     "path",
     "punycode",
     "querystring",
@@ -43,6 +43,7 @@ all = [
     "util",
     "v8",
     "wasm",
+    "websocket",
 ]
 assert = []
 async-hooks = []
@@ -53,11 +54,11 @@ diagnostics-channel = []
 domain = []
 encoding = ["dep:encoding_rs", "dep:thinpack-ops"]
 events = []
-fetch = []
 http = ["dep:httparse", "dep:thinpack-ops"]
 https = []
 inspector = []
 module = ["dep:thinpack-loader"]
+napi = ["thinpack-engine/napi"]
 path = []
 punycode = []
 querystring = []
@@ -72,6 +73,7 @@ tty = []
 util = []
 v8 = []
 wasm = ["thinpack-engine/wasm"]
+websocket = []
 
 [lints]
 workspace = true

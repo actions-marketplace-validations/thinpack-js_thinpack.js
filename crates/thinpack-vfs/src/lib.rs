@@ -5,9 +5,21 @@ use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use thinpack_core::{VirtualEntry, VirtualFiles, VirtualStat};
+pub use thinpack_pack::BytecodeKind;
 use thinpack_resolve::{EntryKind, FileSystem, Format};
+
+const MAX_SYMLINK_HOPS: usize = 40;
+/// Disjoint virtual inode namespaces that fit cleanly in IEEE-754 f64 safe integers
+/// (`< 2^53`) so both `Float64Array` and `BigInt64Array` stats preserve exact `ino`
+/// values (Node's `fs.realpathSync` keys its symlink cache by `dev:ino`).
+const SYMLINK_INO_BASE: u64 = 1 << 33;
+const DIR_INO_BASE: u64 = 2 << 33;
+
+fn dir_ino(key: &str) -> u64 {
+    DIR_INO_BASE | (FxBuildHasher.hash_one(key) & 0xFFFF_FFFF)
+}
 
 /// Open-addressed hash index mapping a `&str` path to a record index inside
 /// `Pack.manifest`, avoiding duplicate `PathBuf`/`String` allocations.
@@ -66,12 +78,84 @@ impl PathIndex {
     }
 }
 
+/// Open-addressed hash index mapping a `(&str, BytecodeKind)` pair to a record
+/// index inside `Pack.manifest.bytecode`.
+#[derive(Debug)]
+struct BytecodeIndex {
+    /// Stored as `index + 1`; `0` marks an empty slot.
+    slots: Box<[u32]>,
+    mask: usize,
+}
+
+impl BytecodeIndex {
+    fn build<'a>(
+        len: usize,
+        key_at: impl Fn(usize) -> (&'a str, BytecodeKind),
+    ) -> Result<Self, usize> {
+        if len == 0 {
+            return Ok(Self {
+                slots: Box::default(),
+                mask: 0,
+            });
+        }
+        let capacity = (len.saturating_mul(2)).next_power_of_two().max(4);
+        let mask = capacity - 1;
+        let mut slots = vec![0u32; capacity].into_boxed_slice();
+        for index in 0..len {
+            let key = key_at(index);
+            let encoded = u32::try_from(index + 1).expect("manifest index fits in u32");
+            let mut pos =
+                usize::try_from(FxBuildHasher.hash_one((key.0, key.1 as u8)) & (mask as u64))
+                    .expect("masked hash fits in usize");
+            loop {
+                let raw = slots[pos];
+                if raw == 0 {
+                    slots[pos] = encoded;
+                    break;
+                }
+                if key_at((raw - 1) as usize) == key {
+                    return Err(index);
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+        Ok(Self { slots, mask })
+    }
+
+    fn get<'a>(
+        &self,
+        path: &str,
+        kind: BytecodeKind,
+        key_at: impl Fn(usize) -> (&'a str, BytecodeKind),
+    ) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mut pos =
+            usize::try_from(FxBuildHasher.hash_one((path, kind as u8)) & (self.mask as u64))
+                .expect("masked hash fits in usize");
+        loop {
+            let raw = self.slots[pos];
+            if raw == 0 {
+                return None;
+            }
+            let index = (raw - 1) as usize;
+            if key_at(index) == (path, kind) {
+                return Some(index);
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Vfs {
     payload: Arc<thinpack_pack::Pack>,
     files: PathIndex,
+    symlinks: PathIndex,
     children: FxHashMap<Box<str>, Vec<VirtualEntry>>,
     formats: PathIndex,
+    bytecode: BytecodeIndex,
 }
 
 /// The virtual root a payload is mounted at.
@@ -152,9 +236,225 @@ const fn resolve_format(format: thinpack_pack::Format) -> Format {
 
 /// The blob range a file record names, when it fits the blob.
 fn file_range(record: &thinpack_pack::FileRecord, blob_len: usize) -> Option<Range<usize>> {
-    let start = usize::try_from(record.offset).ok()?;
-    let end = start.checked_add(record.length as usize)?;
+    blob_range(record.offset, record.length, blob_len)
+}
+
+fn bytecode_range(record: &thinpack_pack::BytecodeRecord, blob_len: usize) -> Option<Range<usize>> {
+    blob_range(record.offset, record.length, blob_len)
+}
+
+fn blob_range(offset: u64, length: u32, blob_len: usize) -> Option<Range<usize>> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(length as usize)?;
     (end <= blob_len).then_some(start..end)
+}
+
+/// Whether `path` is a strictly canonical POSIX path at or beneath [`ROOT`]
+/// (no `.`, `..`, `//`, `\`, or trailing `/`).
+fn is_canonical_virtual_path(path: &str) -> bool {
+    if path == ROOT {
+        return true;
+    }
+    let Some(rest) = path
+        .strip_prefix(ROOT)
+        .and_then(|suffix| suffix.strip_prefix('/'))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.contains('\\')
+        && rest
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn register_parent_dirs(children: &mut FxHashMap<Box<str>, Vec<VirtualEntry>>, parent: &Path) {
+    let Some(parent_key) = parent.to_str() else {
+        return;
+    };
+    if children.contains_key(parent_key) {
+        return;
+    }
+    children.insert(Box::from(parent_key), Vec::new());
+    let mut child = parent;
+    while let Some((grandparent, name)) = child.parent().zip(child.file_name()) {
+        let (Some(grandparent_key), Some(name)) = (grandparent.to_str(), name.to_str()) else {
+            break;
+        };
+        let entry = VirtualEntry {
+            name: name.to_owned(),
+            is_dir: true,
+            is_symlink: false,
+        };
+        if let Some(entries) = children.get_mut(grandparent_key) {
+            entries.push(entry);
+            break;
+        }
+        children.insert(Box::from(grandparent_key), vec![entry]);
+        child = grandparent;
+    }
+}
+
+fn build_symlink_index(
+    pack: &thinpack_pack::Pack,
+    files: &PathIndex,
+    children: &FxHashMap<Box<str>, Vec<VirtualEntry>>,
+) -> Result<PathIndex, thinpack_pack::Error> {
+    let mut seen_symlinks = FxHashSet::default();
+    for record in &pack.manifest.symlinks {
+        if record.path == ROOT || !is_canonical_virtual_path(&record.path) {
+            return Err(thinpack_pack::Error::Invalid(format!(
+                "{}: symlink paths must be canonical paths strictly under {ROOT}",
+                record.path
+            )));
+        }
+        if !is_canonical_virtual_path(&record.target) {
+            return Err(thinpack_pack::Error::Invalid(format!(
+                "{}: symlink target {} must be a canonical path under {ROOT}",
+                record.path, record.target
+            )));
+        }
+        if !seen_symlinks.insert(record.path.as_str()) {
+            return Err(thinpack_pack::Error::Invalid(format!(
+                "{}: duplicate symlink path",
+                record.path
+            )));
+        }
+        if files
+            .get(&record.path, |index| {
+                pack.manifest.files[index].path.as_str()
+            })
+            .is_some()
+            || children.contains_key(record.path.as_str())
+        {
+            return Err(thinpack_pack::Error::Invalid(format!(
+                "{}: symlink collides with a packed file or directory",
+                record.path
+            )));
+        }
+    }
+    Ok(PathIndex::build(pack.manifest.symlinks.len(), |index| {
+        pack.manifest.symlinks[index].path.as_str()
+    }))
+}
+
+fn validate_and_index_symlinks(
+    pack: &thinpack_pack::Pack,
+    files: &PathIndex,
+    children: &mut FxHashMap<Box<str>, Vec<VirtualEntry>>,
+) -> Result<PathIndex, thinpack_pack::Error> {
+    let symlinks = build_symlink_index(pack, files, children)?;
+
+    for record in &pack.manifest.symlinks {
+        let path = Path::new(&record.path);
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        for ancestor in parent.ancestors() {
+            let Some(ancestor_str) = ancestor.to_str() else {
+                break;
+            };
+            if !is_virtual_path(ancestor_str) {
+                break;
+            }
+            if files
+                .get(ancestor_str, |index| {
+                    pack.manifest.files[index].path.as_str()
+                })
+                .is_some()
+                || symlinks
+                    .get(ancestor_str, |index| {
+                        pack.manifest.symlinks[index].path.as_str()
+                    })
+                    .is_some()
+            {
+                return Err(thinpack_pack::Error::Invalid(format!(
+                    "{}: symlink ancestor {ancestor_str} collides with a packed file or symlink",
+                    record.path
+                )));
+            }
+        }
+        register_parent_dirs(children, parent);
+    }
+
+    for record in &pack.manifest.symlinks {
+        let mut target = record.target.as_str();
+        let mut hops = 0usize;
+        while let Some(index) = symlinks.get(target, |i| pack.manifest.symlinks[i].path.as_str()) {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return Err(thinpack_pack::Error::Invalid(format!(
+                    "{}: symlink target forms a loop",
+                    record.path
+                )));
+            }
+            target = pack.manifest.symlinks[index].target.as_str();
+        }
+        let is_dir = if files
+            .get(target, |index| pack.manifest.files[index].path.as_str())
+            .is_some()
+        {
+            false
+        } else if children.contains_key(target) {
+            true
+        } else {
+            return Err(thinpack_pack::Error::Invalid(format!(
+                "{}: symlink target {target} does not exist in the payload",
+                record.path
+            )));
+        };
+        let path = Path::new(&record.path);
+        if let Some((parent, name)) = path.parent().zip(path.file_name())
+            && let (Some(parent_key), Some(name)) = (parent.to_str(), name.to_str())
+            && let Some(entries) = children.get_mut(parent_key)
+        {
+            entries.push(VirtualEntry {
+                name: name.to_owned(),
+                is_dir,
+                is_symlink: true,
+            });
+        }
+    }
+
+    Ok(symlinks)
+}
+
+fn validate_and_index_bytecode(
+    pack: &thinpack_pack::Pack,
+    files: &PathIndex,
+    root: &Path,
+    blob_len: usize,
+) -> Result<BytecodeIndex, thinpack_pack::Error> {
+    for record in &pack.manifest.bytecode {
+        if !Path::new(&record.path).starts_with(root)
+            || files
+                .get(&record.path, |index| {
+                    pack.manifest.files[index].path.as_str()
+                })
+                .is_none()
+        {
+            return Err(thinpack_pack::Error::Invalid(format!(
+                "{}: bytecode record does not name a packed file",
+                record.path
+            )));
+        }
+        if bytecode_range(record, blob_len).is_none() {
+            return Err(thinpack_pack::Error::Invalid(format!(
+                "{}: bytecode missing from the payload blob",
+                record.path
+            )));
+        }
+    }
+    BytecodeIndex::build(pack.manifest.bytecode.len(), |index| {
+        let record = &pack.manifest.bytecode[index];
+        (record.path.as_str(), record.kind)
+    })
+    .map_err(|duplicate| {
+        thinpack_pack::Error::Invalid(format!(
+            "{}: duplicate bytecode record",
+            pack.manifest.bytecode[duplicate].path
+        ))
+    })
 }
 
 impl Vfs {
@@ -165,8 +465,9 @@ impl Vfs {
     ///
     /// # Errors
     ///
-    /// Returns [`thinpack_pack::Error::Invalid`] when a file in the manifest lives
-    /// outside `/__thinpack__` or is missing from the payload blob.
+    /// Returns [`thinpack_pack::Error::Invalid`] when a file, symlink, or format
+    /// record in the manifest lives outside `/__thinpack__`, collides, loops, or
+    /// is missing from the payload blob.
     pub fn from_shared(pack: Arc<thinpack_pack::Pack>) -> Result<Self, thinpack_pack::Error> {
         let mut children: FxHashMap<Box<str>, Vec<VirtualEntry>> =
             FxHashMap::with_capacity_and_hasher(
@@ -202,6 +503,7 @@ impl Vfs {
                 let entry = VirtualEntry {
                     name: name.to_owned(),
                     is_dir,
+                    is_symlink: false,
                 };
                 if let Some(entries) = children.get_mut(parent_key) {
                     entries.push(entry);
@@ -213,6 +515,11 @@ impl Vfs {
             }
         }
 
+        let files = PathIndex::build(pack.manifest.files.len(), |index| {
+            pack.manifest.files[index].path.as_str()
+        });
+        let symlinks = validate_and_index_symlinks(&pack, &files, &mut children)?;
+
         for entries in children.values_mut() {
             let is_strictly_sorted = entries.windows(2).all(|pair| pair[0].name < pair[1].name);
             if !is_strictly_sorted {
@@ -220,10 +527,6 @@ impl Vfs {
                 entries.dedup_by(|later, earlier| later.name == earlier.name);
             }
         }
-
-        let files = PathIndex::build(pack.manifest.files.len(), |index| {
-            pack.manifest.files[index].path.as_str()
-        });
 
         for record in &pack.manifest.formats {
             if !Path::new(&record.path).starts_with(root)
@@ -242,12 +545,15 @@ impl Vfs {
         let formats = PathIndex::build(pack.manifest.formats.len(), |index| {
             pack.manifest.formats[index].path.as_str()
         });
+        let bytecode = validate_and_index_bytecode(&pack, &files, root, blob_len)?;
 
         Ok(Self {
             payload: pack,
             files,
+            symlinks,
             children,
             formats,
+            bytecode,
         })
     }
 
@@ -257,25 +563,147 @@ impl Vfs {
         self.payload.manifest.bytecode_cache
     }
 
-    fn file_record(&self, key: &str) -> Option<&thinpack_pack::FileRecord> {
+    /// Returns precompiled `QuickJS` bytecode embedded in the payload for `path`,
+    /// matching canonical path and kind exactly so baked bytecode filenames never
+    /// alias across symbolic links.
+    #[must_use]
+    pub fn read_bytecode(&self, path: &str, kind: BytecodeKind) -> Option<Cow<'_, [u8]>> {
+        let index = self.bytecode.get(path, kind, |i| {
+            let record = &self.payload.manifest.bytecode[i];
+            (record.path.as_str(), record.kind)
+        })?;
+        let record = &self.payload.manifest.bytecode[index];
+        let range = bytecode_range(record, self.payload.blob_len())?;
+        self.payload.read_range(range)
+    }
+
+    /// Resolves symbolic links in `path` within the virtual file system.
+    #[must_use]
+    pub fn realpath(&self, path: &str) -> Option<String> {
+        let key = self.key(Path::new(path))?;
+        (self.file_record(&key).is_some() || self.children.contains_key(key.as_ref()))
+            .then(|| key.into_owned())
+    }
+
+    /// Returns the target of the symbolic link at `path`, without following the
+    /// final link itself.
+    #[must_use]
+    pub fn readlink(&self, path: &str) -> Option<&str> {
+        self.lookup_symlink_nofollow(path).map(|(_, target)| target)
+    }
+
+    fn file_entry(&self, key: &str) -> Option<(usize, &thinpack_pack::FileRecord)> {
         let index = self
             .files
             .get(key, |i| self.payload.manifest.files[i].path.as_str())?;
-        Some(&self.payload.manifest.files[index])
+        Some((index, &self.payload.manifest.files[index]))
+    }
+
+    fn file_record(&self, key: &str) -> Option<&thinpack_pack::FileRecord> {
+        self.file_entry(key).map(|(_, record)| record)
+    }
+
+    fn symlink_entry(&self, key: &str) -> Option<(usize, &str)> {
+        let index = self
+            .symlinks
+            .get(key, |i| self.payload.manifest.symlinks[i].path.as_str())?;
+        Some((index, self.payload.manifest.symlinks[index].target.as_str()))
+    }
+
+    fn symlink_target(&self, key: &str) -> Option<&str> {
+        self.symlink_entry(key).map(|(_, target)| target)
+    }
+
+    fn lookup_symlink_nofollow(&self, path: &str) -> Option<(usize, &str)> {
+        if self.payload.manifest.symlinks.is_empty()
+            || path.ends_with('/')
+            || path.ends_with("/.")
+            || (cfg!(windows) && (path.ends_with('\\') || path.ends_with("\\.")))
+        {
+            return None;
+        }
+        let is_canonical = !path.contains("..")
+            && !path.contains("//")
+            && !path.contains("/./")
+            && (!cfg!(windows) || !path.contains('\\'));
+        if is_canonical && let Some(entry) = self.symlink_entry(path) {
+            return Some(entry);
+        }
+        let key = self.walk_virtual_path(Path::new(path), false)?;
+        self.symlink_entry(key.as_ref())
+    }
+
+    fn follow_symlink_chain<'a>(&'a self, path: &str) -> Option<&'a str> {
+        let mut target = self.symlink_target(path)?;
+        let mut hops = 1usize;
+        while let Some(next) = self.symlink_target(target) {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return None;
+            }
+            target = next;
+        }
+        Some(target)
+    }
+
+    fn walk_virtual_path(&self, path: &Path, follow_final: bool) -> Option<Cow<'_, str>> {
+        if path == Path::new("/") {
+            return Some(Cow::Borrowed("/"));
+        }
+        let mut resolved = String::from(ROOT);
+        let mut segments = path.strip_prefix(ROOT).ok()?.components().peekable();
+        let mut hops = 0usize;
+        while let Some(segment) = segments.next() {
+            let has_more = segments.peek().is_some();
+            match segment {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if resolved.len() == ROOT.len() {
+                        return None;
+                    }
+                    if let Some(slash) = resolved.rfind('/') {
+                        resolved.truncate(slash);
+                    }
+                }
+                Component::Normal(name) => {
+                    let name = name.to_str()?;
+                    resolved.push('/');
+                    resolved.push_str(name);
+                    if has_more || follow_final {
+                        while let Some(target) = self.symlink_target(&resolved) {
+                            hops += 1;
+                            if hops > MAX_SYMLINK_HOPS {
+                                return None;
+                            }
+                            resolved.clear();
+                            resolved.push_str(target);
+                        }
+                    }
+                    // A segment with more path behind it must be a directory;
+                    // nothing below a file or an unpacked directory exists.
+                    if has_more && !self.children.contains_key(resolved.as_str()) {
+                        return None;
+                    }
+                }
+                Component::Prefix(_) | Component::RootDir => return None,
+            }
+        }
+        Some(Cow::Owned(resolved))
     }
 
     /// The payload key for a path handed to `fs`.
     ///
-    /// Packed paths arrive exactly as the manifest recorded them, so a path with
-    /// no parent segment is its own key, borrowed, and costs no allocation. A
-    /// path with `..` is resolved the way a file system resolves it: while it
-    /// walks. A parent segment only cancels the directory the walk entered, so
-    /// `/__thinpack__/lib/../data.txt` names `/__thinpack__/data.txt`, while
-    /// `/__thinpack__/missing/../data.txt` names nothing, because the payload
-    /// holds no `missing` directory to enter. A path that leaves the mount is
-    /// not resolved either; only the payload is walked.
-    fn key<'a>(&self, path: &'a Path) -> Option<Cow<'a, str>> {
+    /// Packed paths arrive exactly as the manifest recorded them, so a canonical
+    /// path without symlinks is its own key, borrowed, and costs no allocation.
+    /// Paths with `..` or virtual symbolic links are resolved the way a POSIX
+    /// file system resolves them: left-to-right while walking. A parent segment
+    /// only cancels the directory the walk entered, so `/__thinpack__/lib/../data.txt`
+    /// names `/__thinpack__/data.txt`, while `/__thinpack__/missing/../data.txt`
+    /// names nothing, because the payload holds no `missing` directory to enter.
+    /// A path that leaves the mount is not resolved either; only the payload is walked.
+    fn key<'a>(&'a self, path: &'a Path) -> Option<Cow<'a, str>> {
         let text = path.to_str()?;
+        let has_symlinks = !self.payload.manifest.symlinks.is_empty();
         // Fast path: already-canonical POSIX paths need no allocation.
         let is_canonical = text == "/"
             || (!text.contains("..")
@@ -285,12 +713,22 @@ impl Vfs {
                 && !text.ends_with('/')
                 && (!cfg!(windows) || !text.contains('\\')));
         if is_canonical {
-            return Some(Cow::Borrowed(text));
+            if !has_symlinks
+                || text == "/"
+                || self.file_record(text).is_some()
+                || self.children.contains_key(text)
+            {
+                return Some(Cow::Borrowed(text));
+            }
+            if let Some(target) = self.follow_symlink_chain(text) {
+                return Some(Cow::Borrowed(target));
+            }
         }
 
-        if !path
-            .components()
-            .any(|segment| segment == Component::ParentDir)
+        if !has_symlinks
+            && !path
+                .components()
+                .any(|segment| segment == Component::ParentDir)
         {
             let mut canonical = String::with_capacity(text.len());
             for component in path.components() {
@@ -310,34 +748,7 @@ impl Vfs {
             return (!canonical.is_empty()).then_some(Cow::Owned(canonical));
         }
 
-        let mut resolved = String::from(ROOT);
-        let mut segments = path.strip_prefix(ROOT).ok()?.components().peekable();
-        while let Some(segment) = segments.next() {
-            match segment {
-                Component::ParentDir => {
-                    if resolved.len() == ROOT.len() {
-                        return None;
-                    }
-                    if let Some(slash) = resolved.rfind('/') {
-                        resolved.truncate(slash);
-                    }
-                }
-                Component::Normal(name) => {
-                    let name = name.to_str()?;
-                    resolved.push('/');
-                    resolved.push_str(name);
-                    // A segment with more path behind it must be a directory;
-                    // nothing below a file or an unpacked directory exists.
-                    if segments.peek().is_some() && !self.children.contains_key(resolved.as_str()) {
-                        return None;
-                    }
-                }
-                // Only `Normal` and `ParentDir` appear: `Components` drops
-                // `.`, and `strip_prefix` already removed the root.
-                _ => return None,
-            }
-        }
-        Some(Cow::Owned(resolved))
+        self.walk_virtual_path(path, true)
     }
 
     fn contents(&self, path: &Path) -> Option<Cow<'_, [u8]>> {
@@ -357,22 +768,51 @@ impl VirtualFiles for Vfs {
         self.contents(Path::new(path))
     }
 
+    fn read_bytecode(&self, path: &str, kind: BytecodeKind) -> Option<Cow<'_, [u8]>> {
+        Self::read_bytecode(self, path, kind)
+    }
+
     fn stat(&self, path: &str) -> Option<VirtualStat> {
         let key = self.key(Path::new(path))?;
-        if let Some(record) = self.file_record(&key) {
+        if let Some((index, record)) = self.file_entry(&key) {
             return Some(VirtualStat {
                 len: u64::from(record.length),
                 is_file: true,
                 is_dir: false,
+                is_symlink: false,
+                ino: 1 + index as u64,
             });
         }
         self.children
             .contains_key(key.as_ref())
-            .then_some(VirtualStat {
+            .then(|| VirtualStat {
                 len: 0,
                 is_file: false,
                 is_dir: true,
+                is_symlink: false,
+                ino: dir_ino(key.as_ref()),
             })
+    }
+
+    fn lstat(&self, path: &str) -> Option<VirtualStat> {
+        if let Some((index, target)) = self.lookup_symlink_nofollow(path) {
+            return Some(VirtualStat {
+                len: u64::try_from(target.len()).unwrap_or(u64::MAX),
+                is_file: false,
+                is_dir: false,
+                is_symlink: true,
+                ino: SYMLINK_INO_BASE + 1 + index as u64,
+            });
+        }
+        self.stat(path)
+    }
+
+    fn readlink(&self, path: &str) -> Option<&str> {
+        Self::readlink(self, path)
+    }
+
+    fn realpath(&self, path: &str) -> Option<String> {
+        Self::realpath(self, path)
     }
 
     fn entries(&self, path: &str) -> Option<Vec<VirtualEntry>> {
@@ -395,6 +835,36 @@ impl FileSystem for Vfs {
     fn is_dir(&self, path: &Path) -> bool {
         self.key(path)
             .is_some_and(|key| self.children.contains_key(key.as_ref()))
+    }
+
+    fn is_symlink(&self, path: &Path) -> bool {
+        path.to_str()
+            .is_some_and(|text| self.readlink(text).is_some())
+    }
+
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        let Some(text) = path.to_str() else {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        };
+        if let Some(target) = self.readlink(text) {
+            return Ok(PathBuf::from(target));
+        }
+        if self.entry_kind(path) == EntryKind::Missing {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        } else {
+            Err(io::Error::from(io::ErrorKind::InvalidInput))
+        }
+    }
+
+    fn realpath(&self, path: &Path) -> io::Result<PathBuf> {
+        let Some(key) = self.key(path) else {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        };
+        if self.file_record(&key).is_some() || self.children.contains_key(key.as_ref()) {
+            Ok(PathBuf::from(key.as_ref()))
+        } else {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        }
     }
 
     fn entry_kind(&self, path: &Path) -> EntryKind {
@@ -457,6 +927,23 @@ mod tests {
     }
 
     fn build_pack(files: &[(&str, &[u8])], formats: &[(&str, Format)]) -> Arc<thinpack_pack::Pack> {
+        build_pack_with_symlinks(files, formats, &[])
+    }
+
+    fn build_pack_with_symlinks(
+        files: &[(&str, &[u8])],
+        formats: &[(&str, Format)],
+        symlinks: &[(&str, &str)],
+    ) -> Arc<thinpack_pack::Pack> {
+        build_pack_full(files, formats, symlinks, &[])
+    }
+
+    fn build_pack_full(
+        files: &[(&str, &[u8])],
+        formats: &[(&str, Format)],
+        symlinks: &[(&str, &str)],
+        bytecode: &[(&str, BytecodeKind, &[u8])],
+    ) -> Arc<thinpack_pack::Pack> {
         let mut blob = Vec::new();
         let mut manifest = Vec::new();
         manifest.extend_from_slice(&u32::try_from(files.len()).unwrap().to_le_bytes());
@@ -480,7 +967,33 @@ mod tests {
             push_str(&mut manifest, format.name());
         }
         manifest.extend_from_slice(&0u32.to_le_bytes()); // assets
-        manifest.push(1u8); // flags: bytecode_cache = true
+        let mut flags = 1u8;
+        if !symlinks.is_empty() {
+            flags |= 1 << 1;
+        }
+        if !bytecode.is_empty() {
+            flags |= 1 << 2;
+        }
+        manifest.push(flags);
+        if !symlinks.is_empty() {
+            manifest.extend_from_slice(&u32::try_from(symlinks.len()).unwrap().to_le_bytes());
+            for (path, target) in symlinks {
+                push_str(&mut manifest, path);
+                push_str(&mut manifest, target);
+            }
+        }
+        if !bytecode.is_empty() {
+            manifest.extend_from_slice(&u32::try_from(bytecode.len()).unwrap().to_le_bytes());
+            for (path, kind, bytes) in bytecode {
+                let offset = blob.len() as u64;
+                let len = u32::try_from(bytes.len()).unwrap();
+                blob.extend_from_slice(bytes);
+                push_str(&mut manifest, path);
+                manifest.push(*kind as u8);
+                manifest.extend_from_slice(&offset.to_le_bytes());
+                manifest.extend_from_slice(&len.to_le_bytes());
+            }
+        }
 
         let mut payload = Vec::new();
         payload.push(thinpack_pack::Compression::None as u8);
@@ -642,5 +1155,232 @@ mod tests {
         assert!(!is_virtual_path("/__thinpack__extra"));
         assert!(!is_virtual_path("/app"));
         assert!(!is_virtual_path("/app/main.js"));
+    }
+
+    #[test]
+    fn resolves_virtual_symlinks_posix_parent_segments_and_metadata() {
+        let pack = build_pack_with_symlinks(
+            &[
+                ("/__thinpack__/main.js", b"main"),
+                (
+                    "/__thinpack__/node_modules/.pnpm/shared@1.0.0/node_modules/shared/index.js",
+                    b"shared-body",
+                ),
+                (
+                    "/__thinpack__/node_modules/.pnpm/shared@1.0.0/node_modules/sibling.txt",
+                    b"sibling",
+                ),
+                ("/__thinpack__/real/target.js", b"export const x = 1;"),
+            ],
+            &[("/__thinpack__/real/target.js", Format::Esm)],
+            &[
+                (
+                    "/__thinpack__/node_modules/shared",
+                    "/__thinpack__/node_modules/.pnpm/shared@1.0.0/node_modules/shared",
+                ),
+                ("/__thinpack__/link.js", "/__thinpack__/real/target.js"),
+                ("/__thinpack__/chain.js", "/__thinpack__/link.js"),
+            ],
+        );
+        let vfs = Vfs::from_shared(pack).unwrap();
+
+        let canonical_shared =
+            "/__thinpack__/node_modules/.pnpm/shared@1.0.0/node_modules/shared/index.js";
+        assert_eq!(
+            vfs.realpath("/__thinpack__/node_modules/shared/index.js")
+                .as_deref(),
+            Some(canonical_shared)
+        );
+        assert_eq!(
+            FileSystem::realpath(&vfs, Path::new("/__thinpack__/chain.js")).unwrap(),
+            PathBuf::from("/__thinpack__/real/target.js")
+        );
+        // `..` after a symlink cancels the symlink target's last segment (POSIX semantics).
+        assert_eq!(
+            VirtualFiles::read(&vfs, "/__thinpack__/node_modules/shared/../sibling.txt").as_deref(),
+            Some(&b"sibling"[..])
+        );
+        assert!(matches!(
+            FileSystem::read_cow(
+                &vfs,
+                Path::new("/__thinpack__/node_modules/shared/index.js")
+            ),
+            Ok(Cow::Borrowed(b"shared-body"))
+        ));
+        assert_eq!(
+            vfs.format_override(Path::new("/__thinpack__/link.js")),
+            Some(Format::Esm)
+        );
+        assert!(vfs.is_symlink(Path::new("/__thinpack__/node_modules/shared")));
+        assert!(!vfs.is_symlink(Path::new("/__thinpack__/node_modules/shared/")));
+        assert!(!vfs.is_symlink(Path::new("/__thinpack__/real/target.js")));
+        assert_eq!(
+            vfs.readlink("/__thinpack__/chain.js"),
+            Some("/__thinpack__/link.js")
+        );
+        assert_eq!(vfs.readlink("/__thinpack__/link.js/."), None);
+        assert_eq!(
+            entry_pairs(&vfs, "/__thinpack__/node_modules"),
+            vec![(".pnpm".to_owned(), true), ("shared".to_owned(), true)]
+        );
+        let nm_entries = vfs.entries("/__thinpack__/node_modules").unwrap();
+        assert!(!nm_entries[0].is_symlink);
+        assert!(nm_entries[1].is_symlink);
+
+        // VirtualFiles lstat/stat/readlink/realpath and distinct virtual inodes.
+        let chain_lstat = VirtualFiles::lstat(&vfs, "/__thinpack__/chain.js").unwrap();
+        let link_lstat = VirtualFiles::lstat(&vfs, "/__thinpack__/link.js").unwrap();
+        let chain_followed = VirtualFiles::stat(&vfs, "/__thinpack__/chain.js").unwrap();
+        let target_stat = VirtualFiles::stat(&vfs, "/__thinpack__/real/target.js").unwrap();
+        assert!(chain_lstat.is_symlink && !chain_lstat.is_file && !chain_lstat.is_dir);
+        assert_eq!(chain_lstat.len, "/__thinpack__/link.js".len() as u64);
+        assert!(link_lstat.is_symlink);
+        assert_ne!(chain_lstat.ino, link_lstat.ino);
+        assert_ne!(chain_lstat.ino, 0);
+        assert_ne!(link_lstat.ino, 0);
+        assert!(chain_followed.is_file && !chain_followed.is_symlink);
+        assert_eq!(chain_followed.ino, target_stat.ino);
+        assert_eq!(chain_followed.len, target_stat.len);
+
+        let dir_link_lstat =
+            VirtualFiles::lstat(&vfs, "/__thinpack__/node_modules/shared").unwrap();
+        assert!(dir_link_lstat.is_symlink && !dir_link_lstat.is_dir);
+        let dir_link_slash =
+            VirtualFiles::lstat(&vfs, "/__thinpack__/node_modules/shared/").unwrap();
+        assert!(dir_link_slash.is_dir && !dir_link_slash.is_symlink);
+
+        assert_eq!(
+            VirtualFiles::readlink(&vfs, "/__thinpack__/chain.js"),
+            Some("/__thinpack__/link.js")
+        );
+        assert_eq!(
+            VirtualFiles::realpath(&vfs, "/__thinpack__/chain.js").as_deref(),
+            Some("/__thinpack__/real/target.js")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_colliding_dangling_and_cyclic_symlinks() {
+        let base_files: &[(&str, &[u8])] = &[
+            ("/__thinpack__/main.js", b"main"),
+            ("/__thinpack__/dir/a.js", b"a"),
+        ];
+        for (label, symlinks) in [
+            (
+                "escaping link path",
+                &[("/etc/link", "/__thinpack__/main.js")][..],
+            ),
+            (
+                "escaping target",
+                &[("/__thinpack__/link", "/etc/passwd")][..],
+            ),
+            (
+                "non-canonical parent segment",
+                &[("/__thinpack__/dir/../link", "/__thinpack__/main.js")][..],
+            ),
+            (
+                "root as link path",
+                &[("/__thinpack__", "/__thinpack__/dir")][..],
+            ),
+            (
+                "duplicate link path",
+                &[
+                    ("/__thinpack__/dup", "/__thinpack__/main.js"),
+                    ("/__thinpack__/dup", "/__thinpack__/dir"),
+                ][..],
+            ),
+            (
+                "collides with packed file",
+                &[("/__thinpack__/main.js", "/__thinpack__/dir/a.js")][..],
+            ),
+            (
+                "collides with packed dir",
+                &[("/__thinpack__/dir", "/__thinpack__/main.js")][..],
+            ),
+            (
+                "ancestor collides with symlink",
+                &[
+                    ("/__thinpack__/s", "/__thinpack__/dir"),
+                    ("/__thinpack__/s/child", "/__thinpack__/main.js"),
+                ][..],
+            ),
+            (
+                "dangling target",
+                &[("/__thinpack__/link", "/__thinpack__/missing.js")][..],
+            ),
+            (
+                "cyclic symlink loop",
+                &[
+                    ("/__thinpack__/a", "/__thinpack__/b"),
+                    ("/__thinpack__/b", "/__thinpack__/a"),
+                ][..],
+            ),
+        ] {
+            let pack = build_pack_with_symlinks(base_files, &[], symlinks);
+            assert!(
+                Vfs::from_shared(pack).is_err(),
+                "{label} must be rejected by Vfs::from_shared"
+            );
+        }
+    }
+
+    #[test]
+    fn indexes_and_validates_embedded_bytecode_records() {
+        let pack = build_pack_full(
+            &[
+                ("/__thinpack__/main.cjs", b"module.exports = 1;"),
+                ("/__thinpack__/mod.mjs", b"export const x = 2;"),
+            ],
+            &[],
+            &[("/__thinpack__/link.cjs", "/__thinpack__/main.cjs")],
+            &[
+                ("/__thinpack__/main.cjs", BytecodeKind::Script, b"cjs-qbc"),
+                ("/__thinpack__/mod.mjs", BytecodeKind::Module, b"esm-qbc"),
+            ],
+        );
+        let vfs = Vfs::from_shared(pack).unwrap();
+        assert_eq!(
+            vfs.read_bytecode("/__thinpack__/main.cjs", BytecodeKind::Script)
+                .as_deref(),
+            Some(&b"cjs-qbc"[..])
+        );
+        assert_eq!(
+            VirtualFiles::read_bytecode(&vfs, "/__thinpack__/mod.mjs", BytecodeKind::Module)
+                .as_deref(),
+            Some(&b"esm-qbc"[..])
+        );
+        // Kind mismatch, missing file, and symlink alias must all return None.
+        assert!(
+            vfs.read_bytecode("/__thinpack__/main.cjs", BytecodeKind::Module)
+                .is_none()
+        );
+        assert!(
+            vfs.read_bytecode("/__thinpack__/missing.cjs", BytecodeKind::Script)
+                .is_none()
+        );
+        assert!(
+            vfs.read_bytecode("/__thinpack__/link.cjs", BytecodeKind::Script)
+                .is_none()
+        );
+
+        // Non-existent file path and duplicate (path, kind) must be rejected.
+        let missing_file = build_pack_full(
+            &[("/__thinpack__/main.cjs", b"1")],
+            &[],
+            &[],
+            &[("/__thinpack__/ghost.cjs", BytecodeKind::Script, b"bc")],
+        );
+        assert!(Vfs::from_shared(missing_file).is_err());
+
+        let duplicate = build_pack_full(
+            &[("/__thinpack__/main.cjs", b"1")],
+            &[],
+            &[],
+            &[
+                ("/__thinpack__/main.cjs", BytecodeKind::Script, b"a"),
+                ("/__thinpack__/main.cjs", BytecodeKind::Script, b"b"),
+            ],
+        );
+        assert!(Vfs::from_shared(duplicate).is_err());
     }
 }
