@@ -49,6 +49,7 @@ pub(crate) fn pack_command(mut options: Options) -> Result<()> {
         &analyzed.analysis,
         &options.assets,
         &options.conditions,
+        options.strict,
         options.compression,
     )?;
     let (payload_len, total) = bundle::write(
@@ -88,9 +89,14 @@ pub(crate) fn run_command(options: &Options, rest: &[String]) -> Result<i32> {
     let wasm_library = uses_wasm(&analyzed.capabilities)
         .then(|| selection.wasm_library())
         .flatten();
-    let template = selection.resolve(&thinpack_pack::cache_root()?)?;
+    let template = selection.resolve(&thinpack_secure_fs::cache_root()?)?;
     let mut command = Command::new(&template.path);
     command.arg(analyzed.entry).args(rest);
+    if options.conditions.is_empty() {
+        command.env_remove("THINPACK_INTERNAL_CONDITIONS");
+    } else {
+        command.env("THINPACK_INTERNAL_CONDITIONS", options.conditions.join(","));
+    }
     if let Some(library) = wasm_library {
         command.env("THINPACK_INTERNAL_WAMR_LIB", library);
     }
@@ -121,7 +127,7 @@ fn exit_code(status: ExitStatus) -> i32 {
 }
 
 pub(crate) fn templates_command() -> Result<()> {
-    let root = thinpack_pack::cache_root()?;
+    let root = thinpack_secure_fs::cache_root()?;
     let mut entries = link_kit::cached_runtimes(&root, None)
         .filter_map(|path| {
             let cached = templates::inspect_cached(&path, None, None).ok()?;

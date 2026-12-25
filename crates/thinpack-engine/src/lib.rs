@@ -53,6 +53,9 @@ mod test_ops;
 #[cfg(test)]
 mod tests;
 
+/// Re-exported `rquickjs` crate reserved for direct-op glue (`thinpack-ops`)
+/// and direct-op unit tests; not part of the engine-agnostic public API.
+#[doc(hidden)]
 pub use ::rquickjs;
 pub use error::{CoreError, JsError};
 #[cfg(test)]
@@ -61,15 +64,17 @@ pub use extension::{
     DirectOpFuture, DirectOpOutput, Extension, OpDecl, OpMode, OpStateFn, SharedOpState,
 };
 pub use host::{CallbackId, HostCallbackError, HostCallbacks};
-pub use js_util::{file_url_from_path, js_string_literal, path_from_file_url};
+pub use js_util::{
+    file_url_from_path, js_string_literal, path_from_file_url, path_from_file_url_str,
+};
 pub use loader::{ModuleFormat, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule};
 pub use module::{ModuleId, ModuleStatus};
 pub use op_state::{OpState, ResourceId, ResourceTable};
 pub use qjs_backend::{
-    RQuickJsError, array_buffer_raw, big_int_from_string, big_int_to_string, data_view_raw,
-    exception_details, install_wasm_library, install_wasm_library_path, is_plain_object,
-    js_value_to_op_value, make_js_error, make_rejected_promise, op_value_to_js,
-    set_bytecode_cache_dir, throw_js_error, typed_array_raw_inner, value_into_raw,
+    JsModuleHost, RQuickJsError, array_buffer_raw, big_int_from_string, big_int_to_string,
+    data_view_raw, exception_details, install_wasm_library, install_wasm_library_path,
+    is_esm_syntax, is_plain_object, js_value_to_op_value, make_js_error, make_rejected_promise,
+    op_value_to_js, set_bytecode_cache_dir, throw_js_error, typed_array_raw_inner, value_into_raw,
 };
 pub use runtime::{LoopExit, OpOutcome, RuntimeCore, Turn};
 pub use source::{ExtensionFileSource, ExtensionFileSourceCode, SourceError};

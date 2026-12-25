@@ -2912,3 +2912,181 @@ fn realm_run_enforces_timeout_and_restores_handler() {
         started.elapsed()
     );
 }
+
+#[test]
+fn cjs_wrapper_unshifts_line_one_columns_and_deduplicates_exception_display() {
+    let mut core = test_core(Extension::new("cjs-columns"));
+    let prefix = "(function (exports, require, module, __filename, __dirname) {";
+    let error = core
+        .evaluate_named("/app/raw.js", "throw new Error('raw boom')")
+        .expect_err("raw script throws");
+    let raw_display = error.exception().expect("js exception").to_string();
+    assert_eq!(
+        raw_display.matches("Error: raw boom").count(),
+        1,
+        "header must not repeat: {raw_display}"
+    );
+    assert!(
+        raw_display.contains("/app/raw.js:1:11"),
+        "expected unshifted raw column 11: {raw_display}"
+    );
+
+    let callsite_body = r#"const prev = Error.prepareStackTrace; try { Error.prepareStackTrace = (_, f) => f; return new Error("cs").stack; } finally { Error.prepareStackTrace = prev; }"#;
+    let expected_callsite_col = callsite_body.find("Error(\"cs\")").expect("find Error") + 1;
+    let result = eval_text(
+        &mut core,
+        &format!(
+            r#"
+            (() => {{
+              const prefix = "{prefix}";
+              const [fn, err] = __thinpack.core.evalContext(
+                prefix + 'return new Error("line1");\n}})',
+                "/app/cjs-line1.js",
+              );
+              if (err !== null) throw err.thrown;
+              const line1Stack = fn().stack;
+
+              const [fn2, err2] = __thinpack.core.evalContext(
+                prefix + '\nreturn new Error("line2");\n}})',
+                "/app/cjs-line2.js",
+              );
+              if (err2 !== null) throw err2.thrown;
+              const line2Stack = fn2().stack;
+
+              const [fnCallSite, errCallSite] = __thinpack.core.evalContext(
+                prefix + '{callsite_body}\n}})',
+                "/app/cjs-callsite.js",
+              );
+              if (errCallSite !== null) throw errCallSite.thrown;
+              const frames = fnCallSite();
+              const frame = frames.find((entry) => entry.getFileName() === "/app/cjs-callsite.js");
+
+              const [, syntaxErr] = __thinpack.core.evalContext(
+                prefix + 'const x = ;\n}})',
+                "/app/cjs-syntax.js",
+              );
+
+              return JSON.stringify({{
+                line1HasCol12: line1Stack.includes("/app/cjs-line1.js:1:12)"),
+                line1HasShifted: line1Stack.includes("/app/cjs-line1.js:1:73)"),
+                line2HasCol12: line2Stack.includes("/app/cjs-line2.js:2:12)"),
+                callSiteLine: frame.getLineNumber(),
+                callSiteCol: frame.getColumnNumber(),
+                syntaxStack: syntaxErr.thrown.stack,
+              }});
+            }})()
+            "#
+        ),
+    );
+    assert!(result.contains("\"line1HasCol12\":true"), "{result}");
+    assert!(result.contains("\"line1HasShifted\":false"), "{result}");
+    assert!(result.contains("\"line2HasCol12\":true"), "{result}");
+    assert!(result.contains("\"callSiteLine\":1"), "{result}");
+    assert!(
+        result.contains(&format!("\"callSiteCol\":{expected_callsite_col}")),
+        "expected unshifted callsite column {expected_callsite_col}: {result}"
+    );
+    assert!(
+        result.contains("/app/cjs-syntax.js:1:11"),
+        "expected unshifted line 1 syntax error column: {result}"
+    );
+}
+
+#[test]
+fn formats_non_error_throws_and_rich_errors_like_node() {
+    let mut core = test_core(Extension::new("error-formatting"));
+
+    for (source, expected) in [
+        ("throw 'oops'", "oops"),
+        ("throw 42", "42"),
+        ("throw { a: 1, b: 'hi' }", "{ a: 1, b: 'hi' }"),
+        ("throw null", "null"),
+        ("throw undefined", "undefined"),
+        ("throw 123n", "123"),
+        ("throw Symbol('s')", "Symbol(s)"),
+    ] {
+        let error = core.evaluate(source).unwrap_err();
+        let exception = error.exception().expect("thrown exception");
+        assert_eq!(exception.name, "", "source={source}");
+        assert_eq!(exception.to_string(), expected, "source={source}");
+    }
+
+    let _ = core
+        .evaluate("const e = new Error('fail'); e.code = 'E_CUSTOM'; e.extra = { x: 1 }; throw e")
+        .unwrap_err();
+    let custom_text = core
+        .take_formatted_exception()
+        .expect("formatted custom err");
+    assert!(custom_text.starts_with("Error: fail\n"), "{custom_text}");
+    assert!(
+        !custom_text.starts_with("Error [E_CUSTOM]:"),
+        "plain user code must render in properties block, not header: {custom_text}"
+    );
+    assert!(custom_text.contains("code: 'E_CUSTOM'"), "{custom_text}");
+    assert!(custom_text.contains("extra: { x: 1 }"), "{custom_text}");
+
+    let _ = core
+        .evaluate("throw new Error('outer', { cause: new Error('inner') })")
+        .unwrap_err();
+    let cause_text = core
+        .take_formatted_exception()
+        .expect("formatted cause err");
+    assert!(cause_text.contains("Error: outer"), "{cause_text}");
+    assert!(cause_text.contains("[cause]: Error: inner"), "{cause_text}");
+
+    let _ = core
+        .evaluate("throw new AggregateError([new Error('a'), new TypeError('b')], 'many')")
+        .unwrap_err();
+    let agg_text = core.take_formatted_exception().expect("formatted agg err");
+    assert!(agg_text.contains("AggregateError: many"), "{agg_text}");
+    assert!(agg_text.contains("[errors]: ["), "{agg_text}");
+    assert!(agg_text.contains("Error: a"), "{agg_text}");
+    assert!(agg_text.contains("TypeError: b"), "{agg_text}");
+}
+
+#[test]
+fn js_module_host_invokes_global_helpers_and_reports_errors() {
+    let runtime = rquickjs::Runtime::new().expect("runtime");
+    let context = rquickjs::Context::full(&runtime).expect("context");
+    context.with(|ctx| {
+        ctx.eval::<(), _>(
+            r#"
+            globalThis.__ok = (a, b) => `${a}:${b}`;
+            globalThis.__notFn = 42;
+            globalThis.__nonString = () => 123;
+            globalThis.__throws = () => {
+              const err = new RangeError("bad arg");
+              err.code = "ERR_BAD";
+              throw err;
+            };
+            "#,
+        )
+        .expect("setup globals");
+
+        let host = crate::JsModuleHost::new(&ctx);
+        assert_eq!(
+            host.call_global("__ok", &["hello", "world"]).expect("ok"),
+            "hello:world"
+        );
+
+        let missing = host.call_global("__missing", &[]).unwrap_err();
+        assert_eq!(missing.name, "TypeError");
+        assert!(missing.message.contains("not defined"), "{missing}");
+
+        let not_fn = host.call_global("__notFn", &[]).unwrap_err();
+        assert_eq!(not_fn.name, "TypeError");
+        assert!(not_fn.message.contains("not a function"), "{not_fn}");
+
+        let non_str = host.call_global("__nonString", &[]).unwrap_err();
+        assert_eq!(non_str.name, "TypeError");
+        assert!(
+            non_str.message.contains("must return a string"),
+            "{non_str}"
+        );
+
+        let thrown = host.call_global("__throws", &[]).unwrap_err();
+        assert_eq!(thrown.name, "RangeError");
+        assert_eq!(thrown.message, "bad arg");
+        assert_eq!(thrown.code.as_deref(), Some("ERR_BAD"));
+    });
+}

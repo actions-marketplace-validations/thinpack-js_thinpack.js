@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use thinpack_core::internal_env;
 use thinpack_core::worker::{WorkerContext, WorkerEntry};
 use thinpack_core::{
     Assets, BACKEND, BuiltinSources, Error, Invocation, IsMainIsolate, IsolateInputs, Runtime,
@@ -61,13 +62,6 @@ fn validate_pack(pack: &Pack) -> Result<(), String> {
 
 /// Matches `process.version` in `crates/node/process/src/process.js`.
 pub(crate) const NODE_VERSION: &str = "v26.13.1";
-/// Environment keys the packed runtime consumes and removes before user code runs.
-const FORK_ENTRY_ENV: &str = "THINPACK_INTERNAL_FORK_ENTRY";
-const FORK_ARGV0_ENV: &str = "THINPACK_INTERNAL_FORK_ARGV0";
-const FORK_EXEC_ARGV_ENV: &str = "THINPACK_INTERNAL_FORK_EXEC_ARGV";
-const NODE_QUERY_ENV: &str = "THINPACK_INTERNAL_NODE_QUERY";
-const SELF_EXEC_ENV: &str = "THINPACK_INTERNAL_SELF_EXEC";
-const SELF_SCRIPT_ENV: &str = "THINPACK_INTERNAL_SELF_SCRIPT";
 /// One self-exec carrying Node CLI options is indistinguishable from an app's
 /// own leading `--require`/`--import` option; a second nested one is re-execution
 /// and is rejected before the app can spawn again.
@@ -88,27 +82,24 @@ fn take_startup_env() -> StartupEnv {
     // to run a different module. Read the request before the pack is validated
     // and remove it so user code never observes the runtime's internal variables.
     let env = StartupEnv {
-        fork_entry: std::env::var_os(FORK_ENTRY_ENV).map(PathBuf::from),
-        fork_argv0: std::env::var(FORK_ARGV0_ENV).ok(),
-        fork_exec_argv: std::env::var(FORK_EXEC_ARGV_ENV)
+        fork_entry: std::env::var_os(internal_env::FORK_ENTRY).map(PathBuf::from),
+        fork_argv0: std::env::var(internal_env::FORK_ARGV0).ok(),
+        fork_exec_argv: std::env::var(internal_env::FORK_EXEC_ARGV)
             .ok()
             .map_or_default(|value| value.split('\0').map(str::to_owned).collect()),
-        node_query: std::env::var(NODE_QUERY_ENV).ok(),
+        node_query: std::env::var(internal_env::NODE_QUERY).ok(),
         node_options: std::env::var("NODE_OPTIONS").ok(),
-        self_script: std::env::var_os(SELF_SCRIPT_ENV).is_some(),
-        self_exec_depth: std::env::var(SELF_EXEC_ENV)
+        self_script: std::env::var_os(internal_env::SELF_SCRIPT).is_some(),
+        self_exec_depth: std::env::var(internal_env::SELF_EXEC)
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(0),
     };
     // SAFETY: startup is single-threaded and no user code has run yet.
     unsafe {
-        std::env::remove_var(FORK_ENTRY_ENV);
-        std::env::remove_var(FORK_ARGV0_ENV);
-        std::env::remove_var(FORK_EXEC_ARGV_ENV);
-        std::env::remove_var(NODE_QUERY_ENV);
-        std::env::remove_var(SELF_EXEC_ENV);
-        std::env::remove_var(SELF_SCRIPT_ENV);
+        for key in internal_env::ALL {
+            std::env::remove_var(key);
+        }
     }
     env
 }
@@ -325,16 +316,48 @@ pub(crate) fn run(
     assets: Assets,
     invocation: Option<Invocation>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let eval_source = match &input {
+        Main::Eval(source) | Main::WorkerEval(source) => Some(source.clone()),
+        Main::File(_) => None,
+    };
+    run_with_eval_source(input, fs, assets, invocation, eval_source.as_deref())
+}
+
+pub(crate) fn run_print_eval(
+    source: String,
+    fs: ModuleFs,
+    assets: Assets,
+    invocation: Option<Invocation>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_eval_source(Main::Eval(source), fs, assets, invocation, None)
+}
+
+fn run_with_eval_source(
+    input: Main,
+    fs: ModuleFs,
+    assets: Assets,
+    invocation: Option<Invocation>,
+    eval_source: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     prepare_run(&fs, &assets);
     let entry = match &input {
         Main::File(path) => Some((path.clone(), thinpack_loader::is_esm(path, &fs))),
         Main::Eval(_) | Main::WorkerEval(_) => None,
     };
-    event_loop(registry::needs_io())?.block_on(async move {
-        let mut runtime = isolate_runtime(input, &fs, assets, true, true, invocation, None)?;
-        execute(&mut runtime, entry).await
-    })?;
-    Ok(())
+    let error_fs = fs.clone();
+    event_loop(registry::needs_io())?
+        .block_on(async move {
+            let mut runtime = isolate_runtime(input, &fs, assets, true, true, invocation, None)
+                .map_err(|error| error.to_string())?;
+            execute(&mut runtime, entry).await.map_err(|error| {
+                let rendered = runtime
+                    .core()
+                    .take_formatted_exception()
+                    .unwrap_or_else(|| error.to_string());
+                crate::error_format::format_rendered_error(&rendered, &error_fs, eval_source)
+            })
+        })
+        .map_err(Into::into)
 }
 
 pub(crate) fn run_eval_module(
@@ -345,22 +368,36 @@ pub(crate) fn run_eval_module(
 ) -> Result<(), Box<dyn std::error::Error>> {
     prepare_run(&fs, &assets);
     let source = source.to_owned();
-    event_loop(registry::needs_io())?.block_on(async move {
-        let mut runtime = isolate_runtime(
-            Main::Eval(source.clone()),
-            &fs,
-            assets,
-            true,
-            true,
-            invocation,
-            None,
-        )?;
-        let specifier = eval_module_specifier();
-        runtime.run_esm_source(&specifier, &source).await?;
-        runtime.execute_script("<finish>", "__thinpack_finish()")?;
-        Ok::<(), Error>(())
-    })?;
-    Ok(())
+    let eval_source = source.clone();
+    let error_fs = fs.clone();
+    event_loop(registry::needs_io())?
+        .block_on(async move {
+            let mut runtime = isolate_runtime(
+                Main::Eval(source.clone()),
+                &fs,
+                assets,
+                true,
+                true,
+                invocation,
+                None,
+            )
+            .map_err(|error| error.to_string())?;
+            let specifier = eval_module_specifier();
+            let outcome = async {
+                runtime.run_esm_source(&specifier, &source).await?;
+                runtime.execute_script("<finish>", "__thinpack_finish()")?;
+                Ok::<(), Error>(())
+            }
+            .await;
+            outcome.map_err(|error| {
+                let rendered = runtime
+                    .core()
+                    .take_formatted_exception()
+                    .unwrap_or_else(|| error.to_string());
+                crate::error_format::format_rendered_error(&rendered, &error_fs, Some(&eval_source))
+            })
+        })
+        .map_err(Into::into)
 }
 
 fn event_loop(enable_io: bool) -> Result<tokio::runtime::Runtime, std::io::Error> {
