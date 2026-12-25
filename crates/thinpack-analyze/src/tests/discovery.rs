@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use crate::{TargetPlatform, analyze, analyze_for_target};
+use crate::{TargetPlatform, analyze};
 
-use super::{MemoryFs, analyze_target_with_dirs, analyze_with_dirs};
+use super::{MemoryFs, analyze_for_target, analyze_target_with_dirs, analyze_with_dirs};
 
 fn yargs_package() -> [(&'static str, &'static str); 2] {
     [
@@ -428,7 +428,7 @@ fn node_gyp_build_selects_warns_or_skips_dynamic_directories() {
     assert!(
         matches!(
             &warning.hint,
-            Some(crate::WarningHint::IncludeOrAssetPath(path))
+            Some(crate::WarningHint::IncludeSpecificPath(path))
                 if path
                     .to_string_lossy()
                     .replace('\\', "/")
@@ -653,7 +653,7 @@ fn require_addon_handles_matching_direct_missing_and_dynamic_calls() {
     assert!(
         matches!(
             &warning.hint,
-            Some(crate::WarningHint::IncludeOrAssetPath(path))
+            Some(crate::WarningHint::IncludeSpecificPath(path))
                 if path.to_string_lossy().replace('\\', "/")
                     == "/app/node_modules/widget/prebuilds/linux-x64"
         ),
@@ -1142,4 +1142,40 @@ module.exports = require(find(path.resolve(__dirname, 'package.json')));
         .find(|warning| warning.message.contains("node-pre-gyp package"))
         .unwrap_or_else(|| panic!("expected node-pre-gyp warning: {:?}", missing.warnings));
     assert!(!warning.strict, "{warning:?}");
+}
+
+#[test]
+fn pkg_assets_brace_glob_patterns_expand_all_alternatives() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/package.json",
+            r#"{"name":"app","pkg":{"assets":["assets/**/*.{json,wasm}"]}}"#,
+        ),
+        ("/app/main.js", "console.log('ready');\n"),
+        ("/app/assets/data/schema.json", "{}"),
+        ("/app/assets/bin/core.wasm", "wasm"),
+        ("/app/assets/notes.txt", "ignored"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/assets/data/schema.json")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/assets/bin/core.wasm")),
+        "{:?}",
+        analysis.data_files
+    );
+    assert!(
+        !analysis
+            .data_files
+            .contains(Path::new("/app/assets/notes.txt")),
+        "{:?}",
+        analysis.data_files
+    );
 }

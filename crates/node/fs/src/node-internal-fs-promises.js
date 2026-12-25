@@ -149,11 +149,6 @@ function lazyLoadWatchers() {
   return fsWatchers ??= require('node:thinpack/internal/fs/watchers');
 }
 
-let nonNativeWatcher;
-function lazyLoadNonNativeWatcher() {
-  return nonNativeWatcher ??= require('node:thinpack/internal/fs/recursive_watch');
-}
-
 // Lazy loaded to avoid circular dependency.
 let fsStreams;
 function lazyFsStreams() {
@@ -1643,21 +1638,25 @@ async function* _watch(filename, options = kEmptyObject) {
   }
   validateObject(options, 'options');
 
+  const path = getValidatedPath(filename);
+
   if (options.recursive != null) {
     validateBoolean(options.recursive, 'options.recursive');
-
-    // TODO(anonrig): Remove non-native watcher when/if libuv supports recursive.
-    // As of November 2022, libuv does not support recursive file watch on all platforms,
-    // e.g. Linux due to the limitations of inotify.
-    if (options.recursive && !isMacOS && !isWindows) {
-      const watcher = new (lazyLoadNonNativeWatcher().FSWatcher)(options);
-      watcher[lazyLoadWatchers().kFSWatchStart](filename);
-      yield* watcher;
-      return;
-    }
+  }
+  if (options.persistent != null) {
+    validateBoolean(options.persistent, 'options.persistent');
+  }
+  if (options.signal != null) {
+    validateAbortSignal(options.signal, 'options.signal');
+  }
+  if (options.throwIfNoEntry != null) {
+    validateBoolean(options.throwIfNoEntry, 'options.throwIfNoEntry');
+  }
+  if (options.encoding != null && typeof options.encoding !== 'string') {
+    throw new ERR_INVALID_ARG_VALUE('options.encoding', options.encoding);
   }
 
-  yield* lazyLoadWatchers().watch(filename, options);
+  yield* lazyLoadWatchers().watch(path, options);
 }
 
 const lazyGlob = getLazy(() => require('node:thinpack/internal/fs/glob').Glob);

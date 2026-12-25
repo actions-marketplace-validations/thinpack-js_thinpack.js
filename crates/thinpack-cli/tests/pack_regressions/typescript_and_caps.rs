@@ -81,26 +81,26 @@ fn typescript_is_stripped_into_the_payload() {
         .expect("packed JavaScript is UTF-8")
     };
 
-    assert_eq!(pack.manifest.entry, "/app/main.ts");
-    assert!(!contents("/app/main.ts").contains(": string"));
-    assert!(contents("/app/main.ts").contains("greet(name)"));
-    assert!(!contents("/app/helper.ts").contains(": string"));
-    assert!(contents("/app/helper.ts").contains("return `hello ${name}`;"));
+    assert_eq!(pack.manifest.entry, "/__thinpack__/main.ts");
+    assert!(!contents("/__thinpack__/main.ts").contains(": string"));
+    assert!(contents("/__thinpack__/main.ts").contains("greet(name)"));
+    assert!(!contents("/__thinpack__/helper.ts").contains(": string"));
+    assert!(contents("/__thinpack__/helper.ts").contains("return `hello ${name}`;"));
     // Declaration files are data the app may read, not modules: keep them
     // byte for byte even though their last extension is TypeScript.
     assert_eq!(
-        contents("/app/types.d.ts"),
+        contents("/__thinpack__/types.d.ts"),
         "declare const answer: number;\n"
     );
     assert_eq!(
-        contents("/app/node_modules/pkg/types.d.ts"),
+        contents("/__thinpack__/node_modules/pkg/types.d.ts"),
         "declare const installed: number;\n"
     );
     assert!(
         pack.manifest
             .files
             .iter()
-            .any(|file| file.path == "/app/package.json"),
+            .any(|file| file.path == "/__thinpack__/package.json"),
         "the package scope is packed"
     );
 }
@@ -467,7 +467,7 @@ fn compression_modes_pack_and_decode() {
             .manifest
             .files
             .iter()
-            .find(|file| file.path == "/app/main.js")
+            .find(|file| file.path == "/__thinpack__/main.js")
             .expect("packed entry");
         assert_eq!(
             pack.slice_of(packed_entry).as_deref(),
@@ -651,6 +651,263 @@ fn comma_delimited_overrides_report_unknown_names() {
     );
     assert!(!error.contains("unknown_without_module,dns"), "{error}");
     assert!(error.contains("thinpack capabilities"), "{error}");
+}
+
+#[test]
+fn without_rejects_ambient_modules_and_hard_dependencies() {
+    let directory = TempDir::new("without-invariants");
+    let hello = directory.path().join("hello.js");
+    fs::write(&hello, "console.log('hello');\n").expect("write hello entry");
+    let net = directory.path().join("net.js");
+    fs::write(&net, "fetch('https://example.com');\n").expect("write fetch entry");
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+
+    // Ambient modules and their transitive hard deps cannot be excluded.
+    for (module, expected_detail) in [
+        ("url", "ambient"),
+        ("process", "ambient"),
+        ("querystring", "url"),
+    ] {
+        let result = run_pack(
+            cli,
+            directory.path(),
+            &hello,
+            &["--list-capabilities", "--without", module],
+        );
+        assert!(
+            !result.status.success(),
+            "--without {module} must fail:\n{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(module) && stderr.contains(expected_detail),
+            "--without {module}: {stderr}"
+        );
+    }
+
+    // Hard dependency `tls` of active `fetch` cannot be excluded alone.
+    let tls_conflict = run_pack(
+        cli,
+        directory.path(),
+        &net,
+        &["--list-capabilities", "--without", "tls"],
+    );
+    assert!(
+        !tls_conflict.status.success(),
+        "--without tls with fetch must fail"
+    );
+    let stderr = String::from_utf8_lossy(&tls_conflict.stderr);
+    assert!(
+        stderr.contains("tls") && stderr.contains("fetch") && stderr.contains("--without"),
+        "{stderr}"
+    );
+
+    // Excluding both `tls` and `fetch` succeeds cleanly.
+    let without_both = run_pack(
+        cli,
+        directory.path(),
+        &net,
+        &[
+            "--list-capabilities",
+            "--without",
+            "tls",
+            "--without",
+            "fetch",
+        ],
+    );
+    assert!(
+        without_both.status.success(),
+        "--without tls --without fetch failed:\n{}",
+        String::from_utf8_lossy(&without_both.stderr)
+    );
+    let names = listed_capabilities(&without_both.stdout);
+    assert!(!names.iter().any(|name| name == "fetch"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "tls"), "{names:?}");
+
+    // `http2` is an optional dependency of `fetch`, so `--without http2` succeeds.
+    let without_http2 = run_pack(
+        cli,
+        directory.path(),
+        &net,
+        &["--list-capabilities", "--without", "http2"],
+    );
+    assert!(
+        without_http2.status.success(),
+        "--without http2 with fetch failed:\n{}",
+        String::from_utf8_lossy(&without_http2.stderr)
+    );
+    let names = listed_capabilities(&without_http2.stdout);
+    assert!(names.iter().any(|name| name == "fetch"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "http2"), "{names:?}");
+}
+
+#[test]
+fn without_reports_transitive_dependents_for_multi_hop_conflicts() {
+    let directory = TempDir::new("without-transitive");
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+
+    // Multi-hop hard dependencies report all transitive dependents so the
+    // suggested `--without` list succeeds on the first try.
+    let https_entry = directory.path().join("https.js");
+    fs::write(&https_entry, "require('node:https');\n").expect("write https entry");
+    let https_net = run_pack(
+        cli,
+        directory.path(),
+        &https_entry,
+        &["--list-capabilities", "--without", "net"],
+    );
+    assert!(
+        !https_net.status.success(),
+        "--without net with https must fail"
+    );
+    let stderr = String::from_utf8_lossy(&https_net.stderr);
+    assert!(
+        stderr.contains("`net`")
+            && stderr.contains("`http`")
+            && stderr.contains("`https`")
+            && stderr.contains("`tls`")
+            && stderr.contains("--without net,http,https,tls"),
+        "{stderr}"
+    );
+    let https_suggested = run_pack(
+        cli,
+        directory.path(),
+        &https_entry,
+        &["--list-capabilities", "--without", "net,http,https,tls"],
+    );
+    assert!(
+        https_suggested.status.success(),
+        "suggested --without net,http,https,tls failed:\n{}",
+        String::from_utf8_lossy(&https_suggested.stderr)
+    );
+    let names = listed_capabilities(&https_suggested.stdout);
+    for removed in ["net", "http", "https", "tls"] {
+        assert!(!names.iter().any(|name| name == removed), "{names:?}");
+    }
+
+    let cluster_entry = directory.path().join("cluster.js");
+    fs::write(&cluster_entry, "require('node:cluster');\n").expect("write cluster entry");
+    let cluster_sd = run_pack(
+        cli,
+        directory.path(),
+        &cluster_entry,
+        &["--list-capabilities", "--without", "string_decoder"],
+    );
+    assert!(
+        !cluster_sd.status.success(),
+        "--without string_decoder with cluster must fail"
+    );
+    let stderr = String::from_utf8_lossy(&cluster_sd.stderr);
+    assert!(
+        stderr.contains("`string_decoder`")
+            && stderr.contains("`cluster`")
+            && stderr.contains("`net`")
+            && stderr.contains("`stream`")
+            && stderr.contains("--without string_decoder,cluster,net,stream"),
+        "{stderr}"
+    );
+    let cluster_suggested = run_pack(
+        cli,
+        directory.path(),
+        &cluster_entry,
+        &[
+            "--list-capabilities",
+            "--without",
+            "string_decoder,cluster,net,stream",
+        ],
+    );
+    assert!(
+        cluster_suggested.status.success(),
+        "suggested --without string_decoder,cluster,net,stream failed:\n{}",
+        String::from_utf8_lossy(&cluster_suggested.stderr)
+    );
+}
+
+#[test]
+fn with_and_without_overrides_enforce_hard_dependencies() {
+    let directory = TempDir::new("with-and-without");
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+    let hello = directory.path().join("hello.js");
+    fs::write(&hello, "console.log('hello');\n").expect("write hello entry");
+
+    let with_https_without_tls = run_pack(
+        cli,
+        directory.path(),
+        &hello,
+        &["--list-capabilities", "--with", "https", "--without", "tls"],
+    );
+    assert!(
+        !with_https_without_tls.status.success(),
+        "--with https --without tls must fail"
+    );
+    let stderr = String::from_utf8_lossy(&with_https_without_tls.stderr);
+    assert!(
+        stderr.contains("`tls`") && stderr.contains("`https`"),
+        "{stderr}"
+    );
+
+    let with_dns_without_dns = run_pack(
+        cli,
+        directory.path(),
+        &hello,
+        &["--list-capabilities", "--with", "dns", "--without", "dns"],
+    );
+    assert!(
+        with_dns_without_dns.status.success(),
+        "--with dns --without dns failed:\n{}",
+        String::from_utf8_lossy(&with_dns_without_dns.stderr)
+    );
+    let names = listed_capabilities(&with_dns_without_dns.stdout);
+    assert!(!names.iter().any(|name| name == "dns"), "{names:?}");
+}
+
+#[test]
+fn pack_accepts_no_bytecode_cache_flag() {
+    let directory = TempDir::new("pack-no-bytecode-cache");
+    let entry = directory.path().join("main.js");
+    fs::write(&entry, "console.log('ok');\n").expect("write entry");
+    fake_link_kit(
+        &directory.path().join("link-kit"),
+        env!("CARGO_PKG_VERSION"),
+    );
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+
+    let default_output = directory.path().join("packed-default");
+    let default_output_arg = default_output.to_str().expect("output path is UTF-8");
+    let packed_default = run_pack(
+        cli,
+        directory.path(),
+        &entry,
+        &["--output", default_output_arg],
+    );
+    assert!(
+        packed_default.status.success(),
+        "default pack failed:\n{}",
+        String::from_utf8_lossy(&packed_default.stderr)
+    );
+    let default_manifest = thinpack_pack::read_manifest_from_executable(&default_output)
+        .expect("read default manifest")
+        .expect("default packed payload");
+    assert!(default_manifest.bytecode_cache);
+
+    let output = directory.path().join("packed-app");
+    let output_arg = output.to_str().expect("output path is UTF-8");
+    let packed = run_pack(
+        cli,
+        directory.path(),
+        &entry,
+        &["--no-bytecode-cache", "--output", output_arg],
+    );
+    assert!(
+        packed.status.success(),
+        "pack --no-bytecode-cache failed:\n{}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+    let manifest = thinpack_pack::read_manifest_from_executable(&output)
+        .expect("read no-bytecode-cache manifest")
+        .expect("no-bytecode-cache packed payload");
+    assert!(!manifest.bytecode_cache);
 }
 
 fn executable_compression(path: &Path) -> u8 {

@@ -2,7 +2,7 @@
 //! WAMR shared library.
 
 use std::env;
-use std::ffi::{OsString, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::mem::size_of;
@@ -380,9 +380,12 @@ struct Runtime {
 
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
+type EmbeddedLoader = Box<dyn FnOnce() -> Option<Vec<u8>> + Send + Sync>;
+
 enum ProvidedLibrary {
     Path(PathBuf),
     Embedded(Vec<u8>),
+    EmbeddedLazy(std::sync::Mutex<Option<EmbeddedLoader>>),
 }
 
 static PROVIDED_LIBRARY: OnceLock<ProvidedLibrary> = OnceLock::new();
@@ -393,6 +396,19 @@ static PROVIDED_LIBRARY: OnceLock<ProvidedLibrary> = OnceLock::new();
 /// WebAssembly operation first needs the runtime.
 pub fn install_embedded_library(bytes: Vec<u8>) {
     let _ = PROVIDED_LIBRARY.set(ProvidedLibrary::Embedded(bytes));
+}
+
+/// Registers a lazy loader for an embedded WAMR shared library image.
+///
+/// Unlike [`install_embedded_library`], the closure is only invoked on the first
+/// WebAssembly operation that initializes the runtime, avoiding eager multi-MB
+/// copies on startup when WebAssembly is unused.
+pub fn install_embedded_library_loader(
+    loader: impl FnOnce() -> Option<Vec<u8>> + Send + Sync + 'static,
+) {
+    let _ = PROVIDED_LIBRARY.set(ProvidedLibrary::EmbeddedLazy(std::sync::Mutex::new(Some(
+        Box::new(loader),
+    ))));
 }
 
 /// Registers a host path to a WAMR shared library for the process.
@@ -417,7 +433,7 @@ fn api() -> &'static WamrApi {
 
 enum CandidateLocation {
     Path(PathBuf),
-    Embedded(&'static [u8]),
+    Embedded(std::borrow::Cow<'static, [u8]>),
 }
 
 struct Candidate {
@@ -448,27 +464,23 @@ fn describe_load_error(error: &libloading::Error) -> String {
 }
 
 fn load_candidate(candidate: &Candidate) -> Result<Runtime, String> {
-    let library = match &candidate.location {
+    match &candidate.location {
         CandidateLocation::Path(path) => {
             // SAFETY: loading a shared library executes its initializers. The
             // library is selected by the embedder via `THINPACK_WAMR_LIB`,
             // an embedded payload, or standard runtime search locations, and
             // stays loaded for the process lifetime.
-            unsafe { Library::new(path.as_os_str()) }.map_err(|error| {
+            let library = unsafe { Library::new(path.as_os_str()) }.map_err(|error| {
                 format!("failed to open library: {}", describe_load_error(&error))
-            })?
+            })?;
+            let api = WamrApi::resolve(&library)?;
+            Ok(Runtime {
+                _library: library,
+                api,
+            })
         }
-        CandidateLocation::Embedded(bytes) => {
-            let path = materialize_embedded_library(bytes)
-                .map_err(|error| format!("failed to materialize embedded library: {error}"))?;
-            open_embedded_library(&path, bytes)?
-        }
-    };
-    let api = WamrApi::resolve(&library)?;
-    Ok(Runtime {
-        _library: library,
-        api,
-    })
+        CandidateLocation::Embedded(bytes) => load_embedded_library(bytes),
+    }
 }
 
 #[cfg(unix)]
@@ -613,8 +625,21 @@ fn library_candidates() -> Vec<Candidate> {
             }),
             ProvidedLibrary::Embedded(bytes) => candidates.push(Candidate {
                 description: format!("embedded WAMR 2.4.6 library ({} bytes)", bytes.len()),
-                location: CandidateLocation::Embedded(bytes.as_slice()),
+                location: CandidateLocation::Embedded(std::borrow::Cow::Borrowed(bytes.as_slice())),
             }),
+            ProvidedLibrary::EmbeddedLazy(loader) => {
+                let bytes = loader
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .and_then(|load| load());
+                if let Some(bytes) = bytes {
+                    candidates.push(Candidate {
+                        description: format!("embedded WAMR 2.4.6 library ({} bytes)", bytes.len()),
+                        location: CandidateLocation::Embedded(std::borrow::Cow::Owned(bytes)),
+                    });
+                }
+            }
         }
     }
     if let Ok(executable) = env::current_exe()
@@ -637,29 +662,65 @@ fn library_candidates() -> Vec<Candidate> {
     candidates
 }
 
-fn materialize_embedded_library(bytes: &[u8]) -> Result<PathBuf, String> {
+fn load_embedded_library(bytes: &[u8]) -> Result<Runtime, String> {
+    let directories = embedded_library_directories();
+    let fallback = fallback_library_directory_in(&env::temp_dir());
+    load_embedded_library_from(bytes, &directories, &fallback, |path, bytes| {
+        let library = open_embedded_library(path, bytes)?;
+        let api = WamrApi::resolve(&library)?;
+        Ok(Runtime {
+            _library: library,
+            api,
+        })
+    })
+}
+
+fn load_embedded_library_from<T>(
+    bytes: &[u8],
+    directories: &[PathBuf],
+    fallback: &Path,
+    mut open: impl FnMut(&Path, &[u8]) -> Result<T, String>,
+) -> Result<T, String> {
     let hash = fnv1a64(bytes);
     let file_name = format!("libiwasm-2.4.6-{hash:016x}.{}", library_extension());
-    let fallback = fallback_library_directory_in(&env::temp_dir());
     let mut failures = Vec::new();
-    for directory in embedded_library_directories() {
+    for directory in directories {
         let tighten_existing = directory != fallback;
-        if let Err(error) = prepare_private_directory(&directory, tighten_existing) {
+        if let Err(error) = prepare_private_directory(directory, tighten_existing) {
             failures.push(format!("{}: {error}", directory.display()));
             continue;
         }
         let path = directory.join(&file_name);
-        if cached_library_matches(&path, bytes.len()) {
-            return Ok(path);
-        }
-        match write_embedded_library(bytes, &directory, &path) {
-            Ok(path) => return Ok(path),
-            Err(error) => failures.push(format!("{}: {error}", path.display())),
+        let (path, freshly_written) = if cached_library_matches(&path, bytes.len()) {
+            (path, false)
+        } else {
+            match write_embedded_library(bytes, directory, &path) {
+                Ok((path, freshly_written)) => (path, freshly_written),
+                Err(error) => {
+                    failures.push(format!("{}: {error}", path.display()));
+                    continue;
+                }
+            }
+        };
+        match open(&path, bytes) {
+            Ok(loaded) => return Ok(loaded),
+            Err(error) => {
+                if freshly_written {
+                    let _ = fs::remove_file(&path);
+                }
+                failures.push(format!("{}: {error}", path.display()));
+            }
         }
     }
-    Err(format!(
-        "cannot write the embedded library to a cache directory: {}",
+    let tried = if failures.is_empty() {
+        "no candidate cache directories available".to_owned()
+    } else {
         failures.join("; ")
+    };
+    Err(format!(
+        "failed to materialize and load embedded library (tried: {tried}); \
+         set THINPACK_WAMR_LIB to a WAMR shared library path or THINPACK_CACHE \
+         to a directory on an executable-permitted filesystem"
     ))
 }
 
@@ -691,7 +752,11 @@ fn cached_library_matches(path: &Path, expected_len: usize) -> bool {
     true
 }
 
-fn write_embedded_library(bytes: &[u8], directory: &Path, path: &Path) -> io::Result<PathBuf> {
+fn write_embedded_library(
+    bytes: &[u8],
+    directory: &Path,
+    path: &Path,
+) -> io::Result<(PathBuf, bool)> {
     let suffix = format!(".{}", library_extension());
     let mut temporary = tempfile::Builder::new()
         .prefix(".thinpack-wamr-")
@@ -709,35 +774,24 @@ fn write_embedded_library(bytes: &[u8], directory: &Path, path: &Path) -> io::Re
     #[cfg(windows)]
     {
         if cached_library_matches(path, bytes.len()) {
-            return Ok(path.to_path_buf());
+            return Ok((path.to_path_buf(), false));
         }
         let _ = fs::remove_file(path);
     }
     temporary
         .persist(path)
-        .map(|_| path.to_path_buf())
+        .map(|_| (path.to_path_buf(), true))
         .map_err(|error| error.error)
 }
 
 fn embedded_library_directories() -> Vec<PathBuf> {
-    embedded_library_directories_from(
-        env::var_os("THINPACK_CACHE"),
-        dirs::cache_dir(),
-        &env::temp_dir(),
-    )
+    embedded_library_directories_from(thinpack_secure_fs::cache_root().ok(), &env::temp_dir())
 }
 
-fn embedded_library_directories_from(
-    thinpack_cache: Option<OsString>,
-    system_cache: Option<PathBuf>,
-    temp_dir: &Path,
-) -> Vec<PathBuf> {
+fn embedded_library_directories_from(cache_root: Option<PathBuf>, temp_dir: &Path) -> Vec<PathBuf> {
     let mut directories = Vec::new();
-    if let Some(root) = thinpack_cache.filter(|value| !value.is_empty()) {
-        directories.push(PathBuf::from(root).join("wasm"));
-    }
-    if let Some(root) = system_cache.filter(|path| !path.as_os_str().is_empty()) {
-        directories.push(root.join("thinpack").join("wasm"));
+    if let Some(root) = cache_root.filter(|path| !path.as_os_str().is_empty()) {
+        directories.push(root.join("wasm"));
     }
     directories.push(fallback_library_directory_in(temp_dir));
     directories.dedup();
@@ -926,19 +980,16 @@ pub(crate) fn new_trap(store: *mut RawStore, message: &str) -> *mut RawTrap {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
-    #[cfg(unix)]
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    #[cfg(unix)]
-    use super::write_embedded_library;
-    use super::{embedded_library_directories_from, fallback_library_directory_in};
+    use super::{
+        embedded_library_directories_from, fallback_library_directory_in,
+        load_embedded_library_from, write_embedded_library,
+    };
 
-    #[cfg(unix)]
     struct TestDirectory(PathBuf);
 
-    #[cfg(unix)]
     impl TestDirectory {
         fn new(label: &str) -> Self {
             use std::sync::atomic::{AtomicU32, Ordering};
@@ -958,7 +1009,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     impl Drop for TestDirectory {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
@@ -969,28 +1019,20 @@ mod tests {
     fn embedded_library_directories_follow_cache_precedence() {
         let temp = Path::new("/tmp");
         assert_eq!(
-            embedded_library_directories_from(
-                Some(OsString::from("/cache")),
-                Some(PathBuf::from("/xdg")),
-                temp,
-            ),
+            embedded_library_directories_from(Some(PathBuf::from("/cache")), temp),
             vec![
                 Path::new("/cache").join("wasm"),
-                Path::new("/xdg").join("thinpack").join("wasm"),
                 fallback_library_directory_in(temp),
             ]
         );
 
         assert_eq!(
-            embedded_library_directories_from(None, Some(PathBuf::from("/xdg")), temp),
-            vec![
-                Path::new("/xdg").join("thinpack").join("wasm"),
-                fallback_library_directory_in(temp),
-            ]
+            embedded_library_directories_from(None, temp),
+            vec![fallback_library_directory_in(temp)]
         );
 
         assert_eq!(
-            embedded_library_directories_from(Some(OsString::new()), Some(PathBuf::new()), temp),
+            embedded_library_directories_from(Some(PathBuf::new()), temp),
             vec![fallback_library_directory_in(temp)]
         );
     }
@@ -1004,9 +1046,10 @@ mod tests {
         let directory = root.path();
         let destination = directory.join("libiwasm.so");
         fs::write(&destination, b"preexisting bytes").expect("write preexisting file");
-        let written =
+        let (written, freshly_written) =
             write_embedded_library(b"trusted bytes", directory, &destination).expect("write");
         assert_eq!(written, destination);
+        assert!(freshly_written);
         assert_eq!(
             fs::read(&destination).expect("read destination"),
             b"trusted bytes"
@@ -1018,9 +1061,10 @@ mod tests {
         fs::write(&outside, b"outside bytes").expect("write outside file");
         let link = directory.join("linked.so");
         symlink(&outside, &link).expect("create symlink");
-        let written =
+        let (written, freshly_written) =
             write_embedded_library(b"replacement bytes", directory, &link).expect("write symlink");
         assert_eq!(written, link);
+        assert!(freshly_written);
         assert!(
             fs::symlink_metadata(&link)
                 .expect("link metadata")
@@ -1044,5 +1088,116 @@ mod tests {
                     .starts_with(".thinpack-wamr-")
             });
         assert!(!leftover);
+    }
+
+    #[test]
+    fn embedded_library_falls_back_when_first_directory_fails_dlopen() {
+        let root = TestDirectory::new("dlopen-fallback");
+        let noexec_dir = root.path().join("noexec-cache");
+        let exec_dir = root.path().join("exec-fallback");
+        let bytes = b"fake-wamr-shared-library-image";
+
+        let mut attempted = Vec::new();
+        let loaded = load_embedded_library_from(
+            bytes,
+            &[noexec_dir.clone(), exec_dir.clone()],
+            &exec_dir,
+            |path, expected| {
+                attempted.push(path.to_path_buf());
+                assert_eq!(fs::read(path).expect("materialized bytes"), expected);
+                if path.starts_with(&noexec_dir) {
+                    Err(
+                        "failed to map segment from shared object: Operation not permitted"
+                            .to_owned(),
+                    )
+                } else {
+                    Ok(path.to_path_buf())
+                }
+            },
+        )
+        .expect("fallback directory should succeed after first dlopen fails");
+
+        assert_eq!(attempted.len(), 2);
+        assert!(attempted[0].starts_with(&noexec_dir));
+        assert!(attempted[1].starts_with(&exec_dir));
+        assert_eq!(loaded, attempted[1]);
+        // Freshly written library in the failed directory must be cleaned up.
+        assert!(
+            !attempted[0].exists(),
+            "failed candidate {} should be removed after dlopen failure",
+            attempted[0].display()
+        );
+        assert!(loaded.exists());
+    }
+
+    #[test]
+    fn embedded_library_falls_back_when_cached_file_in_first_directory_fails_dlopen() {
+        let root = TestDirectory::new("cached-dlopen-fallback");
+        let noexec_dir = root.path().join("noexec-cache");
+        let exec_dir = root.path().join("exec-fallback");
+        let bytes = b"pre-cached-wamr-library";
+
+        thinpack_secure_fs::prepare_private_directory(&noexec_dir, true)
+            .expect("prepare private noexec dir");
+        let cached_path = noexec_dir.join(format!(
+            "libiwasm-2.4.6-{:016x}.{}",
+            super::fnv1a64(bytes),
+            super::library_extension()
+        ));
+        write_embedded_library(bytes, &noexec_dir, &cached_path).expect("seed cached library");
+
+        let mut attempts = 0usize;
+        let loaded = load_embedded_library_from(
+            bytes,
+            &[noexec_dir.clone(), exec_dir.clone()],
+            &exec_dir,
+            |path, _| {
+                attempts += 1;
+                if path.starts_with(&noexec_dir) {
+                    Err("EACCES: mounted noexec".to_owned())
+                } else {
+                    Ok(path.to_path_buf())
+                }
+            },
+        )
+        .expect("fallback should succeed when pre-cached library fails dlopen");
+
+        assert_eq!(attempts, 2);
+        assert!(loaded.starts_with(&exec_dir));
+        assert!(loaded.exists());
+        assert!(
+            cached_path.exists(),
+            "pre-existing cached library {} must not be deleted on dlopen failure",
+            cached_path.display()
+        );
+    }
+
+    #[test]
+    fn embedded_library_error_lists_all_tried_directories_and_env_hints() {
+        let root = TestDirectory::new("dlopen-all-fail");
+        let dir_one = root.path().join("cache-one");
+        let dir_two = root.path().join("cache-two");
+        let bytes = b"unusable-wamr-image";
+
+        let error = load_embedded_library_from::<()>(
+            bytes,
+            &[dir_one.clone(), dir_two.clone()],
+            &dir_two,
+            |path, _| {
+                if path.starts_with(&dir_one) {
+                    Err("noexec error on cache-one".to_owned())
+                } else {
+                    Err("noexec error on cache-two".to_owned())
+                }
+            },
+        )
+        .expect_err("all failing candidates must return an error");
+
+        assert!(error.contains(&dir_one.display().to_string()), "{error}");
+        assert!(error.contains("noexec error on cache-one"), "{error}");
+        assert!(error.contains(&dir_two.display().to_string()), "{error}");
+        assert!(error.contains("noexec error on cache-two"), "{error}");
+        assert!(error.contains("THINPACK_WAMR_LIB"), "{error}");
+        assert!(error.contains("THINPACK_CACHE"), "{error}");
     }
 }

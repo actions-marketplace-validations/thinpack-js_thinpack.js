@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use object::write::{Object, StandardSection, Symbol, SymbolSection};
 use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope};
 
-use crate::{Error, analyze, analyze_roots};
+use crate::{Error, analyze};
 
-use super::MemoryFs;
+use super::{MemoryFs, analyze_roots};
 
 fn addon_object(
     format: BinaryFormat,
@@ -156,7 +156,9 @@ fn optional_legacy_addon_warns_and_is_omitted_from_payload() {
         .payload_files(Path::new("/app"), &fs, |_| {})
         .expect("payload files");
     assert!(
-        !payload.iter().any(|file| file.path == "/app/addon.node"),
+        !payload
+            .iter()
+            .any(|file| file.path == "/__thinpack__/addon.node"),
         "{:?}",
         payload.iter().map(|file| &file.path).collect::<Vec<_>>()
     );

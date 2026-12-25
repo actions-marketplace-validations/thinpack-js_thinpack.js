@@ -12,14 +12,17 @@ use thinpack_ops::{JsErrorBox, OpDecl, OpState};
 
 use crate::virtual_mount::VirtualMount;
 
+pub(crate) use fd::FdTable;
 pub(crate) use watch::WatchRegistry;
 
 pub(crate) const OPS: &[OpDecl] = &[
     fd::op_fs_open(),
     fd::op_fs_open_async(),
     fd::op_fs_close(),
+    fd::op_fs_close_async(),
     fd::op_fs_read(),
     fd::op_fs_read_async(),
+    fd::op_fs_readv(),
     fd::op_fs_read_all_utf8(),
     fd::op_fs_read_file_utf8(),
     fd::op_fs_read_file_async(),
@@ -27,12 +30,15 @@ pub(crate) const OPS: &[OpDecl] = &[
     fd::op_fs_write_file_async(),
     fd::op_fs_write(),
     fd::op_fs_write_async(),
+    fd::op_fs_writev(),
+    fd::op_fs_writev_async(),
     fd::op_fs_write_all_utf8(),
     fd::op_fs_fsync(),
     fd::op_fs_fsync_async(),
     fd::op_fs_fdatasync(),
     fd::op_fs_fdatasync_async(),
     fd::op_fs_ftruncate(),
+    fd::op_fs_ftruncate_async(),
     stat::op_fs_fstat(),
     stat::op_fs_fstat_async(),
     stat::op_fs_stat(),
@@ -44,29 +50,46 @@ pub(crate) const OPS: &[OpDecl] = &[
     path::op_fs_mkdir(),
     path::op_fs_mkdir_async(),
     path::op_fs_rmdir(),
+    path::op_fs_rmdir_async(),
     path::op_fs_rm(),
     path::op_fs_rm_async(),
     path::op_fs_unlink(),
+    path::op_fs_unlink_async(),
     path::op_fs_rename(),
+    path::op_fs_rename_async(),
     path::op_fs_copy_file(),
     path::op_fs_copy_file_async(),
     path::op_fs_chmod(),
+    path::op_fs_chmod_async(),
     path::op_fs_utimes(),
+    path::op_fs_utimes_async(),
     path::op_fs_readlink(),
+    path::op_fs_readlink_async(),
     path::op_fs_symlink(),
+    path::op_fs_symlink_async(),
     path::op_fs_mkdtemp(),
+    path::op_fs_mkdtemp_async(),
     path::op_fs_realpath(),
     path::op_fs_realpath_async(),
     path::op_fs_access(),
+    path::op_fs_access_async(),
     path::op_fs_exists(),
     path::op_fs_link(),
+    path::op_fs_link_async(),
     path::op_fs_chown(),
+    path::op_fs_chown_async(),
     path::op_fs_lchown(),
+    path::op_fs_lchown_async(),
     path::op_fs_fchown(),
+    path::op_fs_fchown_async(),
     stat::op_fs_statfs(),
+    stat::op_fs_statfs_async(),
     path::op_fs_fchmod(),
+    path::op_fs_fchmod_async(),
     path::op_fs_futimes(),
+    path::op_fs_futimes_async(),
     path::op_fs_lutimes(),
+    path::op_fs_lutimes_async(),
     watch::op_fs_watch_start(),
     watch::op_fs_watch_wait(),
     watch::op_fs_watch_close(),
@@ -90,20 +113,34 @@ pub(super) fn mount(state: &OpState) -> Option<&VirtualMount> {
     state.try_borrow::<VirtualMount>()
 }
 
-/// Whether `path` lexically names the payload mounted at `/app`.
+/// Whether `path` lexically names the payload mounted at [`thinpack_vfs::ROOT`].
 ///
 /// Classification is component-aware and runs before any filesystem lookup:
-/// `..` cancels the directory before it, so `/app/../etc` is a host path while
-/// `/app/lib/../data.txt` stays in the payload. The original spelling is still
+/// `..` cancels the directory before it, so `/__thinpack__/../etc` is a host path while
+/// `/__thinpack__/lib/../data.txt` stays in the payload. The original spelling is still
 /// handed to `VirtualMount`, whose resolver rejects `..` through directories
 /// the payload does not contain.
 pub(super) fn in_virtual_root(path: &str) -> bool {
-    let path = Path::new(path);
-    if !path.has_root() {
+    let raw = Path::new(path);
+    if !raw.has_root() {
+        return false;
+    }
+    let root_segment = OsStr::new(thinpack_vfs::ROOT_SEGMENT);
+    // Fast path: without `..`, no component can cancel a previous one, so the first
+    // normal component decides without any heap allocation.
+    if !path.contains("..") {
+        for component in raw.components() {
+            match component {
+                Component::Prefix(_) => return false,
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(name) => return name == root_segment,
+                Component::ParentDir => unreachable!("path contains no `..`"),
+            }
+        }
         return false;
     }
     let mut components: Vec<&OsStr> = Vec::new();
-    for component in path.components() {
+    for component in raw.components() {
         match component {
             Component::Prefix(_) => return false,
             Component::RootDir | Component::CurDir => {}
@@ -113,17 +150,13 @@ pub(super) fn in_virtual_root(path: &str) -> bool {
             Component::Normal(name) => components.push(name),
         }
     }
-    components
-        .first()
-        .is_some_and(|name| *name == OsStr::new("app"))
+    components.first().is_some_and(|name| *name == root_segment)
 }
 
-/// Returns the payload mount when `path` belongs to `/app` in a packed runtime.
+/// Returns the payload mount when `path` belongs to [`thinpack_vfs::ROOT`] in a packed runtime.
 pub(super) fn payload_mount<'a>(state: &'a OpState, path: &str) -> Option<&'a VirtualMount> {
-    if !in_virtual_root(path) {
-        return None;
-    }
-    mount(state)
+    let mount = mount(state)?;
+    in_virtual_root(path).then_some(mount)
 }
 
 pub(super) fn is_virtual_path(state: &OpState, path: &str) -> bool {
@@ -137,25 +170,33 @@ mod tests {
     #[test]
     fn virtual_root_classification_is_lexical() {
         for path in [
-            "/app",
-            "/app/",
-            "/app/data.txt",
-            "/app/lib/../data.txt",
-            "/app/missing/../data.txt",
-            "/app/../app/data.txt",
-            "/../app/data.txt",
+            "/__thinpack__",
+            "/__thinpack__/",
+            "/__thinpack__/data.txt",
+            "/__thinpack__/lib/../data.txt",
+            "/__thinpack__/missing/../data.txt",
+            "/__thinpack__/../__thinpack__/data.txt",
+            "/../__thinpack__/data.txt",
         ] {
-            assert!(in_virtual_root(path), "{path} must belong to /app");
+            assert!(
+                in_virtual_root(path),
+                "{path} must belong to {}",
+                thinpack_vfs::ROOT
+            );
         }
         for path in [
             "/",
-            "/app/..",
-            "/app/../etc",
-            "/app/../etc/passwd",
-            "/application",
-            "/etc/app",
-            "app/data.txt",
-            "./app/data.txt",
+            "/__thinpack__/..",
+            "/__thinpack__/../etc",
+            "/__thinpack__/../etc/passwd",
+            "/__thinpack__extra",
+            "/etc/__thinpack__",
+            "__thinpack__/data.txt",
+            "./__thinpack__/data.txt",
+            "/app",
+            "/app/",
+            "/app/foo.txt",
+            "/app/data.txt",
         ] {
             assert!(!in_virtual_root(path), "{path} must belong to the host");
         }

@@ -1,34 +1,174 @@
 mod table;
 
-use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::sync::OnceLock;
 
 pub use table::{LINK_LAYERS, MODULES, Module};
+
+const fn count_builtins() -> usize {
+    let mut total = 0;
+    let mut index = 0;
+    while index < MODULES.len() {
+        total += MODULES[index].builtins.len();
+        index += 1;
+    }
+    total
+}
+
+const fn count_globals() -> usize {
+    let mut total = 0;
+    let mut index = 0;
+    while index < MODULES.len() {
+        total += MODULES[index].globals.len();
+        index += 1;
+    }
+    total
+}
+
+const fn str_lt(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let limit = if left.len() < right.len() {
+        left.len()
+    } else {
+        right.len()
+    };
+    let mut index = 0;
+    while index < limit {
+        if left[index] != right[index] {
+            return left[index] < right[index];
+        }
+        index += 1;
+    }
+    left.len() < right.len()
+}
+
+const fn sort_index<const N: usize>(mut table: [(&'static str, u8); N]) -> [(&'static str, u8); N] {
+    let mut i = 1;
+    while i < N {
+        let entry = table[i];
+        let mut j = i;
+        while j > 0 && str_lt(entry.0, table[j - 1].0) {
+            table[j] = table[j - 1];
+            j -= 1;
+        }
+        table[j] = entry;
+        i += 1;
+    }
+    table
+}
+
+const BUILTIN_INDEX: [(&str, u8); count_builtins()] = {
+    assert!(MODULES.len() <= 64);
+    let mut table = [("", 0u8); count_builtins()];
+    let mut pos = 0;
+    let mut module_index = 0;
+    while module_index < MODULES.len() {
+        let builtins = MODULES[module_index].builtins;
+        let mut i = 0;
+        while i < builtins.len() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "MODULES.len() is statically asserted to be at most 64"
+            )]
+            {
+                table[pos] = (builtins[i], module_index as u8);
+            }
+            pos += 1;
+            i += 1;
+        }
+        module_index += 1;
+    }
+    sort_index(table)
+};
+
+const GLOBAL_INDEX: [(&str, u8); count_globals()] = {
+    assert!(MODULES.len() <= 64);
+    let mut table = [("", 0u8); count_globals()];
+    let mut pos = 0;
+    let mut module_index = 0;
+    while module_index < MODULES.len() {
+        let globals = MODULES[module_index].globals;
+        let mut i = 0;
+        while i < globals.len() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "MODULES.len() is statically asserted to be at most 64"
+            )]
+            {
+                table[pos] = (globals[i], module_index as u8);
+            }
+            pos += 1;
+            i += 1;
+        }
+        module_index += 1;
+    }
+    sort_index(table)
+};
 
 /// Failure while resolving capability modules.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
     /// A requested module name is not in the capability catalog.
     UnknownModule(String),
+    /// An excluded module is ambient or a hard dependency of an ambient module.
+    CannotExcludeAmbient {
+        module: &'static str,
+        via: Option<&'static str>,
+    },
+    /// An excluded module is still required (directly or transitively) as a hard dependency
+    /// by one or more retained modules.
+    RequiredByIncluded {
+        excluded: &'static str,
+        required_by: Vec<&'static str>,
+    },
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownModule(name) => write!(formatter, "unknown module `{name}`"),
+            Self::CannotExcludeAmbient { module, via: None } => write!(
+                formatter,
+                "cannot exclude ambient module `{module}` (always required by the runtime)"
+            ),
+            Self::CannotExcludeAmbient {
+                module,
+                via: Some(ambient),
+            } => write!(
+                formatter,
+                "cannot exclude `{module}` because it is required by ambient module `{ambient}`"
+            ),
+            Self::RequiredByIncluded {
+                excluded,
+                required_by,
+            } => {
+                write!(
+                    formatter,
+                    "cannot exclude `{excluded}` because it is required by "
+                )?;
+                for (index, dependent) in required_by.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(", ")?;
+                    }
+                    write!(formatter, "`{dependent}`")?;
+                }
+                Ok(())
+            }
         }
     }
 }
 
 impl std::error::Error for Error {}
 
-#[must_use]
-pub fn module(name: &str) -> Option<&'static Module> {
+fn module_index(name: &str) -> Option<usize> {
     MODULES
         .binary_search_by_key(&name, |module| module.name)
         .ok()
-        .map(|index| &MODULES[index])
+}
+
+#[must_use]
+pub fn module(name: &str) -> Option<&'static Module> {
+    module_index(name).map(|index| &MODULES[index])
 }
 
 /// Builtins of a catalog module.
@@ -90,12 +230,11 @@ pub fn baseline() -> impl Iterator<Item = &'static Module> {
 /// specifier with Node's prefix rules.
 #[must_use]
 pub fn module_for_builtin(builtin: &str) -> Option<&'static Module> {
-    static OWNERS: OnceLock<HashMap<&'static str, &'static Module>> = OnceLock::new();
     let name = builtin.strip_prefix("node:").unwrap_or(builtin);
-    OWNERS
-        .get_or_init(|| index_modules(|module| module.builtins))
-        .get(name)
-        .copied()
+    BUILTIN_INDEX
+        .binary_search_by_key(&name, |&(key, _)| key)
+        .ok()
+        .map(|index| &MODULES[usize::from(BUILTIN_INDEX[index].1)])
 }
 
 /// Module that owns `specifier`, following Node's builtin resolution rules.
@@ -120,23 +259,10 @@ pub fn module_of_specifier(specifier: &str) -> Option<&'static str> {
 
 #[must_use]
 pub fn module_for_global(global: &str) -> Option<&'static Module> {
-    static OWNERS: OnceLock<HashMap<&'static str, &'static Module>> = OnceLock::new();
-    OWNERS
-        .get_or_init(|| index_modules(|module| module.globals))
-        .get(global)
-        .copied()
-}
-
-fn index_modules(
-    names: impl Fn(&Module) -> &'static [&'static str],
-) -> HashMap<&'static str, &'static Module> {
-    let mut owners = HashMap::new();
-    for module in MODULES {
-        for &name in names(module) {
-            owners.entry(name).or_insert(module);
-        }
-    }
-    owners
+    GLOBAL_INDEX
+        .binary_search_by_key(&global, |&(key, _)| key)
+        .ok()
+        .map(|index| &MODULES[usize::from(GLOBAL_INDEX[index].1)])
 }
 
 /// # Errors
@@ -146,33 +272,202 @@ pub fn closure(roots: &[String]) -> Result<Vec<&'static Module>, Error> {
     closure_excluding(roots, &[])
 }
 
+/// Computes the bitmask of all ambient modules and their transitive hard
+/// dependencies, recording which ambient module pulls in each non-ambient
+/// dependency.
+fn ambient_closure() -> (u64, [Option<&'static str>; 64]) {
+    const { assert!(MODULES.len() <= 64) };
+    let mut mask: u64 = 0;
+    let mut via: [Option<&'static str>; 64] = [None; 64];
+
+    for (ambient_index, module) in MODULES.iter().enumerate() {
+        if !module.ambient {
+            continue;
+        }
+        let ambient_bit = 1u64 << ambient_index;
+        mask |= ambient_bit;
+        via[ambient_index] = None;
+
+        let mut visited = ambient_bit;
+        let mut pending: u64 = 0;
+        for &dep in module.deps {
+            if let Some(dep_index) = module_index(dep) {
+                let dep_bit = 1u64 << dep_index;
+                if visited & dep_bit == 0 {
+                    pending |= dep_bit;
+                }
+            }
+        }
+        while pending != 0 {
+            let index = pending.trailing_zeros() as usize;
+            let bit = 1u64 << index;
+            pending &= !bit;
+            if visited & bit != 0 {
+                continue;
+            }
+            visited |= bit;
+            mask |= bit;
+            if !MODULES[index].ambient && via[index].is_none() {
+                via[index] = Some(module.name);
+            }
+            for &dep in MODULES[index].deps {
+                if let Some(dep_index) = module_index(dep) {
+                    let dep_bit = 1u64 << dep_index;
+                    if visited & dep_bit == 0 {
+                        pending |= dep_bit;
+                    }
+                }
+            }
+        }
+    }
+
+    (mask, via)
+}
+
+fn check_excluded_ambient(excluded_mask: u64) -> Result<(), Error> {
+    let (ambient_mask, ambient_via) = ambient_closure();
+    let excluded_ambient = excluded_mask & ambient_mask;
+    if excluded_ambient == 0 {
+        return Ok(());
+    }
+    let mut remaining = excluded_ambient;
+    let mut first_transitive = None;
+    while remaining != 0 {
+        let index = remaining.trailing_zeros() as usize;
+        remaining &= remaining - 1;
+        if MODULES[index].ambient {
+            return Err(Error::CannotExcludeAmbient {
+                module: MODULES[index].name,
+                via: None,
+            });
+        }
+        first_transitive.get_or_insert(index);
+    }
+    if let Some(index) = first_transitive {
+        return Err(Error::CannotExcludeAmbient {
+            module: MODULES[index].name,
+            via: ambient_via[index],
+        });
+    }
+    Ok(())
+}
+
+fn check_hard_dependencies(included: u64, excluded_mask: u64) -> Result<(), Error> {
+    let mut excluded_remaining = excluded_mask;
+    while excluded_remaining != 0 {
+        let excluded_index = excluded_remaining.trailing_zeros() as usize;
+        excluded_remaining &= excluded_remaining - 1;
+        let excluded_bit = 1u64 << excluded_index;
+        let excluded_name = MODULES[excluded_index].name;
+
+        // Compute reverse hard-dependency reachability within `included` so all
+        // retained modules that directly or transitively require `excluded_name`
+        // are reported together (making `--without <excluded>,<dependents>` succeed
+        // on the first try).
+        let mut needing = excluded_bit;
+        loop {
+            let mut added = 0u64;
+            let mut candidates = included & !needing;
+            while candidates != 0 {
+                let index = candidates.trailing_zeros() as usize;
+                let bit = 1u64 << index;
+                candidates &= candidates - 1;
+                if MODULES[index].deps.iter().any(|&dep| {
+                    module_index(dep).is_some_and(|dep_index| needing & (1u64 << dep_index) != 0)
+                }) {
+                    added |= bit;
+                }
+            }
+            if added == 0 {
+                break;
+            }
+            needing |= added;
+        }
+
+        let dependents = needing & !excluded_bit;
+        if dependents != 0 {
+            let mut required_by = Vec::with_capacity(dependents.count_ones() as usize);
+            let mut remaining = dependents;
+            while remaining != 0 {
+                let index = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                required_by.push(MODULES[index].name);
+            }
+            return Err(Error::RequiredByIncluded {
+                excluded: excluded_name,
+                required_by,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Computes the transitive capability closure while excluding `excluded` modules and any
 /// dependencies only reachable through them.
 ///
 /// # Errors
 ///
-/// Returns [`Error::UnknownModule`] when a module has no entry in the capability table.
+/// - Returns [`Error::UnknownModule`] when a module in `roots`, `excluded`, or a transitive
+///   dependency has no entry in the capability table.
+/// - Returns [`Error::CannotExcludeAmbient`] when an excluded module is ambient or a hard
+///   dependency of an ambient module.
+/// - Returns [`Error::RequiredByIncluded`] when an excluded module is still required as a
+///   hard dependency by a retained module.
 pub fn closure_excluding(
     roots: &[String],
     excluded: &[String],
 ) -> Result<Vec<&'static Module>, Error> {
-    let mut included: BTreeSet<&'static str> = BTreeSet::default();
-    let mut pending: Vec<&str> = roots.iter().map(String::as_str).collect();
+    const { assert!(MODULES.len() <= 64) };
 
-    while let Some(name) = pending.pop() {
-        let module = module(name).ok_or_else(|| Error::UnknownModule(name.to_owned()))?;
-        if excluded.iter().any(|skipped| skipped == module.name) {
+    let mut root_mask: u64 = 0;
+    for name in roots {
+        let index = module_index(name).ok_or_else(|| Error::UnknownModule(name.clone()))?;
+        root_mask |= 1u64 << index;
+    }
+
+    let mut excluded_mask: u64 = 0;
+    for name in excluded {
+        let index = module_index(name).ok_or_else(|| Error::UnknownModule(name.clone()))?;
+        excluded_mask |= 1u64 << index;
+    }
+
+    if excluded_mask != 0 {
+        check_excluded_ambient(excluded_mask)?;
+    }
+
+    let mut included: u64 = 0;
+    let mut pending = root_mask & !excluded_mask;
+
+    while pending != 0 {
+        let index = pending.trailing_zeros() as usize;
+        let bit = 1u64 << index;
+        pending &= !bit;
+        if included & bit != 0 {
             continue;
         }
-        if included.insert(module.name) {
-            pending.extend(module.deps.iter().copied());
+        included |= bit;
+        for &dep in MODULES[index].deps {
+            let dep_index =
+                module_index(dep).ok_or_else(|| Error::UnknownModule(dep.to_owned()))?;
+            let dep_bit = 1u64 << dep_index;
+            if excluded_mask & dep_bit == 0 && included & dep_bit == 0 {
+                pending |= dep_bit;
+            }
         }
     }
 
-    Ok(MODULES
-        .iter()
-        .filter(|module| included.contains(module.name))
-        .collect())
+    if excluded_mask != 0 {
+        check_hard_dependencies(included, excluded_mask)?;
+    }
+
+    let mut result = Vec::with_capacity(included.count_ones() as usize);
+    let mut remaining = included;
+    while remaining != 0 {
+        let index = remaining.trailing_zeros() as usize;
+        remaining &= remaining - 1;
+        result.push(&MODULES[index]);
+    }
+    Ok(result)
 }
 
 fn fnv1a_names(names: &[&str]) -> u64 {
@@ -201,19 +496,33 @@ pub fn capabilities_hash(names: &[&str]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Error, MODULES, capabilities_hash, closure_excluding, is_node_builtin, module,
-        module_builtins, module_for_builtin, module_for_specifier, module_of_specifier,
+        BUILTIN_INDEX, Error, GLOBAL_INDEX, MODULES, capabilities_hash, closure_excluding,
+        is_node_builtin, module, module_builtins, module_for_builtin, module_for_global,
+        module_for_specifier, module_of_specifier,
     };
 
     #[test]
     fn module_tables_are_strictly_sorted_for_binary_search() {
         assert!(MODULES.windows(2).all(|pair| pair[0].name < pair[1].name));
+        assert!(BUILTIN_INDEX.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(GLOBAL_INDEX.windows(2).all(|pair| pair[0].0 < pair[1].0));
         for entry in MODULES {
             assert_eq!(module(entry.name).map(|m| m.name), Some(entry.name));
             assert_eq!(module_builtins(entry.name), Some(entry.builtins));
+            for &builtin in entry.builtins {
+                assert_eq!(
+                    module_for_builtin(builtin).map(|m| m.name),
+                    Some(entry.name)
+                );
+            }
+            for &global in entry.globals {
+                assert_eq!(module_for_global(global).map(|m| m.name), Some(entry.name));
+            }
         }
         assert!(module("nonexistent").is_none());
         assert!(module_builtins("nonexistent").is_none());
+        assert!(module_for_builtin("nonexistent").is_none());
+        assert!(module_for_global("nonexistent").is_none());
     }
 
     #[test]
@@ -258,21 +567,197 @@ mod tests {
 
     #[test]
     fn closure_excluding_prunes_excluded_branches() {
-        let with_http =
-            closure_excluding(&["https".to_owned()], &[]).expect("https closure succeeds");
-        assert!(with_http.iter().any(|m| m.name == "http"));
-        assert!(with_http.iter().any(|m| m.name == "tls"));
+        let with_https = closure_excluding(&["https".to_owned(), "dns".to_owned()], &[])
+            .expect("https closure succeeds");
+        assert!(with_https.iter().any(|m| m.name == "http"));
+        assert!(with_https.iter().any(|m| m.name == "tls"));
+        assert!(with_https.iter().any(|m| m.name == "dns"));
 
-        let without_tls = closure_excluding(&["https".to_owned()], &["tls".to_owned()])
-            .expect("https closure without tls succeeds");
-        assert!(without_tls.iter().any(|m| m.name == "https"));
-        assert!(without_tls.iter().any(|m| m.name == "http"));
-        assert!(!without_tls.iter().any(|m| m.name == "tls"));
+        let without_https = closure_excluding(
+            &["https".to_owned(), "dns".to_owned()],
+            &["https".to_owned()],
+        )
+        .expect("excluding root https prunes its exclusive deps");
+        assert!(!without_https.iter().any(|m| m.name == "https"));
+        assert!(!without_https.iter().any(|m| m.name == "http"));
+        assert!(!without_https.iter().any(|m| m.name == "tls"));
+        assert!(without_https.iter().any(|m| m.name == "dns"));
 
         let error =
-            closure_excluding(&["nonexistent".to_owned()], &[]).expect_err("unknown module fails");
+            closure_excluding(&["nonexistent".to_owned()], &[]).expect_err("unknown root fails");
         assert_eq!(error, Error::UnknownModule("nonexistent".to_owned()));
         assert_eq!(error.to_string(), "unknown module `nonexistent`");
+
+        let error = closure_excluding(&[], &["nonexistent".to_owned()])
+            .expect_err("unknown excluded module fails");
+        assert_eq!(error, Error::UnknownModule("nonexistent".to_owned()));
+    }
+
+    #[test]
+    fn closure_excluding_rejects_ambient_modules_and_their_hard_deps() {
+        let baseline_roots: Vec<String> = super::baseline().map(|m| m.name.to_owned()).collect();
+
+        for ambient in ["buffer", "console", "process", "timers", "url"] {
+            let error = closure_excluding(&baseline_roots, &[ambient.to_owned()])
+                .expect_err(&format!("ambient module `{ambient}` must not be excluded"));
+            assert_eq!(
+                error,
+                Error::CannotExcludeAmbient {
+                    module: ambient,
+                    via: None,
+                }
+            );
+            assert!(
+                error.to_string().contains(ambient) && error.to_string().contains("ambient"),
+                "{error}"
+            );
+        }
+
+        for (dep, expected_ambient) in [("querystring", "url"), ("util", "console")] {
+            let error = closure_excluding(&baseline_roots, &[dep.to_owned()])
+                .expect_err(&format!("ambient dependency `{dep}` must not be excluded"));
+            assert_eq!(
+                error,
+                Error::CannotExcludeAmbient {
+                    module: dep,
+                    via: Some(expected_ambient),
+                }
+            );
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains(dep) && rendered.contains(expected_ambient),
+                "{rendered}"
+            );
+        }
+
+        // Direct ambient violation takes precedence over transitive ambient dep.
+        let both = closure_excluding(
+            &baseline_roots,
+            &["querystring".to_owned(), "url".to_owned()],
+        )
+        .expect_err("excluding url and querystring must fail");
+        assert_eq!(
+            both,
+            Error::CannotExcludeAmbient {
+                module: "url",
+                via: None,
+            }
+        );
+    }
+
+    #[test]
+    fn closure_excluding_enforces_hard_dependencies_and_allows_optional_deps() {
+        let mut fetch_roots: Vec<String> = super::baseline().map(|m| m.name.to_owned()).collect();
+        fetch_roots.push("fetch".to_owned());
+
+        // Excluding `tls` while `fetch` is active must fail naming both.
+        let conflict = closure_excluding(&fetch_roots, &["tls".to_owned()])
+            .expect_err("excluding hard dependency tls of fetch must fail");
+        assert_eq!(
+            conflict,
+            Error::RequiredByIncluded {
+                excluded: "tls",
+                required_by: vec!["fetch"],
+            }
+        );
+        assert_eq!(
+            conflict.to_string(),
+            "cannot exclude `tls` because it is required by `fetch`"
+        );
+
+        // Multiple retained dependents are reported in canonical order.
+        let mut fetch_and_https = fetch_roots.clone();
+        fetch_and_https.push("https".to_owned());
+        let multi = closure_excluding(&fetch_and_https, &["tls".to_owned()])
+            .expect_err("excluding tls with fetch and https must fail");
+        assert_eq!(
+            multi,
+            Error::RequiredByIncluded {
+                excluded: "tls",
+                required_by: vec!["fetch", "https"],
+            }
+        );
+        assert_eq!(
+            multi.to_string(),
+            "cannot exclude `tls` because it is required by `fetch`, `https`"
+        );
+
+        // Excluding both `tls` and `fetch` succeeds cleanly.
+        let without_both = closure_excluding(&fetch_roots, &["tls".to_owned(), "fetch".to_owned()])
+            .expect("excluding both tls and fetch succeeds");
+        assert!(!without_both.iter().any(|m| m.name == "fetch"));
+        assert!(!without_both.iter().any(|m| m.name == "tls"));
+        assert!(without_both.iter().any(|m| m.name == "url"));
+
+        // `http2` is an optional_dep of `fetch`, so `--without http2` succeeds even if also in roots.
+        let without_http2 = closure_excluding(&fetch_roots, &["http2".to_owned()])
+            .expect("excluding optional_dep http2 succeeds");
+        assert!(without_http2.iter().any(|m| m.name == "fetch"));
+        assert!(!without_http2.iter().any(|m| m.name == "http2"));
+
+        let mut fetch_with_http2 = fetch_roots;
+        fetch_with_http2.push("http2".to_owned());
+        let pruned_http2 = closure_excluding(&fetch_with_http2, &["http2".to_owned()])
+            .expect("excluding optional_dep http2 from roots succeeds");
+        assert!(pruned_http2.iter().any(|m| m.name == "fetch"));
+        assert!(!pruned_http2.iter().any(|m| m.name == "http2"));
+    }
+
+    #[test]
+    fn closure_excluding_reports_full_transitive_dependents_for_multi_hop_conflicts() {
+        let baseline: Vec<String> = super::baseline().map(|m| m.name.to_owned()).collect();
+
+        // Multi-hop: `https` -> `http`/`tls` -> `net`.
+        let mut https_roots = baseline.clone();
+        https_roots.push("https".to_owned());
+        let error = closure_excluding(&https_roots, &["net".to_owned()])
+            .expect_err("excluding transitive hard dep net of https must fail");
+        assert_eq!(
+            error,
+            Error::RequiredByIncluded {
+                excluded: "net",
+                required_by: vec!["http", "https", "tls"],
+            }
+        );
+        let Error::RequiredByIncluded {
+            excluded,
+            required_by,
+        } = error
+        else {
+            unreachable!();
+        };
+        let mut suggested = vec![excluded.to_owned()];
+        suggested.extend(required_by.into_iter().map(str::to_owned));
+        let resolved = closure_excluding(&https_roots, &suggested)
+            .expect("excluding reported transitive dependents succeeds on the first try");
+        assert!(!resolved.iter().any(|m| m.name == "https"));
+        assert!(!resolved.iter().any(|m| m.name == "net"));
+
+        // 3-hop: `cluster` -> `net` -> `stream` -> `string_decoder`.
+        let mut cluster_roots = baseline;
+        cluster_roots.push("cluster".to_owned());
+        let error = closure_excluding(&cluster_roots, &["string_decoder".to_owned()])
+            .expect_err("excluding 3-hop hard dep string_decoder of cluster must fail");
+        assert_eq!(
+            error,
+            Error::RequiredByIncluded {
+                excluded: "string_decoder",
+                required_by: vec!["cluster", "net", "stream"],
+            }
+        );
+        let Error::RequiredByIncluded {
+            excluded,
+            required_by,
+        } = error
+        else {
+            unreachable!();
+        };
+        let mut suggested = vec![excluded.to_owned()];
+        suggested.extend(required_by.into_iter().map(str::to_owned));
+        let resolved = closure_excluding(&cluster_roots, &suggested)
+            .expect("excluding cluster transitive dependents succeeds on the first try");
+        assert!(!resolved.iter().any(|m| m.name == "cluster"));
+        assert!(!resolved.iter().any(|m| m.name == "string_decoder"));
     }
 
     #[test]

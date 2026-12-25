@@ -11,7 +11,7 @@ use thinpack_engine::{Extension, ExtensionFileSource};
 
 use crate::ops::OPS;
 
-/// Builds the file-system extension and, for a packed isolate, mounts its payload at `/app`.
+/// Builds the file-system extension and, for a packed isolate, mounts its payload at `/__thinpack__`.
 #[must_use]
 pub fn init(isolate: &IsolateInputs) -> Vec<Extension> {
     const BUILTINS: &[ExtensionFileSource] = &[
@@ -61,28 +61,12 @@ pub fn init(isolate: &IsolateInputs) -> Vec<Extension> {
             thinpack_js::js!("fs_watchers.js"),
         ),
         ExtensionFileSource::new_compressed(
-            "node:thinpack/internal/fs/recursive_watch",
-            thinpack_js::js!("fs_recursive_watch.js"),
-        ),
-        ExtensionFileSource::new_compressed(
             "node:thinpack/internal/fs/rimraf",
             thinpack_js::js!("fs_rimraf.js"),
         ),
         ExtensionFileSource::new_compressed(
-            "node:thinpack/internal/process/permission",
-            thinpack_js::js!("permission.js"),
-        ),
-        ExtensionFileSource::new_compressed(
-            "node:thinpack/internal/readline/interface",
-            thinpack_js::js!("readline_interface.js"),
-        ),
-        ExtensionFileSource::new_compressed(
             "node:thinpack/internal/fs/glob",
             thinpack_js::js!("glob.js"),
-        ),
-        ExtensionFileSource::new_compressed(
-            "node:thinpack/internal/streams/fast-utf8-stream",
-            thinpack_js::js!("fast-utf8-stream.js"),
         ),
     ];
 
@@ -95,6 +79,7 @@ pub fn init(isolate: &IsolateInputs) -> Vec<Extension> {
             "thinpack_node_buffer",
             "thinpack_node_events",
             "thinpack_node_path",
+            "thinpack_node_readline",
             "thinpack_node_string_decoder",
             "thinpack_node_stream",
             "thinpack_node_timers",
@@ -103,6 +88,7 @@ pub fn init(isolate: &IsolateInputs) -> Vec<Extension> {
         ops: Cow::Borrowed(OPS),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
         op_state_fn: Some(Box::new(move |state| {
+            state.put(ops::FdTable::default());
             state.put(ops::WatchRegistry::default());
             if let Some(files) = files {
                 state.put(VirtualMount::new(files));

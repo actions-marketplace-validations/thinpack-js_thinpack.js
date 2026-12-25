@@ -19,13 +19,9 @@ use thinpack_pack::Pack;
 
 mod bootstrap;
 
-mod cache;
-
 mod dotenv;
 
 mod error_format;
-
-mod esm_detect;
 
 mod intl;
 
@@ -105,7 +101,7 @@ fn main() -> ExitCode {
     match command {
         Command::Run(main) => {
             // Host paths from argv become absolute; packed entries are virtual
-            // `/app/...` paths and must keep their root on Windows too.
+            // `/__thinpack__/...` paths and must keep their root on Windows too.
             let main = match main {
                 Main::File(path) => match std::path::absolute(path) {
                     Ok(path) => Main::File(path),

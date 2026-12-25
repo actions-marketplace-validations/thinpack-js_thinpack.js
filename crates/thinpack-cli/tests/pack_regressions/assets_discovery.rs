@@ -66,9 +66,9 @@ fn a_resolved_require_and_bounded_command_directory_are_packed() {
         .expect("read packed executable")
         .expect("packed payload");
     for path in [
-        "/app/lib/cli/entry.js",
-        "/app/lib/commands/pkg.js",
-        "/app/lib/commands/get.js",
+        "/__thinpack__/lib/cli/entry.js",
+        "/__thinpack__/lib/commands/pkg.js",
+        "/__thinpack__/lib/commands/get.js",
     ] {
         assert!(
             pack.manifest.files.iter().any(|file| file.path == path),
@@ -85,7 +85,7 @@ fn a_resolved_require_and_bounded_command_directory_are_packed() {
             .manifest
             .files
             .iter()
-            .any(|file| file.path == "/app/lib/commands/README.md"),
+            .any(|file| file.path == "/__thinpack__/lib/commands/README.md"),
         "packed a file outside the literal suffix"
     );
 }
@@ -149,12 +149,18 @@ fn a_dirname_scanned_directory_is_packed() {
         .iter()
         .map(|file| file.path.as_str())
         .collect();
-    assert!(paths.contains(&"/app/plugins/plugin.cjs"), "{paths:?}");
     assert!(
-        paths.contains(&"/app/plugins/nested/helper.cjs"),
+        paths.contains(&"/__thinpack__/plugins/plugin.cjs"),
         "{paths:?}"
     );
-    assert!(paths.contains(&"/app/extra/helper.cjs"), "{paths:?}");
+    assert!(
+        paths.contains(&"/__thinpack__/plugins/nested/helper.cjs"),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&"/__thinpack__/extra/helper.cjs"),
+        "{paths:?}"
+    );
 }
 
 #[test]
@@ -210,9 +216,9 @@ fn a_scanned_dependency_template_is_packed_as_data() {
         .map(|file| file.path.as_str())
         .collect();
     for path in [
-        "/app/node_modules/dep/templates/starter/index.cjs",
-        "/app/node_modules/dep/templates/starter/package.json",
-        "/app/node_modules/dep/templates/starter/README.md",
+        "/__thinpack__/node_modules/dep/templates/starter/index.cjs",
+        "/__thinpack__/node_modules/dep/templates/starter/package.json",
+        "/__thinpack__/node_modules/dep/templates/starter/README.md",
     ] {
         assert!(paths.contains(&path), "{path} was not packed: {paths:?}");
     }
@@ -351,16 +357,16 @@ fn an_unanalyzed_dependency_dynamic_load_includes_package_runtime_files() {
         .map(|file| file.path.as_str())
         .collect();
     for path in [
-        "/app/node_modules/widget/rules/one/index.mjs",
-        "/app/node_modules/widget/rules/one/helper.mjs",
+        "/__thinpack__/node_modules/widget/rules/one/index.mjs",
+        "/__thinpack__/node_modules/widget/rules/one/helper.mjs",
     ] {
         assert!(paths.contains(&path), "{path} was not packed: {paths:?}");
     }
     for path in [
-        "/app/node_modules/widget/tests/rule.test.cjs",
-        "/app/node_modules/widget/docs/example.mjs",
-        "/app/node_modules/widget/rules/one/README.md",
-        "/app/node_modules/widget/types/index.d.ts",
+        "/__thinpack__/node_modules/widget/tests/rule.test.cjs",
+        "/__thinpack__/node_modules/widget/docs/example.mjs",
+        "/__thinpack__/node_modules/widget/rules/one/README.md",
+        "/__thinpack__/node_modules/widget/types/index.d.ts",
     ] {
         assert!(!paths.contains(&path), "{path} was packed: {paths:?}");
     }
@@ -478,12 +484,15 @@ fn a_scanned_root_or_unrelated_readdir_is_left_out() {
         .iter()
         .map(|file| file.path.as_str())
         .collect();
-    assert!(paths.contains(&"/app/plugins/plugin.cjs"), "{paths:?}");
+    assert!(
+        paths.contains(&"/__thinpack__/plugins/plugin.cjs"),
+        "{paths:?}"
+    );
     for path in [
-        "/app/root-only.cjs",
-        "/app/lookalike/lookalike.cjs",
-        "/app/vendor/extra.cjs",
-        "/app/node_modules/dep/index.js",
+        "/__thinpack__/root-only.cjs",
+        "/__thinpack__/lookalike/lookalike.cjs",
+        "/__thinpack__/vendor/extra.cjs",
+        "/__thinpack__/node_modules/dep/index.js",
     ] {
         assert!(!paths.contains(&path), "{path} was packed: {paths:?}");
     }
@@ -544,11 +553,11 @@ fn a_dependency_package_root_scan_is_packed_without_an_include() {
         .map(|file| file.path.as_str())
         .collect();
     assert!(
-        paths.contains(&"/app/node_modules/widget/examples/demo.cjs"),
+        paths.contains(&"/__thinpack__/node_modules/widget/examples/demo.cjs"),
         "{paths:?}"
     );
     assert!(
-        paths.contains(&"/app/node_modules/widget/package.json"),
+        paths.contains(&"/__thinpack__/node_modules/widget/package.json"),
         "{paths:?}"
     );
 }
@@ -619,11 +628,11 @@ fn a_babel_config_preset_is_packed_without_an_include() {
         .map(|file| file.path.as_str())
         .collect();
     assert!(
-        paths.contains(&"/app/node_modules/@babel/preset-typescript/lib/index.js"),
+        paths.contains(&"/__thinpack__/node_modules/@babel/preset-typescript/lib/index.js"),
         "{paths:?}"
     );
     assert!(
-        paths.contains(&"/app/node_modules/@babel/plugin-transform-typescript/index.js"),
+        paths.contains(&"/__thinpack__/node_modules/@babel/plugin-transform-typescript/index.js"),
         "{paths:?}"
     );
 }
@@ -691,5 +700,38 @@ fn outside_root_data_file_warning_fails_under_strict() {
     assert!(
         stderr.contains("--strict turns this warning into an error"),
         "{stderr}"
+    );
+}
+
+#[test]
+fn missing_fs_static_asset_warning_suggests_only_include() {
+    let directory = TempDir::new("missing-fs-asset-hint");
+    let root = directory.path();
+    let entry = root.join("main.js");
+    fs::write(
+        &entry,
+        "const fs = require('node:fs');\n\
+         const path = require('node:path');\n\
+         console.log(fs.readFileSync(path.join(__dirname, 'missing.txt'), 'utf8'));\n",
+    )
+    .expect("write entry");
+
+    let listed = run_pack(
+        Path::new(env!("CARGO_BIN_EXE_thinpack")),
+        root,
+        &entry,
+        &["--list-capabilities"],
+    );
+    assert!(
+        listed.status.success(),
+        "analysis failed:\n{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&listed.stderr);
+    assert!(stderr.contains("static asset"), "{stderr}");
+    assert!(stderr.contains("--include <path>"), "{stderr}");
+    assert!(
+        !stderr.contains("--asset"),
+        "fs static asset warning must not suggest --asset: {stderr}"
     );
 }

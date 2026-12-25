@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::{Analysis, Error, WarningHint, analyze, analyze_roots};
+use crate::{Analysis, AnalyzeOptions, Error, WarningHint, analyze, analyze_with};
 
-use super::{MemoryFs, analyze_target_with_dirs, analyze_with_dirs, capabilities};
+use super::{MemoryFs, analyze_roots, analyze_target_with_dirs, analyze_with_dirs, capabilities};
 
 #[test]
 fn missing_optional_dependency_only_warns() {
@@ -2530,8 +2530,12 @@ loadGyp(path.join(__dirname, 'native'));
         ("/app/native/README.md", "placeholder"),
     ]);
     let allow_missing = BTreeSet::from(["allowed-pkg".to_owned()]);
-    let analysis = crate::analyze_with(Path::new("/app/main.js"), &fs, &allow_missing, &[])
-        .expect("analysis with warnings succeeds");
+    let analysis = analyze_with(
+        Path::new("/app/main.js"),
+        &fs,
+        &AnalyzeOptions::new().with_allow_missing(&allow_missing),
+    )
+    .expect("analysis with warnings succeeds");
 
     for warning in &analysis.warnings {
         assert!(
@@ -2551,7 +2555,6 @@ loadGyp(path.join(__dirname, 'native'));
         WarningHint::WithBuiltinAndInclude,
         WarningHint::IncludeDynamicFiles,
         WarningHint::IncludePath,
-        WarningHint::IncludeOrAsset,
         WarningHint::InstallOrInclude,
     ] {
         assert!(hints.contains(&&expected), "{:?}", analysis.warnings);
@@ -2559,8 +2562,16 @@ loadGyp(path.join(__dirname, 'native'));
     assert!(
         hints
             .iter()
-            .any(|hint| matches!(hint, WarningHint::IncludeOrAssetPath(_))),
+            .any(|hint| matches!(hint, WarningHint::IncludeSpecificPath(_))),
         "{:?}",
+        analysis.warnings
+    );
+    assert!(
+        !hints.iter().any(|hint| matches!(
+            hint,
+            WarningHint::IncludeOrAsset | WarningHint::IncludeOrAssetPath(_)
+        )),
+        "fs/native-addon warnings must not suggest --asset: {:?}",
         analysis.warnings
     );
 }

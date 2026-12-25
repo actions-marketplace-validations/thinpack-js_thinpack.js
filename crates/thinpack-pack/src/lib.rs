@@ -4,12 +4,14 @@ use std::fs::File;
 #[cfg(feature = "encode")]
 use std::fs::OpenOptions;
 #[cfg(feature = "encode")]
-use std::io::Write;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{IoSlice, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
 mod chunked;
+#[cfg(any(target_os = "macos", feature = "encode", test))]
+mod macho;
 
 use chunked::ChunkedBlob;
 #[cfg(feature = "encode")]
@@ -17,11 +19,9 @@ pub use chunked::{compress_brotli, compress_chunked, try_compress_brotli, try_co
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"THINPACK");
 
-pub const FORMAT_VERSION: u32 = 7;
-
-/// Payload format version 6 used un-prefixed solid Brotli streams and is still
-/// readable so existing artifacts remain usable.
-const LEGACY_FORMAT_VERSION: u32 = 6;
+/// Payload format version 8 moves the VFS root to `/__thinpack__` and adds a
+/// 1-byte manifest flags field (starting with `bytecode_cache`).
+pub const FORMAT_VERSION: u32 = 8;
 
 /// Maximum uncompressed payload blob length accepted by solid and unchunked
 /// writers and readers.
@@ -76,10 +76,15 @@ fn check_chunked_blob_len_u64(length: u64) -> Result<(), Error> {
 }
 
 /// Runtime API level used when selecting templates with the same package version.
-/// Level 2 adds support for chunked Brotli payloads.
-pub const TEMPLATE_API: &str = "2";
+///
+/// Level 2 added support for chunked Brotli payloads; level 3 requires payload
+/// format version 8 (`/__thinpack__` VFS root and manifest flags).
+pub const TEMPLATE_API: &str = "3";
 
 pub const TRAILER_LEN: usize = 24;
+/// Dedicated Mach-O segment created by post-link payload injection.
+pub const MACHO_INJECTED_SEGMENT: &str = "__THINPACK";
+/// Legacy Mach-O segment populated by linker `-sectcreate`.
 pub const MACHO_PAYLOAD_SEGMENT: &str = "__DATA_CONST";
 pub const MACHO_PAYLOAD_SECTION: &str = "__thinpack";
 
@@ -220,7 +225,7 @@ impl Backend {
 
 impl fmt::Display for Backend {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.name())
+        formatter.pad(self.name())
     }
 }
 
@@ -230,6 +235,11 @@ pub struct Template {
     pub backend: Backend,
     pub capabilities_hash: u64,
 }
+
+/// Manifest flag bit indicating that packed executables enable on-disk `.qbc`
+/// bytecode caching by default.
+const MANIFEST_FLAG_BYTECODE_CACHE: u8 = 1 << 0;
+const MANIFEST_KNOWN_FLAGS: u8 = MANIFEST_FLAG_BYTECODE_CACHE;
 
 #[derive(Clone, Debug)]
 pub struct Manifest {
@@ -241,6 +251,8 @@ pub struct Manifest {
     pub files: Vec<FileRecord>,
     pub formats: Vec<FormatRecord>,
     pub assets: Vec<AssetRecord>,
+    /// Whether packed executables enable on-disk `.qbc` bytecode caching by default.
+    pub bytecode_cache: bool,
 }
 
 /// Minimum encoded byte sizes used to cap upfront `Vec::with_capacity`
@@ -251,13 +263,46 @@ const MIN_FORMAT_RECORD_BYTES: usize = MIN_STRING_BYTES * 2;
 const MIN_ASSET_RECORD_BYTES: usize = MIN_STRING_BYTES + 8 + 4;
 
 impl Manifest {
+    #[cfg(feature = "encode")]
+    fn encoded_len(&self) -> usize {
+        let mut total = 4
+            + 4
+            + 2
+            + self.entry.len()
+            + 2
+            + self.template.version.len()
+            + 2
+            + self.template.backend.name().len()
+            + 8;
+        for capability in &self.capabilities {
+            total += 2 + capability.len();
+        }
+        total += 4;
+        for condition in &self.conditions {
+            total += 2 + condition.len();
+        }
+        for file in &self.files {
+            total += 2 + file.path.len() + 8 + 4;
+        }
+        total += 4;
+        for format in &self.formats {
+            total += 2 + format.path.len() + 2 + format.format.name().len();
+        }
+        total += 4;
+        for asset in &self.assets {
+            total += 2 + asset.key.len() + 8 + 4;
+        }
+        // Format version 8: 1-byte manifest flags field.
+        total + 1
+    }
+
     /// # Errors
     ///
     /// Returns [`Error::Invalid`] when the manifest has more entries or a longer
     /// string than the payload format can encode.
     #[cfg(feature = "encode")]
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let mut bytes = Vec::with_capacity(64 + (self.files.len() + self.assets.len()) * 48);
+        let mut bytes = Vec::with_capacity(self.encoded_len());
         push_count(&mut bytes, self.files.len(), "files")?;
         push_count(&mut bytes, self.capabilities.len(), "capabilities")?;
         push_string(&mut bytes, &self.entry)?;
@@ -287,6 +332,12 @@ impl Manifest {
             bytes.extend_from_slice(&asset.offset.to_le_bytes());
             bytes.extend_from_slice(&asset.length.to_le_bytes());
         }
+        let flags = if self.bytecode_cache {
+            MANIFEST_FLAG_BYTECODE_CACHE
+        } else {
+            0
+        };
+        bytes.push(flags);
         Ok(bytes)
     }
 
@@ -354,6 +405,14 @@ impl Manifest {
             });
         }
 
+        let flags = reader.byte()?;
+        if flags & !MANIFEST_KNOWN_FLAGS != 0 {
+            return Err(Error::Invalid(format!(
+                "unknown manifest flags {flags:#04x}"
+            )));
+        }
+        let bytecode_cache = (flags & MANIFEST_FLAG_BYTECODE_CACHE) != 0;
+
         if reader.index != bytes.len() {
             return Err(Error::Invalid("trailing manifest bytes".to_owned()));
         }
@@ -365,6 +424,7 @@ impl Manifest {
             files,
             formats,
             assets,
+            bytecode_cache,
         })
     }
 }
@@ -396,10 +456,14 @@ impl Pack {
             }
             PayloadCompression::Brotli => {
                 let (declared_len, compressed) = split_brotli_frame(blob_bytes)?;
-                PackBlob::Solid(decompress_brotli(compressed, Some(declared_len))?)
+                PackBlob::Solid(decompress_brotli(
+                    compressed,
+                    compressed.len(),
+                    Some(declared_len),
+                )?)
             }
             PayloadCompression::LegacyBrotli => {
-                PackBlob::Solid(decompress_brotli(blob_bytes, None)?)
+                PackBlob::Solid(decompress_brotli(blob_bytes, blob_bytes.len(), None)?)
             }
             PayloadCompression::ChunkedBrotli => PackBlob::Chunked(ChunkedBlob::read(blob_bytes)?),
         };
@@ -448,21 +512,60 @@ impl Pack {
 }
 
 #[cfg(feature = "encode")]
-fn push_payload_prefix(
-    bytes: &mut Vec<u8>,
+struct PreparedPayload {
+    header: [u8; 5],
+    manifest: Vec<u8>,
+    blob_len: [u8; 4],
+    payload_len: u64,
+}
+
+#[cfg(feature = "encode")]
+fn prepare_payload(
     manifest: &Manifest,
-    blob_len: usize,
+    blob: &[u8],
     compression: Compression,
-) -> Result<(), Error> {
+) -> Result<PreparedPayload, Error> {
+    check_payload_blob_len(blob, compression)?;
     let blob_len =
-        u32::try_from(blob_len).map_err(|_| Error::Invalid("blob too large".to_owned()))?;
+        u32::try_from(blob.len()).map_err(|_| Error::Invalid("blob too large".to_owned()))?;
     let manifest_bytes = manifest.encode()?;
     let manifest_len = u32::try_from(manifest_bytes.len())
         .map_err(|_| Error::Invalid("manifest too large".to_owned()))?;
-    bytes.push(compression as u8);
-    push_u32(bytes, manifest_len);
-    bytes.extend_from_slice(&manifest_bytes);
-    push_u32(bytes, blob_len);
+    let mut header = [0u8; 5];
+    header[0] = compression as u8;
+    header[1..5].copy_from_slice(&manifest_len.to_le_bytes());
+    let payload_len = (5usize + 4usize)
+        .checked_add(manifest_bytes.len())
+        .and_then(|length| length.checked_add(blob.len()))
+        .and_then(|length| u64::try_from(length).ok())
+        .ok_or_else(|| Error::Invalid("payload too large".to_owned()))?;
+    Ok(PreparedPayload {
+        header,
+        manifest: manifest_bytes,
+        blob_len: blob_len.to_le_bytes(),
+        payload_len,
+    })
+}
+
+#[cfg(feature = "encode")]
+fn write_all_vectored(
+    writer: &mut impl Write,
+    mut bufs: &mut [IoSlice<'_>],
+) -> std::io::Result<()> {
+    IoSlice::advance_slices(&mut bufs, 0);
+    while !bufs.is_empty() {
+        match writer.write_vectored(bufs) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole payload buffer",
+                ));
+            }
+            Ok(written) => IoSlice::advance_slices(&mut bufs, written),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
     Ok(())
 }
 
@@ -497,9 +600,13 @@ pub fn assemble(
     blob: &[u8],
     compression: Compression,
 ) -> Result<Vec<u8>, Error> {
-    check_payload_blob_len(blob, compression)?;
-    let mut payload = Vec::with_capacity(64 + blob.len());
-    push_payload_prefix(&mut payload, manifest, blob.len(), compression)?;
+    let prepared = prepare_payload(manifest, blob, compression)?;
+    let capacity = usize::try_from(prepared.payload_len)
+        .map_err(|_| Error::Invalid("payload too large".to_owned()))?;
+    let mut payload = Vec::with_capacity(capacity);
+    payload.extend_from_slice(&prepared.header);
+    payload.extend_from_slice(&prepared.manifest);
+    payload.extend_from_slice(&prepared.blob_len);
     payload.extend_from_slice(blob);
     Ok(payload)
 }
@@ -528,26 +635,10 @@ fn check_payload_blob_len(blob: &[u8], compression: Compression) -> Result<(), E
     }
 }
 
-#[cfg(feature = "encode")]
-fn prepare_payload_prefix(
-    manifest: &Manifest,
-    blob: &[u8],
-    compression: Compression,
-) -> Result<(Vec<u8>, u64), Error> {
-    check_payload_blob_len(blob, compression)?;
-    let mut prefix = Vec::new();
-    push_payload_prefix(&mut prefix, manifest, blob.len(), compression)?;
-    let payload_len = prefix
-        .len()
-        .checked_add(blob.len())
-        .and_then(|length| u64::try_from(length).ok())
-        .ok_or_else(|| Error::Invalid("payload too large".to_owned()))?;
-    Ok((prefix, payload_len))
-}
-
-/// Writes a payload (header prefix and encoded blob, without a trailer) to
-/// `output` without copying the blob into a second buffer. A
-/// [`Compression::Brotli`] blob must be a framed stream from [`compress_brotli`].
+/// Writes a payload (header prefix and encoded blob, without a trailer) to `output`.
+///
+/// Streams directly without copying the blob or manifest into a second buffer.
+/// A [`Compression::Brotli`] blob must be a framed stream from [`compress_brotli`].
 ///
 /// # Errors
 ///
@@ -560,12 +651,16 @@ pub fn write_payload(
     compression: Compression,
     output: &mut impl Write,
 ) -> Result<u64, Error> {
-    let (prefix, payload_len) = prepare_payload_prefix(manifest, blob, compression)?;
-    output
-        .write_all(&prefix)
-        .and_then(|()| output.write_all(blob))
+    let prepared = prepare_payload(manifest, blob, compression)?;
+    let mut slices = [
+        IoSlice::new(&prepared.header),
+        IoSlice::new(&prepared.manifest),
+        IoSlice::new(&prepared.blob_len),
+        IoSlice::new(blob),
+    ];
+    write_all_vectored(output, &mut slices)
         .map_err(|error| Error::Invalid(format!("cannot write payload: {error}")))?;
-    Ok(payload_len)
+    Ok(prepared.payload_len)
 }
 
 /// # Errors
@@ -585,18 +680,26 @@ pub fn append_to_binary(runtime: &[u8], payload: &[u8]) -> Result<Vec<u8>, Error
     Ok(binary)
 }
 
-/// Writes a runtime template, its payload and the trailer to `output` without
-/// buffering either file. A [`Compression::Brotli`] blob must be a framed
-/// stream from [`compress_brotli`].
+/// Writes a runtime template and its payload to `output` without buffering the
+/// runtime binary. A [`Compression::Brotli`] blob must be a framed stream from
+/// [`compress_brotli`].
 ///
-/// `output` may name the template itself, including through a symbolic or hard
-/// link. In that case the existing template bytes are kept in place.
+/// For 64-bit Mach-O templates (`MH_MAGIC_64`), the payload is injected into a
+/// dedicated `__THINPACK,__thinpack` segment immediately before `__LINKEDIT`,
+/// all `__LINKEDIT` load-command offsets are updated, a fresh SHA-256 ad-hoc
+/// `LC_CODE_SIGNATURE` is appended, and the result is written atomically.
+///
+/// For ELF, PE, and other templates, the payload and trailer are appended after
+/// the template bytes. `output` may name the template itself, including through
+/// a symbolic or hard link; in that case the existing template bytes are kept
+/// in place.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Invalid`] when the manifest or blob does not fit the payload
 /// format, an uncompressed [`Compression::None`] blob exceeds [`MAX_BLOB_LEN`],
-/// or when a file cannot be opened, read, resized or written.
+/// a Mach-O template is malformed or lacks header padding, or when a file cannot
+/// be opened, read, resized or written.
 #[cfg(feature = "encode")]
 pub fn write_artifact(
     template: &Path,
@@ -605,7 +708,7 @@ pub fn write_artifact(
     compression: Compression,
     output: &Path,
 ) -> Result<ArtifactSize, Error> {
-    let (prefix, payload_len) = prepare_payload_prefix(manifest, blob, compression)?;
+    let prepared = prepare_payload(manifest, blob, compression)?;
 
     let mut template_file = File::open(template).map_err(|error| {
         Error::Invalid(format!(
@@ -613,6 +716,21 @@ pub fn write_artifact(
             template.display()
         ))
     })?;
+    if is_macho_64_file(&mut template_file, template)? {
+        let slices = [
+            IoSlice::new(&prepared.header),
+            IoSlice::new(&prepared.manifest),
+            IoSlice::new(&prepared.blob_len),
+            IoSlice::new(blob),
+        ];
+        return macho::write_artifact_atomic(
+            template,
+            template_file,
+            &slices,
+            prepared.payload_len,
+            output,
+        );
+    }
     let mut output_file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -650,24 +768,93 @@ pub fn write_artifact(
     output_file.set_len(template_len).map_err(write_error)?;
 
     let padding = ((8 - template_len % 8) % 8) as usize;
-    output_file
-        .write_all(&[0; 8][..padding])
-        .map_err(write_error)?;
-    output_file
-        .write_all(&prefix)
-        .and_then(|()| output_file.write_all(blob))
-        .and_then(|()| output_file.write_all(&trailer(payload_len)))
-        .map_err(write_error)?;
+    let pad_bytes = [0u8; 8];
+    let trailer_bytes = trailer(prepared.payload_len);
+    let mut slices = [
+        IoSlice::new(&pad_bytes[..padding]),
+        IoSlice::new(&prepared.header),
+        IoSlice::new(&prepared.manifest),
+        IoSlice::new(&prepared.blob_len),
+        IoSlice::new(blob),
+        IoSlice::new(&trailer_bytes),
+    ];
+    write_all_vectored(&mut output_file, &mut slices).map_err(write_error)?;
 
     let total = template_len
         .checked_add(padding as u64)
-        .and_then(|total| total.checked_add(payload_len))
+        .and_then(|total| total.checked_add(prepared.payload_len))
         .and_then(|total| total.checked_add(TRAILER_LEN as u64))
         .ok_or_else(|| Error::Invalid("artifact too large".to_owned()))?;
     Ok(ArtifactSize {
-        payload: payload_len,
+        payload: prepared.payload_len,
         total,
     })
+}
+
+/// Writes a signed 64-bit Mach-O executable with an embedded payload.
+///
+/// Injects `payload` into a dedicated `__THINPACK,__thinpack` segment, shifts
+/// all `__LINKEDIT` offsets, appends a pure-Rust SHA-256 ad-hoc
+/// `LC_CODE_SIGNATURE`, and writes the result atomically to `output`.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when `template` is not a supported 64-bit Mach-O
+/// executable, lacks sufficient header padding for the new load command, or
+/// cannot be read or written.
+#[cfg(feature = "encode")]
+pub fn write_macho_artifact(
+    template: &Path,
+    payload: &[u8],
+    output: &Path,
+) -> Result<ArtifactSize, Error> {
+    let payload_len =
+        u64::try_from(payload.len()).map_err(|_| Error::Invalid("payload too large".to_owned()))?;
+    let template_file = File::open(template).map_err(|error| {
+        Error::Invalid(format!(
+            "cannot open template {}: {error}",
+            template.display()
+        ))
+    })?;
+    let slices = [IoSlice::new(payload)];
+    macho::write_artifact_atomic(template, template_file, &slices, payload_len, output)
+}
+
+/// Pure-Rust in-memory Mach-O 64-bit payload injection and SHA-256 ad-hoc
+/// signing.
+///
+/// Inserts a read-only `__THINPACK,__thinpack` segment right before
+/// `__LINKEDIT`, strips any existing trailing `LC_CODE_SIGNATURE`, updates all
+/// `__LINKEDIT` offsets across load commands, and appends a fresh SHA-256
+/// ad-hoc `LC_CODE_SIGNATURE` using `identifier` as the `CodeDirectory`
+/// identifier.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when `template` is not a supported 64-bit Mach-O
+/// binary, already contains a thinpack payload, or lacks header padding.
+#[cfg(feature = "encode")]
+pub fn inject_macho_payload(
+    template: &[u8],
+    payload: &[u8],
+    identifier: &str,
+) -> Result<Vec<u8>, Error> {
+    macho::inject_bytes(template, payload, identifier)
+}
+
+#[cfg(feature = "encode")]
+fn is_macho_64_file(file: &mut File, path: &Path) -> Result<bool, Error> {
+    let read_error = |error: std::io::Error| {
+        Error::Invalid(format!("cannot read template {}: {error}", path.display()))
+    };
+    let len = file.metadata().map_err(read_error)?.len();
+    if len < 4 {
+        return Ok(false);
+    }
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).map_err(read_error)?;
+    file.rewind().map_err(read_error)?;
+    Ok(u32::from_le_bytes(magic) == macho::MH_MAGIC_64)
 }
 
 /// # Errors
@@ -676,9 +863,9 @@ pub fn write_artifact(
 /// its trailer points past the end of the file or when the embedded payload does
 /// not decode.
 pub fn read_from_executable(path: &Path) -> Result<Option<Pack>, Error> {
-    let (mut file, payload) = open_executable(path)?;
+    let (file, payload) = open_executable(path)?;
     payload
-        .map(|payload| read_payload_from_reader(&mut file, payload, path))
+        .map(|payload| read_payload_from_file(file, payload, path))
         .transpose()
 }
 
@@ -711,9 +898,16 @@ pub fn read_manifest_summary_from_file(
     file_len: u64,
 ) -> Result<(Manifest, u64), Error> {
     let io_error = |error: &std::io::Error| Error::Invalid(error.to_string());
-    let payload = read_trailer_payload_location(file, file_len, io_error)?
-        .ok_or_else(|| Error::Invalid("no thinpack trailer".to_owned()))?;
-    let (_, manifest, _) = read_payload_header(file, payload, io_error)?;
+    let payload = if let Some(payload) = read_trailer_payload_location(file, file_len, io_error)? {
+        payload
+    } else {
+        #[cfg(any(target_os = "macos", feature = "encode", test))]
+        let macho_payload = macho::payload_location(file, file_len, io_error)?;
+        #[cfg(not(any(target_os = "macos", feature = "encode", test)))]
+        let macho_payload = None;
+        macho_payload.ok_or_else(|| Error::Invalid("no thinpack trailer".to_owned()))?
+    };
+    let (_, manifest, _, _) = read_payload_header(file, payload, io_error)?;
     Ok((manifest, payload.len))
 }
 
@@ -721,7 +915,7 @@ fn read_payload_header(
     file: &mut (impl Read + Seek),
     payload: PayloadLocation,
     io_error: impl Fn(&std::io::Error) -> Error,
-) -> Result<(PayloadCompression, Manifest, u64), Error> {
+) -> Result<(PayloadCompression, Manifest, u64, u64), Error> {
     let mut header = [0; 5];
     if payload.len < (header.len() + 4) as u64 {
         return Err(Error::Invalid("unexpected end of payload".to_owned()));
@@ -739,19 +933,28 @@ fn read_payload_header(
         ));
     }
 
-    let mut manifest = vec![0; manifest_len as usize];
-    let mut blob_length = [0; 4];
-    file.read_exact(&mut manifest)
-        .and_then(|()| file.read_exact(&mut blob_length))
+    let manifest_len = manifest_len as usize;
+    let mut manifest_and_blob_len = vec![0; manifest_len + 4];
+    file.read_exact(&mut manifest_and_blob_len)
         .map_err(|error| io_error(&error))?;
-    let blob_len = u64::from(u32::from_le_bytes(blob_length));
+    let (manifest_bytes, blob_length) = manifest_and_blob_len.split_at(manifest_len);
+    let blob_len = u64::from(u32::from_le_bytes(blob_length.try_into().expect("4 bytes")));
     if payload.len - blob_offset != blob_len {
         return Err(Error::Invalid(
             "blob length does not match the payload size".to_owned(),
         ));
     }
 
-    Ok((compression, Manifest::decode(&manifest)?, blob_len))
+    let absolute_blob_offset = payload
+        .start
+        .checked_add(blob_offset)
+        .ok_or_else(|| Error::Invalid("payload offset overflow".to_owned()))?;
+    Ok((
+        compression,
+        Manifest::decode(manifest_bytes)?,
+        blob_len,
+        absolute_blob_offset,
+    ))
 }
 
 fn read_payload_manifest(
@@ -760,17 +963,17 @@ fn read_payload_manifest(
     path: &Path,
 ) -> Result<Manifest, Error> {
     read_payload_header(file, payload, |error| executable_error(path, error))
-        .map(|(_, manifest, _)| manifest)
+        .map(|(_, manifest, _, _)| manifest)
 }
 
-fn read_payload_from_reader(
-    file: &mut (impl Read + Seek),
+fn read_payload_from_file(
+    mut file: File,
     payload: PayloadLocation,
     path: &Path,
 ) -> Result<Pack, Error> {
     let io_error = |error| executable_error(path, &error);
-    let (compression, manifest, blob_len) =
-        read_payload_header(file, payload, |error| executable_error(path, error))?;
+    let (compression, manifest, blob_len, blob_offset) =
+        read_payload_header(&mut file, payload, |error| executable_error(path, error))?;
     let blob_len_usize = usize::try_from(blob_len)
         .map_err(|_| Error::Invalid("payload is too large for this platform".to_owned()))?;
     let blob = match compression {
@@ -790,16 +993,24 @@ fn read_payload_from_reader(
             file.read_exact(&mut length).map_err(io_error)?;
             let declared_len = u64::from_le_bytes(length);
             let compressed_len = blob_len - chunked::SOLID_HEADER_LEN as u64;
-            let mut reader = BufReader::with_capacity(64 * 1024, file.take(compressed_len));
-            PackBlob::Solid(decompress_brotli(&mut reader, Some(declared_len))?)
+            let compressed_len_usize = usize::try_from(compressed_len).unwrap_or(usize::MAX);
+            PackBlob::Solid(decompress_brotli(
+                file.take(compressed_len),
+                compressed_len_usize,
+                Some(declared_len),
+            )?)
         }
-        PayloadCompression::LegacyBrotli => {
-            let mut reader = BufReader::with_capacity(64 * 1024, file.take(blob_len));
-            PackBlob::Solid(decompress_brotli(&mut reader, None)?)
-        }
-        PayloadCompression::ChunkedBrotli => {
-            PackBlob::Chunked(ChunkedBlob::read_from(file, blob_len_usize, io_error)?)
-        }
+        PayloadCompression::LegacyBrotli => PackBlob::Solid(decompress_brotli(
+            file.take(blob_len),
+            blob_len_usize,
+            None,
+        )?),
+        PayloadCompression::ChunkedBrotli => PackBlob::Chunked(ChunkedBlob::read_from_file(
+            file,
+            blob_offset,
+            blob_len_usize,
+            io_error,
+        )?),
     };
     Ok(Pack { manifest, blob })
 }
@@ -814,7 +1025,11 @@ fn split_brotli_frame(blob: &[u8]) -> Result<(u64, &[u8]), Error> {
     Ok((length, compressed))
 }
 
-fn decompress_brotli(compressed: impl Read, declared_len: Option<u64>) -> Result<Vec<u8>, Error> {
+fn decompress_brotli(
+    compressed: impl Read,
+    compressed_len: usize,
+    declared_len: Option<u64>,
+) -> Result<Vec<u8>, Error> {
     let limit = declared_len.unwrap_or(MAX_BLOB_LEN);
     if limit > MAX_BLOB_LEN {
         return Err(Error::Invalid(format!(
@@ -823,7 +1038,12 @@ fn decompress_brotli(compressed: impl Read, declared_len: Option<u64>) -> Result
     }
     let expected = usize::try_from(limit)
         .map_err(|_| Error::Invalid("brotli blob is too large for this platform".to_owned()))?;
-    let mut output = Vec::with_capacity(declared_len.map_or(0, |_| expected.min(4 * 1024 * 1024)));
+    let initial_capacity = if declared_len.is_some() {
+        expected.min(compressed_len.saturating_mul(16).max(4 * 1024 * 1024))
+    } else {
+        compressed_len.saturating_mul(4).min(expected)
+    };
+    let mut output = Vec::with_capacity(initial_capacity);
     brotli_decompressor::Decompressor::new(compressed, 65536)
         .take(limit + 1)
         .read_to_end(&mut output)
@@ -843,7 +1063,7 @@ fn decompress_brotli(compressed: impl Read, declared_len: Option<u64>) -> Result
     Ok(output)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct PayloadLocation {
     start: u64,
     len: u64,
@@ -861,7 +1081,7 @@ fn read_trailer_payload_location(
     file.seek(SeekFrom::Start(trailer_start))
         .and_then(|_| file.read_exact(&mut trailer))
         .map_err(|error| io_error(&error))?;
-    let Some(payload_len) = trailer_payload_len(&trailer) else {
+    let Some(payload_len) = parse_trailer(&trailer)? else {
         return Ok(None);
     };
     let start = trailer_start
@@ -881,9 +1101,9 @@ fn open_executable(path: &Path) -> Result<(File, Option<PayloadLocation>), Error
         return Ok((file, None));
     }
     let Some(payload) = read_trailer_payload_location(&mut file, length, io_error)? else {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", feature = "encode", test))]
         let payload = macho_payload_location(&mut file, length, path)?;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", feature = "encode", test)))]
         let payload = None;
         return Ok((file, payload));
     };
@@ -894,38 +1114,13 @@ fn executable_error(path: &Path, error: &std::io::Error) -> Error {
     Error::Invalid(format!("{}: {error}", path.display()))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", feature = "encode", test))]
 fn macho_payload_location(
     mut file: impl Read + Seek,
     length: u64,
     path: &Path,
 ) -> Result<Option<PayloadLocation>, Error> {
-    use object::read::macho::MachOFile64;
-    use object::{Object, ObjectSection, ReadCache};
-
-    let io_error = |error| executable_error(path, &error);
-    let mut magic = [0; 4];
-    file.rewind()
-        .and_then(|()| file.read_exact(&mut magic))
-        .map_err(io_error)?;
-    if u32::from_le_bytes(magic) != object::macho::MH_MAGIC_64 {
-        return Ok(None);
-    }
-
-    let cached = ReadCache::new(file);
-    let object = MachOFile64::<object::LittleEndian, _>::parse(&cached)
-        .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
-    let Some(section) = object.sections().find(|section| {
-        section.name() == Ok(MACHO_PAYLOAD_SECTION)
-            && section.segment_name() == Ok(Some(MACHO_PAYLOAD_SEGMENT))
-    }) else {
-        return Ok(None);
-    };
-    let (start, len) = section
-        .file_range()
-        .filter(|(start, len)| start.checked_add(*len).is_some_and(|end| end <= length))
-        .ok_or_else(|| Error::Invalid("Mach-O payload exceeds the executable size".to_owned()))?;
-    Ok(Some(PayloadLocation { start, len }))
+    macho::payload_location(&mut file, length, |error| executable_error(path, error))
 }
 
 fn split_payload(payload: &[u8]) -> Result<(PayloadCompression, &[u8], &[u8]), Error> {
@@ -944,16 +1139,28 @@ fn split_payload(payload: &[u8]) -> Result<(PayloadCompression, &[u8], &[u8]), E
     Ok((compression, manifest_bytes, blob_bytes))
 }
 
+fn parse_trailer(trailer: &[u8]) -> Result<Option<u64>, Error> {
+    if trailer.len() != TRAILER_LEN {
+        return Ok(None);
+    }
+    let length = u64::from_le_bytes(trailer[0..8].try_into().expect("8 bytes"));
+    let magic = u64::from_le_bytes(trailer[8..16].try_into().expect("8 bytes"));
+    if magic != MAGIC {
+        return Ok(None);
+    }
+    let version = u32::from_le_bytes(trailer[16..20].try_into().expect("4 bytes"));
+    if version != FORMAT_VERSION {
+        return Err(Error::Invalid(format!(
+            "unsupported payload format version {version} (expected {FORMAT_VERSION}); \
+             re-pack the application with the matching thinpack version"
+        )));
+    }
+    Ok(Some(length))
+}
+
 #[must_use]
 pub fn trailer_payload_len(trailer: &[u8]) -> Option<u64> {
-    if trailer.len() != TRAILER_LEN {
-        return None;
-    }
-    let length = u64::from_le_bytes(trailer[0..8].try_into().ok()?);
-    let magic = u64::from_le_bytes(trailer[8..16].try_into().ok()?);
-    let version = u32::from_le_bytes(trailer[16..20].try_into().ok()?);
-    (magic == MAGIC && (LEGACY_FORMAT_VERSION..=FORMAT_VERSION).contains(&version))
-        .then_some(length)
+    parse_trailer(trailer).ok().flatten()
 }
 
 #[derive(Debug)]
@@ -1044,7 +1251,7 @@ mod tests {
     #[cfg(feature = "encode")]
     fn manifest() -> Manifest {
         Manifest {
-            entry: "/app/main.js".to_owned(),
+            entry: "/__thinpack__/main.js".to_owned(),
             capabilities: vec!["console".to_owned(), "process".to_owned()],
             conditions: Vec::new(),
             template: Template {
@@ -1055,12 +1262,12 @@ mod tests {
             formats: Vec::new(),
             files: vec![
                 FileRecord {
-                    path: "/app/main.js".to_owned(),
+                    path: "/__thinpack__/main.js".to_owned(),
                     offset: 0,
                     length: 4,
                 },
                 FileRecord {
-                    path: "/app/package.json".to_owned(),
+                    path: "/__thinpack__/package.json".to_owned(),
                     offset: 4,
                     length: 2,
                 },
@@ -1070,6 +1277,7 @@ mod tests {
                 offset: 6,
                 length: 5,
             }],
+            bytecode_cache: true,
         }
     }
 
@@ -1079,12 +1287,38 @@ mod tests {
         let manifest = manifest();
         let payload = assemble(&manifest, b"main{}hello", Compression::None).unwrap();
         let pack = Pack::read(&payload).unwrap();
-        assert_eq!(pack.manifest.entry, "/app/main.js");
+        assert_eq!(pack.manifest.entry, "/__thinpack__/main.js");
+        assert!(pack.manifest.bytecode_cache);
         let files = &pack.manifest.files;
         assert_eq!(pack.slice_of(&files[0]), Some(Cow::Borrowed(&b"main"[..])));
         assert_eq!(pack.slice_of(&files[1]), Some(Cow::Borrowed(&b"{}"[..])));
         assert_eq!(pack.asset("greeting"), Some(Cow::Borrowed(&b"hello"[..])));
         assert_eq!(pack.asset_keys().collect::<Vec<_>>(), vec!["greeting"]);
+
+        let mut no_cache = manifest;
+        no_cache.bytecode_cache = false;
+        let payload = assemble(&no_cache, b"main{}hello", Compression::None).unwrap();
+        let pack = Pack::read(&payload).unwrap();
+        assert!(!pack.manifest.bytecode_cache);
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn manifest_rejects_unknown_flags() {
+        let mut bytes = manifest().encode().expect("manifest fits the format");
+        *bytes.last_mut().expect("flags byte") = 0x80;
+        let error = Manifest::decode(&bytes)
+            .expect_err("unknown manifest flags must be rejected")
+            .to_string();
+        assert!(error.contains("unknown manifest flags"), "{error}");
+    }
+
+    #[test]
+    fn backend_display_honors_width_and_alignment() {
+        assert_eq!(format!("{}", Backend::QuickJs), "quickjs");
+        assert_eq!(format!("{:<8}", Backend::QuickJs), "quickjs ");
+        assert_eq!(format!("{:>8}", Backend::QuickJs), " quickjs");
+        assert_eq!(format!("{:.5}", Backend::QuickJs), "quick");
     }
 
     #[cfg(feature = "encode")]
@@ -1164,6 +1398,38 @@ mod tests {
         use object::write::Object;
         use object::{Architecture, BinaryFormat, Endianness, SectionKind};
 
+        for segment in [MACHO_INJECTED_SEGMENT, MACHO_PAYLOAD_SEGMENT] {
+            let payload = b"macho-payload-bytes";
+            let mut object = Object::new(
+                BinaryFormat::MachO,
+                Architecture::Aarch64,
+                Endianness::Little,
+            );
+            let section = object.add_section(
+                segment.as_bytes().to_vec(),
+                MACHO_PAYLOAD_SECTION.as_bytes().to_vec(),
+                SectionKind::ReadOnlyData,
+            );
+            object.append_section_data(section, payload, 8);
+            let file = object.write().unwrap();
+            let location = macho_payload_location(
+                std::io::Cursor::new(&file),
+                file.len() as u64,
+                Path::new("app"),
+            )
+            .unwrap()
+            .unwrap();
+            let start = usize::try_from(location.start).unwrap();
+            assert_eq!(location.len, payload.len() as u64);
+            assert_eq!(&file[start..start + payload.len()], payload);
+        }
+    }
+
+    #[test]
+    fn macho_payload_reader_validates_bounds_alignment_and_section_type() {
+        use object::write::Object;
+        use object::{Architecture, BinaryFormat, Endianness, SectionKind};
+
         let payload = b"macho-payload-bytes";
         let mut object = Object::new(
             BinaryFormat::MachO,
@@ -1171,22 +1437,65 @@ mod tests {
             Endianness::Little,
         );
         let section = object.add_section(
-            MACHO_PAYLOAD_SEGMENT.as_bytes().to_vec(),
+            MACHO_INJECTED_SEGMENT.as_bytes().to_vec(),
             MACHO_PAYLOAD_SECTION.as_bytes().to_vec(),
             SectionKind::ReadOnlyData,
         );
         object.append_section_data(section, payload, 8);
-        let file = object.write().unwrap();
+        let valid = object.write().unwrap();
         let location = macho_payload_location(
-            std::io::Cursor::new(&file),
-            file.len() as u64,
+            std::io::Cursor::new(&valid),
+            valid.len() as u64,
             Path::new("app"),
         )
         .unwrap()
         .unwrap();
-        let start = usize::try_from(location.start).unwrap();
-        assert_eq!(location.len, payload.len() as u64);
-        assert_eq!(&file[start..start + payload.len()], payload);
+
+        // Truncated executable cutting into the payload section must fail bounds validation.
+        let cut = usize::try_from(location.start + location.len - 4).unwrap();
+        let truncated = &valid[..cut];
+        let err = macho_payload_location(
+            std::io::Cursor::new(truncated),
+            truncated.len() as u64,
+            Path::new("app"),
+        )
+        .expect_err("truncated Mach-O payload must be rejected")
+        .to_string();
+        assert!(err.contains("exceeds the executable size"), "{err}");
+
+        // Misaligned offset inside the section_64 header must be rejected.
+        // Locate the section_64 entry for "__thinpack" inside LC_SEGMENT_64.
+        let sect_pos = valid
+            .windows(MACHO_PAYLOAD_SECTION.len())
+            .position(|window| window == MACHO_PAYLOAD_SECTION.as_bytes())
+            .expect("section name in Mach-O");
+        let mut misaligned = valid.clone();
+        let old_offset =
+            u32::from_le_bytes(misaligned[sect_pos + 48..sect_pos + 52].try_into().unwrap());
+        misaligned[sect_pos + 48..sect_pos + 52].copy_from_slice(&(old_offset + 1).to_le_bytes());
+        // Keep size within segment bounds so alignment check specifically triggers.
+        misaligned[sect_pos + 40..sect_pos + 48]
+            .copy_from_slice(&((payload.len() - 1) as u64).to_le_bytes());
+        let align_err = macho_payload_location(
+            std::io::Cursor::new(&misaligned),
+            misaligned.len() as u64,
+            Path::new("app"),
+        )
+        .expect_err("misaligned Mach-O payload must be rejected")
+        .to_string();
+        assert!(align_err.contains("aligned"), "{align_err}");
+
+        // Zerofill payload section must be rejected.
+        let mut zerofill = valid;
+        zerofill[sect_pos + 64..sect_pos + 68].copy_from_slice(&1u32.to_le_bytes()); // S_ZEROFILL
+        let zf_err = macho_payload_location(
+            std::io::Cursor::new(&zerofill),
+            zerofill.len() as u64,
+            Path::new("app"),
+        )
+        .expect_err("zerofill Mach-O payload must be rejected")
+        .to_string();
+        assert!(zf_err.contains("zerofill"), "{zf_err}");
     }
 
     #[cfg(feature = "encode")]
@@ -1199,9 +1508,20 @@ mod tests {
         assert!(trailer_payload_len(b"short").is_none());
         assert!(trailer_payload_len(&[0u8; TRAILER_LEN]).is_none());
 
-        let mut legacy = trailer.to_vec();
-        legacy[16..20].copy_from_slice(&LEGACY_FORMAT_VERSION.to_le_bytes());
-        assert_eq!(trailer_payload_len(&legacy), Some(payload.len() as u64));
+        for mismatched_version in [6u32, 7u32, FORMAT_VERSION + 1] {
+            let mut mismatched = trailer.to_vec();
+            mismatched[16..20].copy_from_slice(&mismatched_version.to_le_bytes());
+            assert!(trailer_payload_len(&mismatched).is_none());
+            let error = parse_trailer(&mismatched)
+                .expect_err("mismatched format version must return an error")
+                .to_string();
+            assert!(
+                error.contains(&format!(
+                    "unsupported payload format version {mismatched_version} (expected {FORMAT_VERSION})"
+                )),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(feature = "encode")]

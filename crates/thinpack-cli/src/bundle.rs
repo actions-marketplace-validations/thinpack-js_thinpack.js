@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, bail};
 use rayon::prelude::*;
 use thinpack_analyze::{Analysis, PayloadFile, PayloadSource, virtual_path};
 use thinpack_caps::Module;
@@ -12,47 +13,31 @@ use thinpack_pack::{AssetRecord, Compression, FileRecord, FormatRecord, Manifest
 use thinpack_resolve::HostFs;
 
 use crate::link_kit::Selection;
-use crate::options::{AssetInput, CompressionLevel, Options};
+use crate::options::{AssetInput, CompressionLevel, PackOptions};
 use crate::templates::{ResolvedTemplate, TemplateInfo};
 use thinpack_link::Target;
 
-/// Host files at or above this threshold stream directly into the payload blob
-/// rather than buffering in a temporary `Vec<u8>`.
-const STREAM_THRESHOLD: u64 = 1024 * 1024;
-
-/// Maximum files processed per parallel read batch to bound transient memory.
-const READ_BATCH: usize = 64;
-
-pub(crate) enum Runtime {
-    Template(ResolvedTemplate),
-    MachO(Selection),
-}
+pub(crate) struct Runtime(ResolvedTemplate);
 
 impl Runtime {
     pub(crate) fn resolve(
-        options: &Options,
+        options: &PackOptions,
         target: Target,
         required: &[&'static Module],
     ) -> Result<(Self, Option<PathBuf>)> {
         let selected = Selection::open(
             target,
-            options.backend,
+            options.common.backend,
             options.link_kit.as_deref(),
             required,
         )?;
         let wasm_library = selected.wasm_library();
-        if selected.packs_macho() {
-            return Ok((Self::MachO(selected), wasm_library));
-        }
         let cache = thinpack_secure_fs::cache_root()?;
-        Ok((selected.resolve(&cache).map(Self::Template)?, wasm_library))
+        Ok((selected.resolve(&cache).map(Self)?, wasm_library))
     }
 
     pub(crate) const fn info(&self) -> &TemplateInfo {
-        match self {
-            Self::Template(template) => &template.info,
-            Self::MachO(selected) => &selected.info,
-        }
+        &self.0.info
     }
 }
 
@@ -65,16 +50,21 @@ pub(crate) struct Bundle {
     clippy::too_many_arguments,
     reason = "internal bundle builder keeps all pack inputs explicit without an extra wrapper struct"
 )]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "consumes Analysis so cached source bytes drop before compression"
+)]
 pub(crate) fn build(
     root: &Path,
     entry: &Path,
     capabilities: &[&'static Module],
     info: &TemplateInfo,
-    analysis: &Analysis,
+    analysis: Analysis,
     assets: &[AssetInput],
     conditions: &[String],
     strict: bool,
     level: CompressionLevel,
+    bytecode_cache: bool,
 ) -> Result<Bundle> {
     let mut warnings = Vec::new();
     let files = analysis.payload_files(root, &HostFs, |message| warnings.push(message))?;
@@ -87,10 +77,11 @@ pub(crate) fn build(
         capabilities,
         info,
         files,
-        analysis,
+        &analysis,
         assets,
         conditions,
         level,
+        bytecode_cache,
     )?;
     Ok(Bundle { manifest, blob })
 }
@@ -147,40 +138,10 @@ pub(crate) fn write(
         );
     }
 
-    match runtime {
-        Runtime::Template(template) => {
-            let written = thinpack_pack::write_artifact(
-                &template.path,
-                manifest,
-                &compressed,
-                compression,
-                output,
-            )?;
-            set_executable_permissions(output)?;
-            Ok((written.payload, written.total))
-        }
-        Runtime::MachO(selection) => {
-            let output = std::path::absolute(output)?;
-            let parent = output
-                .parent()
-                .ok_or_else(|| anyhow!("output has no parent directory"))?;
-            let scratch = tempfile::tempdir_in(parent)?;
-            let input = scratch.path().canonicalize()?.join("payload");
-            let mut input_file = fs::File::create(&input)?;
-            let payload_len =
-                thinpack_pack::write_payload(manifest, &compressed, compression, &mut input_file)?;
-            drop(input_file);
-            let signed = input.with_file_name("app");
-            selection.link_macho(&input, &signed)?;
-            selection.validate_binary(&signed)?;
-            #[cfg(windows)]
-            if fs::symlink_metadata(&output).is_ok() {
-                fs::remove_file(&output)?;
-            }
-            fs::rename(signed, &output)?;
-            Ok((payload_len, fs::metadata(output)?.len()))
-        }
-    }
+    let written =
+        thinpack_pack::write_artifact(&runtime.0.path, manifest, &compressed, compression, output)?;
+    set_executable_permissions(output)?;
+    Ok((written.payload, written.total))
 }
 
 /// Gives the packed artifact normal umask-respecting executable permissions
@@ -283,17 +244,25 @@ fn record_length(len: usize) -> Result<u32> {
     u32::try_from(len).context("payload entry exceeds 4 GiB")
 }
 
-fn append_streamed_file(blob: &mut Vec<u8>, path: &Path) -> Result<u32> {
-    let mut file = fs::File::open(path).with_context(|| path.display().to_string())?;
-    let written = io::copy(&mut file, blob).with_context(|| path.display().to_string())?;
-    u32::try_from(written).with_context(|| format!("{}: file exceeds 4 GiB", path.display()))
+fn host_file_len(path: &Path) -> Result<usize> {
+    let len = fs::metadata(path)
+        .with_context(|| path.display().to_string())?
+        .len();
+    Ok(usize::try_from(len).unwrap_or(usize::MAX))
 }
 
-fn read_small_host_files(paths: &[&Path]) -> Vec<io::Result<Vec<u8>>> {
-    if paths.len() < 4 {
-        paths.iter().map(fs::read).collect()
-    } else {
-        paths.par_iter().map(fs::read).collect()
+fn read_into_slot(path: &Path, slot: &mut [u8]) -> Result<()> {
+    let mut file = fs::File::open(path).with_context(|| path.display().to_string())?;
+    file.read_exact(slot)
+        .with_context(|| path.display().to_string())?;
+    let mut extra = [0u8; 1];
+    loop {
+        match file.read(&mut extra) {
+            Ok(0) => return Ok(()),
+            Ok(_) => bail!("{}: file grew while packing", path.display()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error).with_context(|| path.display().to_string()),
+        }
     }
 }
 
@@ -303,15 +272,15 @@ fn pack_blob(
     level: CompressionLevel,
 ) -> Result<(Vec<FileRecord>, Vec<AssetRecord>, Vec<u8>)> {
     let mut seen_assets = HashSet::with_capacity(assets.len());
+    let mut sized_assets = Vec::with_capacity(assets.len());
     let mut total_len: usize = 0;
     for asset in assets {
         if !seen_assets.insert(asset.key.as_str()) {
             bail!("duplicate asset key `{}`", asset.key);
         }
-        let len = fs::metadata(&asset.path)
-            .with_context(|| asset.path.display().to_string())?
-            .len();
-        total_len = total_len.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+        let len = host_file_len(&asset.path)?;
+        total_len = total_len.saturating_add(len);
+        sized_assets.push((asset, len));
     }
     // Check after the asset loop and again after sizing files below, before
     // reading files or allocating the payload buffer.
@@ -319,82 +288,65 @@ fn pack_blob(
 
     let mut sized_files = Vec::with_capacity(files.len());
     for file in files {
-        let stream = match &file.source {
-            PayloadSource::Host(path) => {
-                let len = fs::metadata(path.as_ref())
-                    .with_context(|| path.display().to_string())?
-                    .len();
-                total_len = total_len.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
-                len >= STREAM_THRESHOLD
-            }
+        let len = match &file.source {
+            PayloadSource::Host(path) => host_file_len(path.as_ref())?,
             PayloadSource::JavaScript(source) => {
-                total_len = total_len.saturating_add(source.len());
-                false
+                record_length(source.len())?;
+                source.len()
             }
             PayloadSource::Bytes(bytes) => {
-                total_len = total_len.saturating_add(bytes.len());
-                false
+                record_length(bytes.len())?;
+                bytes.len()
             }
         };
-        sized_files.push((file, stream));
+        total_len = total_len.saturating_add(len);
+        sized_files.push((file, len));
     }
     check_blob_len_for_level(total_len, level)?;
 
-    let mut blob = Vec::with_capacity(total_len);
+    let mut blob = vec![0u8; total_len];
+    let mut rest = blob.as_mut_slice();
+    let mut offset: u64 = 0;
     let mut records = Vec::with_capacity(sized_files.len());
-    let mut pending = sized_files.into_iter().peekable();
-    while pending.peek().is_some() {
-        let batch: Vec<_> = pending.by_ref().take(READ_BATCH).collect();
-        let small_paths: Vec<&Path> = batch
-            .iter()
-            .filter_map(|(file, stream)| match (&file.source, *stream) {
-                (PayloadSource::Host(path), false) => Some(path.as_ref()),
-                _ => None,
-            })
-            .collect();
-        let mut prefetched = read_small_host_files(&small_paths).into_iter();
-        for (file, stream) in batch {
-            let offset = blob.len() as u64;
-            let length = match file.source {
-                PayloadSource::Host(path) if stream => append_streamed_file(&mut blob, &path)?,
-                PayloadSource::Host(path) => {
-                    let contents = prefetched
-                        .next()
-                        .expect("read host file")
-                        .with_context(|| path.display().to_string())?;
-                    let length = record_length(contents.len())?;
-                    blob.extend_from_slice(&contents);
-                    length
-                }
-                PayloadSource::JavaScript(source) => {
-                    let bytes = source.as_bytes();
-                    let length = record_length(bytes.len())?;
-                    blob.extend_from_slice(bytes);
-                    length
-                }
-                PayloadSource::Bytes(bytes) => {
-                    let length = record_length(bytes.len())?;
-                    blob.extend_from_slice(bytes);
-                    length
-                }
-            };
-            records.push(FileRecord {
-                path: file.path,
-                offset,
-                length,
-            });
+    let mut host_reads: Vec<(Cow<'_, Path>, &mut [u8])> = Vec::new();
+
+    for (file, len) in sized_files {
+        let (slot, tail) = rest.split_at_mut(len);
+        rest = tail;
+        match file.source {
+            PayloadSource::Host(path) => host_reads.push((path, slot)),
+            PayloadSource::JavaScript(source) => slot.copy_from_slice(source.as_bytes()),
+            PayloadSource::Bytes(bytes) => slot.copy_from_slice(bytes),
         }
+        records.push(FileRecord {
+            path: file.path,
+            offset,
+            length: record_length(len)?,
+        });
+        offset += len as u64;
     }
 
-    let mut asset_records = Vec::with_capacity(assets.len());
-    for asset in assets {
-        let offset = blob.len() as u64;
-        let length = append_streamed_file(&mut blob, &asset.path)?;
+    let mut asset_records = Vec::with_capacity(sized_assets.len());
+    for (asset, len) in sized_assets {
+        let (slot, tail) = rest.split_at_mut(len);
+        rest = tail;
+        host_reads.push((Cow::Borrowed(asset.path.as_path()), slot));
         asset_records.push(AssetRecord {
             key: asset.key.clone(),
             offset,
-            length,
+            length: record_length(len)?,
         });
+        offset += len as u64;
+    }
+
+    if host_reads.len() < 4 {
+        for (path, slot) in host_reads {
+            read_into_slot(&path, slot)?;
+        }
+    } else {
+        host_reads
+            .into_par_iter()
+            .try_for_each(|(path, slot)| read_into_slot(&path, slot))?;
     }
 
     Ok((records, asset_records, blob))
@@ -414,6 +366,7 @@ fn build_manifest(
     assets: &[AssetInput],
     conditions: &[String],
     level: CompressionLevel,
+    bytecode_cache: bool,
 ) -> Result<(Manifest, Vec<u8>)> {
     let (records, asset_records, blob) = pack_blob(files, assets, level)?;
     let manifest = Manifest {
@@ -445,14 +398,13 @@ fn build_manifest(
             })
             .collect(),
         assets: asset_records,
+        bytecode_cache,
     };
     Ok((manifest, blob))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
-
     use super::*;
 
     fn test_info() -> TemplateInfo {
@@ -494,14 +446,14 @@ mod tests {
         fs::write(&entry, b"entry").unwrap();
         let analysis = thinpack_analyze::analyze(&entry, &HostFs).unwrap();
         let mut files = vec![PayloadFile {
-            path: "/app/main.cjs".to_owned(),
+            path: "/__thinpack__/main.cjs".to_owned(),
             source: PayloadSource::Bytes(b"entry"),
         }];
         for name in ["four", "three", "two", "one"] {
             let path = root.join(name);
             fs::write(&path, name).unwrap();
             files.push(PayloadFile {
-                path: format!("/app/{name}"),
+                path: format!("/__thinpack__/{name}"),
                 source: PayloadSource::Host(Cow::Owned(path)),
             });
         }
@@ -516,10 +468,12 @@ mod tests {
             &[],
             &[],
             CompressionLevel::Balanced,
+            true,
         )
         .unwrap();
 
         assert_eq!(blob, b"entryfourthreetwoone");
+        assert!(manifest.bytecode_cache);
         assert_eq!(
             manifest
                 .files
@@ -527,11 +481,11 @@ mod tests {
                 .map(|file| (file.path.as_str(), file.offset, file.length))
                 .collect::<Vec<_>>(),
             [
-                ("/app/main.cjs", 0, 5),
-                ("/app/four", 5, 4),
-                ("/app/three", 9, 5),
-                ("/app/two", 14, 3),
-                ("/app/one", 17, 3)
+                ("/__thinpack__/main.cjs", 0, 5),
+                ("/__thinpack__/four", 5, 4),
+                ("/__thinpack__/three", 9, 5),
+                ("/__thinpack__/two", 14, 3),
+                ("/__thinpack__/one", 17, 3)
             ]
         );
     }
@@ -550,7 +504,7 @@ mod tests {
         let info = test_info();
 
         let files = vec![PayloadFile {
-            path: "/app/main.cjs".to_owned(),
+            path: "/__thinpack__/main.cjs".to_owned(),
             source: PayloadSource::Bytes(b"entry"),
         }];
         let assets = vec![
@@ -573,6 +527,7 @@ mod tests {
             &assets,
             &[],
             CompressionLevel::Balanced,
+            true,
         )
         .unwrap();
 
@@ -607,6 +562,7 @@ mod tests {
             &dup,
             &[],
             CompressionLevel::Balanced,
+            true,
         )
         .expect_err("duplicate asset key must fail");
         assert!(
@@ -625,7 +581,7 @@ mod tests {
         let write = |source: &Path, output: &Path| {
             let info = test_info();
             let manifest = Manifest {
-                entry: "/app/main.cjs".to_owned(),
+                entry: "/__thinpack__/main.cjs".to_owned(),
                 capabilities: Vec::new(),
                 conditions: Vec::new(),
                 template: thinpack_pack::Template {
@@ -636,8 +592,9 @@ mod tests {
                 files: Vec::new(),
                 formats: Vec::new(),
                 assets: Vec::new(),
+                bytecode_cache: true,
             };
-            let runtime = Runtime::Template(ResolvedTemplate {
+            let runtime = Runtime(ResolvedTemplate {
                 path: source.to_path_buf(),
                 info,
             });

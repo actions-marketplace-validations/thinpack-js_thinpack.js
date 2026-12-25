@@ -6,8 +6,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 
 use rquickjs::{Ctx, qjs};
+#[cfg(unix)]
+use thinpack_secure_fs::effective_uid;
+use thinpack_secure_fs::prepare_private_directory;
 
-use super::super::secure_fs;
+pub(super) fn random_suffix() -> Result<String, getrandom::Error> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes)?;
+    let mut suffix = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        suffix.push(char::from(HEX[usize::from(byte >> 4)]));
+        suffix.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    Ok(suffix)
+}
 
 enum EnvBytecodeCache {
     Disabled,
@@ -92,10 +106,26 @@ fn join_bytecode_cache_path(directory: &Path, specifier: &str, source: &str) -> 
     ))
 }
 
+pub(super) fn is_env_flag_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = value else {
+        return false;
+    };
+    let Some(text) = raw.to_str() else {
+        return true;
+    };
+    let trimmed = text.trim();
+    !(trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off"))
+}
+
 pub(super) fn is_cacheable_script_specifier(specifier: &str) -> bool {
     // Script names are filesystem paths for CommonJS modules (host absolute
-    // paths and the portable `/app` payload root), file URLs for ESM/scripts,
-    // and `node:`/`thinpack:` specifiers for embedded runtime/builtin scripts.
+    // paths and the portable `/__thinpack__` payload root), file URLs for
+    // ESM/scripts, and `node:`/`thinpack:` specifiers for embedded runtime/builtin
+    // scripts.
     specifier.starts_with("file://")
         || specifier.starts_with('/')
         || specifier.starts_with("node:")
@@ -135,7 +165,7 @@ pub(super) fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathB
     if let Some(resolved) = resolve_cached(&guard) {
         return resolved;
     }
-    let env = if std::env::var_os("THINPACK_NO_BC_CACHE").is_some() {
+    let env = if is_env_flag_enabled(std::env::var_os("THINPACK_NO_BC_CACHE").as_deref()) {
         EnvBytecodeCache::Disabled
     } else if guard.override_dir.is_some() {
         EnvBytecodeCache::Unset
@@ -227,7 +257,7 @@ pub(super) fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JS
     {
         use std::os::unix::fs::MetadataExt as _;
 
-        if metadata.uid() != secure_fs::effective_uid() || metadata.mode() & 0o777 != 0o600 {
+        if metadata.uid() != effective_uid() || metadata.mode() & 0o777 != 0o600 {
             return None;
         }
     }
@@ -257,7 +287,7 @@ pub(super) fn write_cached_bytecode(
     let Some(directory) = path.parent() else {
         return;
     };
-    if secure_fs::prepare_private_directory(directory, true).is_err() {
+    if prepare_private_directory(directory, true).is_err() {
         return;
     }
     let _ = write_private_cache_file(directory, path, &bytes);
@@ -288,7 +318,7 @@ pub(super) fn write_private_cache_file(
     bytes: &[u8],
 ) -> std::io::Result<()> {
     for _ in 0..16 {
-        let suffix = secure_fs::random_suffix().map_err(std::io::Error::other)?;
+        let suffix = random_suffix().map_err(std::io::Error::other)?;
         let temporary = directory.join(format!(".bytecode-{suffix}.tmp"));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -323,4 +353,36 @@ pub(super) fn write_private_cache_file(
         std::io::ErrorKind::AlreadyExists,
         "cannot allocate a bytecode cache file",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::is_env_flag_enabled;
+
+    #[test]
+    fn parses_no_bc_cache_env_flag_as_boolean() {
+        assert!(!is_env_flag_enabled(None));
+        for falsy in [
+            "", "   ", "0", " 0 ", "false", " false ", "FALSE", "False", "no", "NO", "off", "OFF",
+        ] {
+            assert!(
+                !is_env_flag_enabled(Some(OsStr::new(falsy))),
+                "{falsy:?} must not disable bytecode cache"
+            );
+        }
+        for truthy in ["1", " 1 ", "true", "TRUE", "True", "yes", "on", "custom"] {
+            assert!(
+                is_env_flag_enabled(Some(OsStr::new(truthy))),
+                "{truthy:?} must disable bytecode cache"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+
+            assert!(is_env_flag_enabled(Some(OsStr::from_bytes(b"\xff"))));
+        }
+    }
 }

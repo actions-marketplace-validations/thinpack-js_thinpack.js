@@ -1,16 +1,39 @@
 mod package;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use package::{ExportValue, Live, ManifestCache, PackageJson, Pass, SubpathResolution};
 use rustc_hash::FxHashMap;
 
 pub use package::{is_optional_dependency, package_name};
+
+/// The virtual root a packed payload is mounted at at run time.
+///
+/// Uses a collision-resistant namespace rather than `/app` so packed binaries
+/// running inside container working directories (such as `WORKDIR /app`) do not
+/// shadow host files.
+pub const VIRTUAL_ROOT: &str = "/__thinpack__";
+
+/// The single path segment naming [`VIRTUAL_ROOT`] without its leading `/`.
+pub const VIRTUAL_ROOT_SEGMENT: &str = "__thinpack__";
+
+const _: () = {
+    let root = VIRTUAL_ROOT.as_bytes();
+    let seg = VIRTUAL_ROOT_SEGMENT.as_bytes();
+    assert!(root.len() == seg.len() + 1);
+    assert!(root[0] == b'/');
+    let mut i = 0;
+    while i < seg.len() {
+        assert!(root[i + 1] == seg[i]);
+        i += 1;
+    }
+};
 
 /// Classification of a file-system path returned by a single metadata probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +70,16 @@ pub trait FileSystem: Sync {
     ///
     /// Returns the underlying [`io::Error`] when the path cannot be read.
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+
+    /// Reads `path`, borrowing from an in-memory backing store when supported
+    /// so runtime callers avoid copying packed files.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying [`io::Error`] when the path cannot be read.
+    fn read_cow(&self, path: &Path) -> io::Result<Cow<'_, [u8]>> {
+        self.read(path).map(Cow::Owned)
+    }
 
     /// The direct children of `path`, as paths rooted the same way as `path`.
     /// Order is unspecified.
@@ -92,6 +125,10 @@ impl<T: FileSystem + ?Sized> FileSystem for &T {
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         (*self).read(path)
+    }
+
+    fn read_cow(&self, path: &Path) -> io::Result<Cow<'_, [u8]>> {
+        (*self).read_cow(path)
     }
 
     fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -187,16 +224,16 @@ impl<'a> Resolver<'a> {
         self.manifests.into_contents()
     }
 
-    /// Reads the raw bytes of a package manifest through this pass's cache so
-    /// callers that inspect extra manifest fields do not read it twice.
+    /// Reads the raw bytes of a package manifest through this pass's cache,
+    /// sharing the cached byte slice without copying on repeated lookups.
     ///
     /// # Errors
     ///
     /// Returns the I/O error when an existing manifest cannot be read. A
     /// malformed manifest still yields its bytes; parsing it stays the caller's
     /// concern.
-    pub fn manifest_bytes(&self, manifest: &Path) -> Result<Option<Vec<u8>>, Error> {
-        self.manifests.bytes(manifest, self)
+    pub fn manifest_bytes_arc(&self, manifest: &Path) -> Result<Option<Arc<[u8]>>, Error> {
+        self.manifests.bytes_arc(manifest, self)
     }
 
     fn entry_kind(&self, path: &Path) -> EntryKind {
@@ -707,6 +744,20 @@ fn load_file<P: Pass + ?Sized>(path: &Path, pass: &P) -> Option<PathBuf> {
 }
 
 fn load_file_extensions<P: Pass + ?Sized>(path: &Path, pass: &P) -> Option<PathBuf> {
+    if let Some(base) = path.to_str() {
+        let mut candidate = String::with_capacity(base.len() + 5);
+        candidate.push_str(base);
+        candidate.push('.');
+        let dot_len = candidate.len();
+        for extension in ["js", "json", "node", "cjs", "mjs"] {
+            candidate.truncate(dot_len);
+            candidate.push_str(extension);
+            if pass.is_file(Path::new(&candidate)) {
+                return Some(PathBuf::from(candidate));
+            }
+        }
+        return None;
+    }
     for extension in ["js", "json", "node", "cjs", "mjs"] {
         let candidate = append_extension(path, extension);
         if pass.is_file(&candidate) {
@@ -744,11 +795,14 @@ fn load_package_entry<P: Pass + ?Sized>(
 }
 
 fn load_index<P: Pass + ?Sized>(directory: &Path, pass: &P) -> Option<PathBuf> {
+    let mut candidate = PathBuf::with_capacity(directory.as_os_str().len() + 11);
+    candidate.push(directory);
     for name in ["index.js", "index.json", "index.node"] {
-        let path = directory.join(name);
-        if pass.is_file(&path) {
-            return Some(path);
+        candidate.push(name);
+        if pass.is_file(&candidate) {
+            return Some(candidate);
         }
+        candidate.pop();
     }
     None
 }

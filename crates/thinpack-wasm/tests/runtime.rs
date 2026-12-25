@@ -90,8 +90,9 @@ fn with_store(test: impl FnOnce(&WasmStore)) {
 fn assert_externref_roundtrip(store: &WasmStore, func: &Function, marker: u8, label: &str) {
     assert_eq!(
         func.call(&[Value::ExternRef(None)])
-            .expect("null externref"),
-        vec![Value::ExternRef(None)]
+            .expect("null externref")
+            .as_slice(),
+        &[Value::ExternRef(None)]
     );
     let info = (&raw const marker).cast_mut().cast::<c_void>();
     let reference = store.extern_ref(info);
@@ -123,7 +124,10 @@ fn compile_validate_instantiate_and_call() {
             .expect("instantiate");
         let function = instance.func("f").expect("export f");
         assert_eq!(function.ty(), &FuncType::new([], [ValType::I32]));
-        assert_eq!(function.call(&[]).expect("call f"), vec![Value::I32(42)]);
+        assert_eq!(
+            function.call(&[]).expect("call f").as_slice(),
+            &[Value::I32(42)]
+        );
         assert!(matches!(
             instance.func("missing"),
             Err(Error::ExportNotFound(_))
@@ -143,8 +147,11 @@ fn deep_operand_stack_does_not_overflow_or_change_memory_size() {
         assert_eq!(memory.data_size(), 65_536);
         let recurse = instance.func("recurse").expect("recurse");
         assert_eq!(
-            recurse.call(&[Value::I32(512)]).expect("deep call"),
-            vec![Value::I32(512)]
+            recurse
+                .call(&[Value::I32(512)])
+                .expect("deep call")
+                .as_slice(),
+            &[Value::I32(512)]
         );
     });
 }
@@ -199,8 +206,8 @@ fn host_function_and_memory_operations() {
         let instance = store.instantiate(&module, imports).expect("instantiate");
         let run = instance.func("run").expect("run");
         assert_eq!(
-            run.call(&[Value::I32(21)]).expect("run host"),
-            vec![Value::I32(42)]
+            run.call(&[Value::I32(21)]).expect("run host").as_slice(),
+            &[Value::I32(42)]
         );
         assert_eq!(seen.get(), 21);
         let trap = run.call(&[Value::I32(0)]).expect_err("host trap");
@@ -217,8 +224,8 @@ fn host_function_and_memory_operations() {
         memory.write(10, &[7, 8, 9]).expect("write memory");
         assert_eq!(memory.read(10, 3).expect("read memory"), vec![7, 8, 9]);
         assert_eq!(
-            read8.call(&[Value::I32(10)]).expect("read8"),
-            vec![Value::I32(7)]
+            read8.call(&[Value::I32(10)]).expect("read8").as_slice(),
+            &[Value::I32(7)]
         );
 
         assert!(matches!(
@@ -288,7 +295,7 @@ fn extern_references_in_tables() {
         let reference = store.extern_ref(host_info);
         assert_eq!(reference.host_info(), host_info);
         table
-            .set(0, Value::ExternRef(Some(reference)))
+            .set(0, Value::ExternRef(Some(reference.clone())))
             .expect("set externref");
         let loaded = table.get(0).expect("get externref");
         match loaded {
@@ -395,7 +402,10 @@ fn host_global_import_provides_initial_value() {
         assert_eq!(module.imports()[0].ty, ExternType::Global(ty));
         let instance = store.instantiate(&module, imports).expect("instantiate");
         let read = instance.func("read").expect("read");
-        assert_eq!(read.call(&[]).expect("read global"), vec![Value::I32(5)]);
+        assert_eq!(
+            read.call(&[]).expect("read global").as_slice(),
+            &[Value::I32(5)]
+        );
 
         let error = store
             .host_global(
@@ -451,7 +461,7 @@ fn host_function_externref_values() {
             .host_func(
                 FuncType::new([ValType::ExternRef], [ValType::ExternRef]),
                 |args| match args {
-                    [Value::ExternRef(reference)] => Ok(vec![Value::ExternRef(*reference)]),
+                    [Value::ExternRef(reference)] => Ok(vec![Value::ExternRef(reference.clone())]),
                     _ => Err(Error::trap("unexpected externref args")),
                 },
             )
@@ -599,8 +609,11 @@ fn host_func_env_stays_alive_across_funcref_after_original_function_drops() {
     };
 
     assert_eq!(
-        resolved.call(&[Value::I32(32)]).expect("call resolved"),
-        vec![Value::I32(42)]
+        resolved
+            .call(&[Value::I32(32)])
+            .expect("call resolved")
+            .as_slice(),
+        &[Value::I32(42)]
     );
 }
 
@@ -646,4 +659,35 @@ fn trap_captures_stack_frames() {
             other => panic!("expected Error::Trap, got {other:?}"),
         }
     });
+}
+
+#[test]
+fn extern_ref_keeps_store_alive_and_rejects_cross_store_table_set() {
+    let Some(engine) = engine() else {
+        return;
+    };
+    let marker = 0x5678_u32;
+    let host_info = (&raw const marker).cast_mut().cast::<c_void>();
+    let detached_ref = {
+        let store = engine.store().expect("create store");
+        let reference = store.extern_ref(host_info);
+        drop(store);
+        reference
+    };
+    assert_eq!(detached_ref.host_info(), host_info);
+    let formatted = format!("{detached_ref:?}");
+    assert!(formatted.contains("ExternRef"), "{formatted}");
+
+    let other_store = engine.store().expect("create second store");
+    let module = other_store
+        .compile(&EXTERNREF_TABLE_MODULE)
+        .expect("compile");
+    let instance = other_store
+        .instantiate(&module, Imports::new())
+        .expect("instantiate");
+    let table = instance.table("table").expect("table");
+    assert_eq!(
+        table.set(0, Value::ExternRef(Some(detached_ref))),
+        Err(Error::StoreMismatch)
+    );
 }
