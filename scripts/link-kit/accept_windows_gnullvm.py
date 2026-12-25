@@ -94,7 +94,7 @@ def check_overlay(runtime, output):
     prefix = template + bytes(-len(template) % 8)
     trailer = struct.Struct("<Q8sII")
     size, magic, version, reserved = trailer.unpack_from(image, len(image) - trailer.size)
-    if ((magic, version, reserved) != (b"THINPACK", 7, 0) or size == 0
+    if ((magic, version, reserved) != (b"THINPACK", 8, 0) or size == 0
             or len(image) != len(prefix) + size + trailer.size or not image.startswith(prefix)):
         raise ValueError(f"{output}: expected the selected PE with a Thinpack payload overlay")
 
@@ -127,7 +127,7 @@ def retired_option_rejection(cli, mode, entry, packed, env):
     for flag in ("--template", "--link-kit", "--target"):
         commands = [
             [cli, "pack", entry.name, flag, "unused", "-o", rejected_output],
-            [cli, "run", entry.name, flag, "unused"],
+            [cli, "run", flag, "unused", entry.name],
             [cli, "warm-cache", packed, flag, "unused"],
         ]
         if flag in ("--link-kit", "--target"):
@@ -177,7 +177,7 @@ def accept_windows_run(cli, mode, env, version):
     cache = mode / "run cache"
     run_env = {**env, "THINPACK_CACHE": str(cache)}
     expected = capability_listing(cli, entry, run_env, mode)
-    if run(cli, "run", entry.name, env=run_env, cwd=mode).strip() != "loose run":
+    if run(cli, "run", "--exact-capabilities", entry.name, env=run_env, cwd=mode).strip() != "loose run":
         raise ValueError("thinpack run did not execute the loose source")
     cached_runtime(cache, expected, version, run_env, mode, "loose run")
 
