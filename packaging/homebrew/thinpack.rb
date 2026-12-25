@@ -1,26 +1,26 @@
 class Thinpack < Formula
   desc "Pack Node.js and TypeScript CLIs into tiny single-file executables"
   homepage "https://thinpack.dev"
-  version "0.8.9"
+  version "0.8.11"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.9/thinpack-0.8.9-aarch64-apple-darwin.tar.gz"
-      sha256 "8c05a84d3c7730015f18f3a022a16ca0ae7a1ea59bf78840dbb4e71c818cd366"
+      url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.11/thinpack-0.8.11-aarch64-apple-darwin.tar.gz"
+      sha256 "4dd96fb885af1fa4e6da81c5cc2c7f1d2675a615d202c67904e21a9fab0d69eb"
     else
-      url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.9/thinpack-0.8.9-x86_64-apple-darwin.tar.gz"
-      sha256 "8eae77113a334ee8fa8dca3c3ceb665d7c45022662ae7fa464190a9e5f17e929"
+      url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.11/thinpack-0.8.11-x86_64-apple-darwin.tar.gz"
+      sha256 "78515f76ffdf1ddfe499b4e660b793239e9b1300c4c27169ddbf829ba1ef8b75"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.9/thinpack-0.8.9-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "adae4da32d70c3cb8cb34415072e38375126994ac057f3ca46cb8d90ba98296c"
+      url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.11/thinpack-0.8.11-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "9ad75c38f141a89c716c3e98c5d2ccb4d58f99d0b77201526d7c00682feb6813"
     else
-      url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.9/thinpack-0.8.9-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "92e549bebb31c6d9295461e419c703d3e520cb1347a21c9467f1db941cb2e70b"
+      url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.11/thinpack-0.8.11-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "52baa03a1c638e371aa91e3829ad9d1a344bead18f3fbd40bb23a55748acd182"
     end
   end
 
