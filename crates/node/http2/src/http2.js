@@ -274,9 +274,8 @@
       if (!(name in headers)) {
         headers[name] = value;
       } else if (name === "set-cookie") {
-        headers[name] = Array.isArray(headers[name])
-          ? [...headers[name], value]
-          : [headers[name], value];
+        if (Array.isArray(headers[name])) headers[name].push(value);
+        else headers[name] = [headers[name], value];
       } else {
         headers[name] = headers[name] + ", " + value;
       }
@@ -312,6 +311,7 @@
   class ClientHttp2Stream extends Duplex {
     #id = 0;
     #pumping = false;
+    #inBody = false;
     #localClosed = false;
     #endStreamInHeaders = false;
     #headers = null;
@@ -441,7 +441,29 @@
     }
 
     async #run() {
-      while (this.#id !== 0) {
+      while (this.#id !== 0 && !this.session.closed) {
+        if (this.#inBody) {
+          let chunk;
+          try {
+            chunk = await this.session._waitForStreamData(this.#id);
+          } catch (error) {
+            this.#pumping = false;
+            this.destroy(opError(error));
+            return;
+          }
+          if (chunk === null || this.#id === 0 || this.session.closed) {
+            this.#pumping = false;
+            return;
+          }
+          if (chunk.length > 0) {
+            if (!this.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength))) {
+              this.#pumping = false;
+              return;
+            }
+            continue;
+          }
+          this.#inBody = false;
+        }
         let event;
         try {
           event = await this.session._waitForStreamEvent(this.#id);
@@ -464,9 +486,10 @@
         const flags = endStream ? 1 : 0;
         const decoded = decodeHeaders(headers);
         decoded[":status"] = status;
+        if (!endStream) this.#inBody = true;
         this.emit("response", decoded, flags);
-      } else if (event.type === "data") {
-        return this.push(event.value);
+      } else if (event.type === "dataReady") {
+        this.#inBody = true;
       } else if (event.type === "trailers") {
         this.emit("trailers", decodeHeaders(event.value), 0);
       } else if (event.type === "end") {
@@ -729,6 +752,10 @@
       return this.#opRefs.wait(ops.op_http2_next_event(id));
     }
 
+    _waitForStreamData(id) {
+      return this.#opRefs.wait(ops.op_http2_read_data(id));
+    }
+
     ref() {
       this.#opRefs.ref();
       return this;
@@ -813,6 +840,7 @@
   class ServerHttp2Stream extends Duplex {
     #id = 0;
     #pumping = false;
+    #inBody = true;
     #localClosed = false;
     #sentHeaders = false;
     #endSent = false;
@@ -932,7 +960,25 @@
     }
 
     async #run() {
-      while (!this.#localClosed) {
+      while (!this.#localClosed && !this.session.closed) {
+        if (this.#inBody) {
+          let chunk;
+          try {
+            chunk = await this.session._waitForStreamData(this.#id);
+          } catch (error) {
+            this.#pumping = false;
+            this.destroy(opError(error));
+            return;
+          }
+          if (chunk === null || this.#localClosed || this.session.closed) break;
+          if (chunk.length > 0) {
+            if (!this.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength))) {
+              break;
+            }
+            continue;
+          }
+          this.#inBody = false;
+        }
         let event;
         try {
           event = await this.session._waitForStreamEvent(this.#id);
@@ -947,8 +993,9 @@
     }
 
     #handle(event) {
-      if (event.type === "data") {
-        return this.push(event.value);
+      if (event.type === "dataReady") {
+        this.#inBody = true;
+        return true;
       }
       if (event.type === "trailers") {
         this.emit("trailers", decodeHeaders(event.value), 0);
@@ -1048,6 +1095,10 @@
 
     _waitForStreamEvent(id) {
       return this.#opRefs.wait(ops.op_http2_next_event(id));
+    }
+
+    _waitForStreamData(id) {
+      return this.#opRefs.wait(ops.op_http2_read_data(id));
     }
 
     ref() {

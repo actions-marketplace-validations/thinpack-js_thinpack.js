@@ -1298,3 +1298,16 @@ function listenersController() {
     },
   };
 }
+
+// Wire `EventEmitter.prototype` into `process`'s prototype chain lazily once
+// `node:events` is actually loaded so startup does not eagerly parse events.
+if (globalThis.process) {
+  const processProto = ObjectGetPrototypeOf(globalThis.process);
+  if (
+    processProto &&
+    processProto.constructor?.name === 'process' &&
+    ObjectGetPrototypeOf(processProto) === Object.prototype
+  ) {
+    ObjectSetPrototypeOf(processProto, EventEmitter.prototype);
+  }
+}

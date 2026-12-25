@@ -14,6 +14,7 @@ use signals::{op_process_signal_close, op_process_signal_open, op_process_signal
 pub(crate) const OPS: &[OpDecl] = &[
     op_process_argv(),
     op_process_env(),
+    op_process_env_get(),
     op_process_cwd(),
     op_process_chdir(),
     op_process_info(),
@@ -78,6 +79,17 @@ pub(crate) fn op_process_env() -> OpValue {
         })
         .collect();
     OpValue::Object(entries)
+}
+
+#[op2]
+#[string]
+pub(crate) fn op_process_env_get(state: &OpState, #[string] key: &str) -> Option<String> {
+    if state.try_borrow::<WorkerContext>().is_some() {
+        // Defer to `process.env` inside workers so isolated snapshots (including
+        // Windows case-insensitivity and post-take reads) stay authoritative.
+        return Some("\0worker".to_owned());
+    }
+    std::env::var_os(key).map(|value| value.to_string_lossy().into_owned())
 }
 
 #[op2]
