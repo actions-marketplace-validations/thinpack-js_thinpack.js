@@ -104,7 +104,8 @@ pub(crate) fn analyze_entry(
         let message = format_warning(warning);
         report_warning(&message, common.strict && warning.strict)?;
     }
-    let capabilities = apply_overrides(&analysis, common)?;
+    let full = pack.is_some_and(|pack| pack.full);
+    let capabilities = apply_overrides(&analysis, common, full)?;
     Ok(Analyzed {
         entry,
         root,
@@ -512,7 +513,11 @@ fn walk_files(
     Ok(())
 }
 
-fn apply_overrides(analysis: &Analysis, options: &CommonOptions) -> Result<Vec<&'static Module>> {
+fn apply_overrides(
+    analysis: &Analysis,
+    options: &CommonOptions,
+    full: bool,
+) -> Result<Vec<&'static Module>> {
     let mut roots: Vec<String> = analysis
         .builtins
         .keys()
@@ -521,6 +526,10 @@ fn apply_overrides(analysis: &Analysis, options: &CommonOptions) -> Result<Vec<&
         .chain(analysis.global_modules.iter().cloned())
         .chain(thinpack_caps::baseline().map(|m| m.name.to_owned()))
         .collect();
+
+    if full {
+        roots.extend(thinpack_caps::MODULES.iter().map(|m| m.name.to_owned()));
+    }
 
     for name in &options.with {
         if thinpack_caps::module(name).is_none() {
@@ -555,11 +564,12 @@ pub(crate) fn print_capabilities(
     analysis: &Analysis,
     capabilities: &[&'static Module],
     with_overrides: &[String],
+    full: bool,
     root: &Path,
 ) {
     print!(
         "{}",
-        format_capabilities_table(analysis, capabilities, with_overrides, root)
+        format_capabilities_table(analysis, capabilities, with_overrides, full, root)
     );
 }
 
@@ -567,6 +577,7 @@ fn format_capabilities_table(
     analysis: &Analysis,
     capabilities: &[&'static Module],
     with_overrides: &[String],
+    full: bool,
     root: &Path,
 ) -> String {
     let canonical_root = thinpack_resolve::FileSystem::realpath(&HostFs, root)
@@ -581,6 +592,7 @@ fn format_capabilities_table(
                     analysis,
                     capabilities,
                     with_overrides,
+                    full,
                     root,
                     &canonical_root,
                     m,
@@ -599,63 +611,60 @@ fn format_capabilities_table(
     out
 }
 
+fn relative_display(path: &Path, root: &Path, canonical_root: &Path) -> String {
+    path.strip_prefix(root)
+        .or_else(|_| path.strip_prefix(canonical_root))
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
 fn module_provenance(
     analysis: &Analysis,
     capabilities: &[&'static Module],
     with_overrides: &[String],
+    full: bool,
     root: &Path,
     canonical_root: &Path,
     module: &'static Module,
 ) -> String {
-    let direct: Vec<String> = module
+    let mut reasons = Vec::new();
+    let mut attributed_files = BTreeSet::new();
+
+    if let Some(module_reasons) = analysis.capability_reasons.get(module.name) {
+        for (reason, files) in module_reasons {
+            let formatted: Vec<String> = files
+                .iter()
+                .map(|path| relative_display(path, root, canonical_root))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            attributed_files.extend(formatted.iter().cloned());
+            if formatted.is_empty() {
+                reasons.push(reason.to_string());
+            } else {
+                reasons.push(format!("{reason} ({})", formatted.join(", ")));
+            }
+        }
+    }
+
+    let direct: BTreeSet<String> = module
         .builtins
         .iter()
         .filter_map(|b| analysis.builtins.get(*b))
         .flatten()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|f| {
-            f.strip_prefix(root)
-                .or_else(|_| f.strip_prefix(canonical_root))
-                .unwrap_or(f)
-                .display()
-                .to_string()
-        })
+        .map(|path| relative_display(path, root, canonical_root))
+        .filter(|path| !attributed_files.contains(path))
         .collect();
-
-    let mut reasons = Vec::new();
-    if analysis.global_modules.contains(module.name) {
-        match module.name {
-            "ts_strip" | "wasm" | "encoding" | "napi" => {
-                reasons.push(format!("analyzer ({})", module.name));
-                reasons.extend(direct);
-            }
-            name => {
-                let prefix = if name == "fetch" {
-                    "analyzer (fetch)".to_owned()
-                } else {
-                    let label = if module.globals.len() == 1 {
-                        module.globals[0]
-                    } else {
-                        name
-                    };
-                    format!("global {label}")
-                };
-                reasons.push(if direct.is_empty() {
-                    prefix
-                } else {
-                    format!("{prefix} ({})", direct.join(", "))
-                });
-            }
-        }
-    } else {
-        reasons.extend(direct);
-    }
+    reasons.extend(direct);
     if with_overrides.iter().any(|n| n == module.name) {
         reasons.push("(--with)".to_owned());
     }
     if module.ambient {
         reasons.push("(ambient)".to_owned());
+    }
+    if reasons.is_empty() && full {
+        reasons.push("(--full)".to_owned());
     }
     if reasons.is_empty() {
         let parents: BTreeSet<&str> = capabilities
@@ -982,7 +991,8 @@ mod tests {
             ..Default::default()
         };
         let a = analyze_entry(&common, None).unwrap();
-        let table = format_capabilities_table(&a.analysis, &a.capabilities, &common.with, &a.root);
+        let table =
+            format_capabilities_table(&a.analysis, &a.capabilities, &common.with, false, &a.root);
         let lines: Vec<&str> = table.lines().collect();
         let col = lines[0].find("required by").expect("header");
         for line in &lines[1..] {
@@ -996,14 +1006,18 @@ mod tests {
             );
         }
         let cli = Path::new("src").join("cli.js").display().to_string();
+        let wasm_reason = format!("global WebAssembly ({cli})");
+        let encoding_reason = format!("TextDecoder(encoding) ({cli})");
+        let fetch_reason = format!("global fetch ({cli})");
+        let perf_reason = format!("global performance ({cli})");
         for (m, needles) in [
             ("fs", vec![cli.as_str()]),
             ("dns", vec!["(--with)"]),
             ("buffer", vec!["(ambient)"]),
-            ("wasm", vec!["analyzer (wasm)"]),
-            ("encoding", vec!["analyzer (encoding)"]),
-            ("fetch", vec!["analyzer (fetch)", cli.as_str()]),
-            ("perf_hooks", vec!["global performance", cli.as_str()]),
+            ("wasm", vec![wasm_reason.as_str()]),
+            ("encoding", vec![encoding_reason.as_str()]),
+            ("fetch", vec![fetch_reason.as_str()]),
+            ("perf_hooks", vec![perf_reason.as_str()]),
             ("stream", vec!["via fetch"]),
             ("querystring", vec!["via "]),
         ] {
@@ -1086,6 +1100,7 @@ mod tests {
             &analyzed.analysis,
             &analyzed.capabilities,
             &[],
+            false,
             &analyzed.root,
         );
         let fs_row = table

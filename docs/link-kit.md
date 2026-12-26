@@ -40,7 +40,9 @@ The host tool supports the GNU, Darwin, and COFF link flavors, so a Linux GNU ho
 with `host/bin/lld` can link any target kit. `--target` accepts both canonical Rust target
 triples and ergonomic short aliases (`linux-x64`, `linux-arm64`, `linux-x64-musl`,
 `linux-arm64-musl`, `darwin-x64` / `macos-x64`, `darwin-arm64` / `macos-arm64`,
-`windows-x64` / `x86_64-pc-windows-msvc`).
+`windows-x64`). `x86_64-pc-windows-msvc` is rejected with an ABI diagnostic rather than aliased
+(Windows kits use LLVM-MinGW + UCRT under `x86_64-pc-windows-gnullvm`), and Windows ARM64 is not
+supported yet.
 
 ```sh
 # Downloads and SHA-256 verifies thinpack-link-kit-<version>-<triple>.tar.gz into the cache:

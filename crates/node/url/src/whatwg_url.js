@@ -673,11 +673,6 @@
   const fileURLToPathBuffer = function () {
     throw notImplemented("url.fileURLToPathBuffer");
   };
-  class URLPattern {
-    constructor() {
-      throw notImplemented("URLPattern");
-    }
-  }
   const unsafeProtocol = new Set(["javascript", "javascript:"]);
   const hostlessProtocol = new Set(["javascript", "javascript:"]);
   const slashedProtocol = new Set([
@@ -699,7 +694,6 @@
 
   const urlImpl = {
     URL,
-    URLPattern,
     URLSearchParams,
     domainToASCII,
     domainToUnicode,
@@ -709,6 +703,27 @@
     unsafeProtocol,
     urlToHttpOptions,
   };
-  globalThis.__thinpack_url = urlImpl;
+  Object.defineProperty(urlImpl, "URLPattern", {
+    __proto__: null,
+    configurable: true,
+    enumerable: true,
+    get() {
+      const value = require("node:thinpack/internal/binding/url_pattern").URLPattern;
+      Object.defineProperty(urlImpl, "URLPattern", {
+        __proto__: null,
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+      return value;
+    },
+  });
+  Object.defineProperty(globalThis, "__thinpack_url", {
+    value: urlImpl,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
   module.exports = urlImpl;
 })();
