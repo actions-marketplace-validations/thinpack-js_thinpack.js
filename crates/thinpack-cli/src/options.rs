@@ -5,12 +5,12 @@ use serde::Deserialize;
 use thinpack_link::Target;
 use thinpack_pack::Backend;
 
-/// Pack a JavaScript/TypeScript entry's module graph and needed built-ins into a single executable.
+/// Pack a JavaScript entry's module graph and needed built-ins into a single executable.
 #[derive(Debug, Parser)]
 #[command(
     name = "thinpack",
     version,
-    about = "Pack a JavaScript/TypeScript app and its needed Node built-ins into a single executable.",
+    about = "Pack a JavaScript app and its needed Node built-ins into a single executable.",
     after_long_help = "Thinpack finds its link kit beside the installed executable.\n\n\
         `--with` adds built-in capability modules and `--without` removes them from the\n\
         derived set; both accept comma-separated names or repeated flags.\n\
@@ -79,6 +79,12 @@ pub(crate) struct CacheCleanArgs {
     /// Clear cached WAMR WebAssembly shared libraries.
     #[arg(long)]
     pub wasm: bool,
+    /// Clear downloaded standalone cross-compilation link kits.
+    #[arg(long)]
+    pub kits: bool,
+    /// Clear release distributions cached by the npm launcher.
+    #[arg(long)]
+    pub launcher: bool,
     /// Clear all cache buckets.
     #[arg(long)]
     pub all: bool,
@@ -149,12 +155,16 @@ pub(crate) struct CommonArgs {
 }
 
 #[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI pack flags map directly to clap booleans"
+)]
 #[command(
     after_long_help = "A computed module path with a literal `__dirname` directory packs that \
                        directory's matching files; other computed paths need `--include`."
 )]
 pub(crate) struct PackArgs {
-    /// Entry JavaScript/TypeScript module or package directory (defaults to config `entry`).
+    /// Entry JavaScript module or package directory (defaults to config `entry`).
     #[arg(value_name = "entry.js")]
     pub entry: Option<PathBuf>,
     #[command(flatten)]
@@ -183,9 +193,19 @@ pub(crate) struct PackArgs {
     /// Print the derived capability set and exit.
     #[arg(long)]
     pub list_capabilities: bool,
-    /// Disable the end-user on-disk bytecode cache for the packed executable.
-    #[arg(long)]
+    /// Enable the end-user on-disk `.qbc` bytecode cache for the packed executable.
+    #[arg(long, conflicts_with = "no_bytecode_cache")]
+    pub bytecode_cache: bool,
+    /// Disable the end-user on-disk bytecode cache for the packed executable (default).
+    #[arg(long, conflicts_with = "bytecode_cache")]
     pub no_bytecode_cache: bool,
+    /// Embed precompiled `QuickJS` bytecode in the packed payload
+    /// (enabled by default for `fast`/`balanced` compression; off for `max`).
+    #[arg(long, conflicts_with = "no_precompile")]
+    pub precompile: bool,
+    /// Skip pack-time `QuickJS` bytecode precompilation and pack source only.
+    #[arg(long, conflicts_with = "precompile")]
+    pub no_precompile: bool,
 }
 
 #[derive(Debug, Args)]
@@ -195,7 +215,7 @@ pub(crate) struct RunArgs {
     /// Link and run with only the entry's exact derived capability closure instead of the shared dev runtime.
     #[arg(long)]
     pub exact_capabilities: bool,
-    /// Entry JavaScript/TypeScript module followed by arguments forwarded to the script.
+    /// Entry JavaScript module followed by arguments forwarded to the script.
     #[arg(trailing_var_arg = true, value_name = "entry.js [args...]")]
     pub command: Vec<String>,
 }
@@ -236,13 +256,19 @@ pub(crate) struct PackOptions {
     pub link_kit: Option<PathBuf>,
     pub offline: bool,
     pub list_capabilities: bool,
-    pub no_bytecode_cache: bool,
     pub bytecode_cache: bool,
+    pub bytecode_cache_explicit: bool,
+    pub precompile: Option<bool>,
 }
 
 impl PackOptions {
     pub(crate) fn compression(&self) -> CompressionLevel {
         self.compression.unwrap_or_default()
+    }
+
+    pub(crate) fn should_precompile(&self) -> bool {
+        self.precompile
+            .unwrap_or_else(|| self.compression() != CompressionLevel::Max)
     }
 }
 
@@ -303,8 +329,15 @@ impl PackArgs {
             link_kit: self.link_kit,
             offline: self.offline,
             list_capabilities: self.list_capabilities,
-            no_bytecode_cache: self.no_bytecode_cache,
-            bytecode_cache: !self.no_bytecode_cache,
+            bytecode_cache: self.bytecode_cache,
+            bytecode_cache_explicit: self.bytecode_cache || self.no_bytecode_cache,
+            precompile: if self.precompile {
+                Some(true)
+            } else if self.no_precompile {
+                Some(false)
+            } else {
+                None
+            },
         }
     }
 }
@@ -422,15 +455,49 @@ mod tests {
         assert_eq!(o.common.conditions, vec!["browser", "workerd"]);
         assert_eq!(o.compression(), CompressionLevel::Max);
         assert_eq!(o.common.backend, Some(Backend::QuickJs));
-        assert!(o.common.strict && !o.no_bytecode_cache && o.bytecode_cache);
+        assert!(
+            o.common.strict
+                && !o.bytecode_cache
+                && !o.bytecode_cache_explicit
+                && !o.should_precompile()
+        );
     }
 
     #[test]
-    fn pack_parses_no_bytecode_cache_flag() {
-        let o = parse_pack("pack app.js --no-bytecode-cache");
-        assert!(o.no_bytecode_cache && !o.bytecode_cache);
+    fn pack_parses_bytecode_cache_and_precompile_flags() {
+        let default_pack = parse_pack("pack app.js");
+        assert!(
+            !default_pack.bytecode_cache
+                && !default_pack.bytecode_cache_explicit
+                && default_pack.precompile.is_none()
+                && default_pack.should_precompile()
+        );
+
+        let opt_in = parse_pack("pack app.js --bytecode-cache");
+        assert!(opt_in.bytecode_cache && opt_in.bytecode_cache_explicit);
+
+        let opt_out = parse_pack("pack app.js --no-bytecode-cache");
+        assert!(!opt_out.bytecode_cache && opt_out.bytecode_cache_explicit);
+
+        let max_default = parse_pack("pack app.js --compression max");
+        assert!(!max_default.should_precompile());
+        let max_precompile = parse_pack("pack app.js --compression max --precompile");
+        assert!(max_precompile.precompile == Some(true) && max_precompile.should_precompile());
+        let no_precompile = parse_pack("pack app.js --no-precompile");
+        assert!(no_precompile.precompile == Some(false) && !no_precompile.should_precompile());
+
+        for cmd in [
+            "pack app.js --bytecode-cache --no-bytecode-cache",
+            "pack app.js --precompile --no-precompile",
+        ] {
+            assert_eq!(
+                parse(cmd).expect_err(cmd).kind(),
+                ErrorKind::ArgumentConflict
+            );
+        }
         for cmd in [
             "run --no-bytecode-cache app.js",
+            "run --bytecode-cache app.js",
             "warm-cache app --no-bytecode-cache",
         ] {
             assert_eq!(
@@ -438,12 +505,11 @@ mod tests {
                 ErrorKind::UnknownArgument
             );
         }
-        assert!(
-            parse("pack --help")
-                .expect_err("help")
-                .to_string()
-                .contains("--no-bytecode-cache")
-        );
+        let help = parse("pack --help").expect_err("help").to_string();
+        assert!(help.contains("--bytecode-cache"), "{help}");
+        assert!(help.contains("--no-bytecode-cache"), "{help}");
+        assert!(help.contains("--precompile"), "{help}");
+        assert!(help.contains("--no-precompile"), "{help}");
     }
 
     #[test]
@@ -600,7 +666,15 @@ mod tests {
         else {
             panic!("cache clean");
         };
-        assert!(c.templates && c.bytecode && !c.wasm && !c.all);
+        assert!(c.templates && c.bytecode && !c.wasm && !c.kits && !c.launcher && !c.all);
+
+        let Command::Cache(CacheArgs {
+            command: CacheCommand::Clean(c),
+        }) = parse("cache clean --kits --launcher").unwrap().command
+        else {
+            panic!("cache clean kits/launcher");
+        };
+        assert!(!c.templates && !c.bytecode && !c.wasm && c.kits && c.launcher && !c.all);
     }
 
     #[test]

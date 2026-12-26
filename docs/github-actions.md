@@ -13,11 +13,15 @@ returns the executable path as `binary` and the platform triple as `target`.
 
 You can either run one native runner per target (recommended when you also want to
 smoke-test every executable on its own OS) or cross-pack multiple targets from a single
-Linux runner using `target`. Build or install your app's dependencies before packing.
-Users don't need Node.js to run the result. When `target` is omitted on a Windows x64
-runner, `target` keeps the published asset label `x86_64-pc-windows-msvc` (when `target`
-is set explicitly, Windows resolves to `x86_64-pc-windows-gnullvm`). For GNU PE releases,
-`thinpack-release.toml` records the build target `x86_64-pc-windows-gnullvm`.
+Linux runner using `target`. Thinpack targets JavaScript (`.js`, `.mjs`, `.cjs`) and
+does not support TypeScript directly — install dependencies and run your TypeScript/JS
+build step (for example `npm run build` with `tsc`, `esbuild`, or `tsdown`) before the
+Thinpack action step, then point `entry` at the emitted JavaScript file (such as
+`dist/cli.js`). Users don't need Node.js to run the result. When `target` is omitted on
+a Windows x64 runner, `target` keeps the published asset label `x86_64-pc-windows-msvc`
+(when `target` is set explicitly, Windows resolves to `x86_64-pc-windows-gnullvm`). For
+GNU PE releases, `thinpack-release.toml` records the build target
+`x86_64-pc-windows-gnullvm`.
 
 The action selects the GNU archive on Linux. Kit-bearing Linux GNU archives
 require glibc 2.36 or later. Consult the pinned release's metadata for its exact
@@ -27,7 +31,7 @@ static QuickJS release.
 ## Publish on a version tag
 
 Save as `.github/workflows/release.yml` in your app repo. This example pins both the
-action source and the CLI to the v0.8.12 release. Change `src/cli.js` and `my-cli`
+action source and the CLI to the v0.8.13 release. Change `src/cli.js` and `my-cli`
 to match your app. If it doesn't need an install step, remove `npm ci`.
 
 ```yaml
@@ -50,10 +54,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: npm ci
-      - uses: thinpack-js/thinpack.js@d22c63caa27ad56c39941ef7d0bae7ecd7f2ae3d # v0.8.12
+      - uses: thinpack-js/thinpack.js@933657d597cda9775d764d02c72e08ad5b642240 # v0.8.13
         id: pack
         with:
-          version: v0.8.12
+          version: v0.8.13
           entry: src/cli.js
           name: my-cli
       - name: Smoke-test the executable
@@ -129,10 +133,10 @@ from one `ubuntu-24.04` runner (no macOS or Windows CI minutes required for pure
     steps:
       - uses: actions/checkout@v7
       - run: npm ci
-      - uses: thinpack-js/thinpack.js@d22c63caa27ad56c39941ef7d0bae7ecd7f2ae3d # v0.8.12
+      - uses: thinpack-js/thinpack.js@933657d597cda9775d764d02c72e08ad5b642240 # v0.8.13
         id: pack
         with:
-          version: v0.8.12
+          version: v0.8.13
           entry: src/cli.js
           name: my-cli
           target: ${{ matrix.target }}

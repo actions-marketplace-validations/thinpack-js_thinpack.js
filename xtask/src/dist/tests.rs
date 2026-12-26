@@ -260,21 +260,22 @@ mod kit_plan {
         assert!(plan.windows_package.is_none());
         assert_eq!(
             plan.env.get("RUSTFLAGS").map(String::as_str),
-            Some("-C linker-plugin-lto -C embed-bitcode=yes -C force-unwind-tables=no")
+            Some(
+                "-C force-unwind-tables=no -C llvm-args=-inline-threshold=12 -C llvm-args=-inlinehint-threshold=12"
+            )
         );
-        assert_eq!(
-            plan.env
-                .get("CARGO_PROFILE_RELEASE_LTO")
-                .map(String::as_str),
-            Some("off")
-        );
+        assert!(!plan.env.contains_key("CARGO_PROFILE_RELEASE_LTO"));
         assert_eq!(
             plan.env.get("CFLAGS").map(String::as_str),
-            Some("-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables")
+            Some(
+                "-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fmerge-all-constants -fno-ident"
+            )
         );
         assert_eq!(
             plan.env.get("CXXFLAGS").map(String::as_str),
-            Some("-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions")
+            Some(
+                "-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fmerge-all-constants -fno-ident"
+            )
         );
         assert_eq!(
             plan.env
@@ -314,12 +315,23 @@ mod kit_plan {
             Some(host.target_root.join("link-kit").join("inline-atomics"))
         );
         assert_eq!(
+            plan.env.get("RUSTFLAGS").map(String::as_str),
+            Some(
+                "-C force-unwind-tables=no -C llvm-args=-inline-threshold=12 -C llvm-args=-inlinehint-threshold=12"
+            )
+        );
+        assert!(!plan.env.contains_key("CARGO_PROFILE_RELEASE_LTO"));
+        assert_eq!(
             plan.env.get("CFLAGS").map(String::as_str),
-            Some("-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -mno-outline-atomics")
+            Some(
+                "-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fmerge-all-constants -fno-ident -mno-outline-atomics"
+            )
         );
         assert_eq!(
             plan.env.get("CXXFLAGS").map(String::as_str),
-            Some("-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions")
+            Some(
+                "-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fmerge-all-constants -fno-ident"
+            )
         );
         assert!(!plan.env.contains_key("CFLAGS_x86_64_unknown_linux_gnu"));
     }
@@ -338,7 +350,9 @@ mod kit_plan {
             );
             assert_eq!(
                 plan.env.get("RUSTFLAGS").map(String::as_str),
-                Some("-C force-unwind-tables=no")
+                Some(
+                    "-C force-unwind-tables=no -C llvm-args=-inline-threshold=12 -C llvm-args=-inlinehint-threshold=12"
+                )
             );
             assert!(!plan.env.contains_key("CARGO_PROFILE_RELEASE_LTO"));
             assert!(!plan.env.contains_key("CFLAGS_x86_64_unknown_linux_gnu"));
@@ -385,7 +399,9 @@ mod kit_plan {
             );
             assert_eq!(
                 plan.env.get("RUSTFLAGS").map(String::as_str),
-                Some("-C force-unwind-tables=no")
+                Some(
+                    "-C force-unwind-tables=no -C llvm-args=-inline-threshold=12 -C llvm-args=-inlinehint-threshold=12"
+                )
             );
             assert_eq!(
                 plan.env.get("CFLAGS").map(String::as_str),
@@ -531,6 +547,150 @@ mod kit_plan {
             "0000000000000040 T clock_gettime64_extra\n",
             "clock_gettime64"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gnu_link_driver_omits_pack_time_lto_and_rejects_plugin_opt() {
+        let scripts = crate::repo_root().join("scripts/link-kit");
+        let output = std::process::Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                r"
+import sys
+sys.path.insert(0, sys.argv[1])
+import link
+
+assert not hasattr(link, 'premerge')
+for x64 in (True, False):
+    flags = link.gnu_flags(x64)
+    assert '-O2' in flags
+    assert '--hash-style=gnu' in flags
+    assert '--gc-sections' in flags
+    assert '--icf=safe' in flags
+    assert '--strip-all' in flags
+    assert '--as-needed' in flags
+    assert 'pack-relative-relocs' in flags
+    assert not any(f.startswith('--lto-') or f == '-mllvm' for f in flags)
+    assert not any(f.startswith('--export-dynamic-symbol=') for f in flags)
+assert len(link.napi_export_flags()) == 157
+
+inputs, libs, out = link.rust_inputs([
+    '-flavor', 'gnu', 'a.o', 'b.rlib', '-lstdc++', '-ldl', '-lc', '-ldl',
+    '--gc-sections', '-pie', '--strip-all', '-o', 'out.bin',
+    '--thinpack-kit-stage=/tmp/stage',
+])
+assert [p.name for p in inputs] == ['a.o', 'b.rlib']
+assert libs == ['libdl.so.2', 'libc.so.6']
+assert out.name == 'out.bin'
+
+try:
+    link.rust_inputs(['-plugin-opt=O2', '-o', 'out.bin'])
+except ValueError:
+    pass
+else:
+    raise AssertionError('expected -plugin-opt to be rejected')
+",
+            ])
+            .arg(&scripts)
+            .output()
+            .expect("run python3 link.py unit check");
+        assert!(
+            output.status.success(),
+            "link.py check failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn musl_link_plan_places_libiwasm_before_c_runtime_archives() {
+        let scripts = crate::repo_root().join("scripts/link-kit");
+        let output = std::process::Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                r"
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import link
+
+def plan(args):
+    link_args, libs, out = link.musl_link_plan(
+        args,
+        lambda name: Path('/sys') / name,
+        lambda path: f'stored/{path.name}',
+    )
+    return link_args, libs, out
+
+# 1. Bundled liblibc-*.rlib and self-contained/libc.a before -lgcc (no earlier -l*).
+args, libs, out = plan([
+    '-flavor', 'gnu',
+    '/crt/rcrt1.o', '/crt/crti.o', '/crt/crtbeginS.o',
+    '/build/thinpack_rt.rcgu.o',
+    '--as-needed', '-Bstatic',
+    '/deps/libthinpack_wasm-1234.rlib',
+    '/deps/libstd-5678.rlib',
+    '/rustlib/liblibc-9abc.rlib',
+    '/rustlib/self-contained/libc.a',
+    '/rustlib/libcompiler_builtins-def0.rlib',
+    '-Bdynamic', '--gc-sections', '-static', '-pie',
+    '-lstdc++', '-lgcc',
+    '/crt/crtendS.o', '/crt/crtn.o',
+    '-o', '/build/thinpack-rt',
+    '--thinpack-kit-stage=/tmp/stage',
+])
+assert out.name == 'thinpack-rt'
+assert libs == ['libgcc.a']
+wamr_idx = args.index('inputs/libiwasm.a')
+assert args.index('stored/thinpack_rt.rcgu.o') < wamr_idx
+assert args.index('stored/libthinpack_wasm-1234.rlib') < wamr_idx
+assert args.index('stored/libstd-5678.rlib') < wamr_idx
+assert wamr_idx < args.index('stored/liblibc-9abc.rlib')
+assert wamr_idx < args.index('stored/libc.a')
+assert wamr_idx < args.index('stored/libcompiler_builtins-def0.rlib')
+assert wamr_idx < args.index('stored/libgcc.a')
+
+# 2. Direct self-contained/libc.a without liblibc-*.rlib.
+args, libs, _ = plan([
+    '/crt/rcrt1.o', '/build/thinpack_rt.rcgu.o',
+    '/rustlib/self-contained/libc.a', '-lgcc', '/crt/crtendS.o',
+    '-o', '/build/thinpack-rt',
+])
+assert args.index('stored/thinpack_rt.rcgu.o') < args.index('inputs/libiwasm.a') < args.index('stored/libc.a')
+
+# 3. rustc lto=yes layout with -lunwind / -lc / libcompiler_builtins / -lgcc.
+args, libs, _ = plan([
+    '/crt/rcrt1.o', '/crt/crti.o', '/crt/crtbeginS.o',
+    '/build/thinpack_rt.rcgu.o', '--as-needed', '-Bstatic',
+    '/deps/librquickjs_sys-1111.rlib',
+    '-lunwind', '-lc', '/rustlib/libcompiler_builtins-2222.rlib',
+    '-Bdynamic', '--gc-sections', '-static', '-pie', '-lgcc',
+    '/crt/crtendS.o', '/crt/crtn.o', '-o', '/build/thinpack-rt',
+])
+assert libs == ['libunwind.a', 'libc.a', 'libgcc.a']
+wamr_idx = args.index('inputs/libiwasm.a')
+assert args.index('stored/librquickjs_sys-1111.rlib') < wamr_idx < args.index('stored/libunwind.a') < args.index('stored/libc.a')
+
+# 4. Fallback before crtendS.o when no C-runtime archives or -l* flags appear.
+args, _, _ = plan([
+    '/crt/rcrt1.o', '/build/thinpack_rt.rcgu.o', '/crt/crtendS.o', '/crt/crtn.o',
+    '-o', '/build/thinpack-rt',
+])
+assert args.index('stored/thinpack_rt.rcgu.o') < args.index('inputs/libiwasm.a') < args.index('stored/crtendS.o')
+",
+            ])
+            .arg(&scripts)
+            .output()
+            .expect("run python3 musl_link_plan unit check");
+        assert!(
+            output.status.success(),
+            "musl_link_plan check failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 
@@ -733,6 +893,14 @@ mod installer {
         }
 
         fn install(&self, static_: bool) -> Output {
+            self.install_with_env(static_, &[])
+        }
+
+        fn install_with_env(
+            &self,
+            static_: bool,
+            extra_env: &[(&str, &std::path::Path)],
+        ) -> Output {
             let path = std::iter::once(self.bin.clone())
                 .chain(std::env::split_paths(
                     &std::env::var_os("PATH").unwrap_or_default(),
@@ -750,11 +918,25 @@ mod installer {
                     format!("file://{}", self.assets.display()),
                 )
                 .env("THINPACK_INSTALL_DIR", &self.install)
-                .env_remove("THINPACK_STATIC");
+                .env_remove("THINPACK_STATIC")
+                .env_remove("THINPACK_DATA_DIR")
+                .env_remove("XDG_DATA_HOME");
             if static_ {
                 command.env("THINPACK_STATIC", "1");
             }
+            for &(key, val) in extra_env {
+                command.env(key, val);
+            }
             command.output().expect("run the installer")
+        }
+
+        fn bin_entries(&self) -> Vec<String> {
+            let mut names: Vec<_> = fs::read_dir(&self.install)
+                .expect("read install bin dir")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
         }
     }
 
@@ -818,5 +1000,111 @@ mod installer {
         mac.predate_manifest();
         assert_eq!(mac.installed(false), DARWIN);
         assert_eq!(mac.installed(true), DARWIN);
+    }
+
+    #[test]
+    fn install_places_distribution_in_data_dir_and_keeps_bin_dir_clean() {
+        let release = Mirror::new(GLIBC_HOST);
+        release.publish(&[(GNU, Some("2.39")), (MUSL, None)]);
+
+        // Seed a legacy `.thinpack-*` directory in the bin dir to verify migration cleanup.
+        let legacy = release.install.join(".thinpack-0000000000000000");
+        fs::create_dir_all(legacy.join("link-kit")).expect("create legacy dir");
+        fs::write(legacy.join("link-kit/kit.json"), "{}").expect("write legacy kit.json");
+
+        // 1. Default XDG fallback uses `$HOME/.local/share/thinpack/dist-<sha256>`.
+        assert_eq!(release.installed(false), GNU);
+        assert_eq!(release.bin_entries(), vec!["thinpack"]);
+        assert!(
+            !legacy.exists(),
+            "legacy .thinpack-* dir must be cleaned up"
+        );
+        let link_target = fs::read_link(release.install.join("thinpack")).expect("read symlink");
+        let default_data = release
+            .root
+            .path()
+            .canonicalize()
+            .expect("canonical root")
+            .join(".local/share/thinpack");
+        assert!(
+            link_target.starts_with(&default_data),
+            "symlink {link_target:?} should point into {default_data:?}"
+        );
+        let dist_dir = link_target.parent().expect("dist dir");
+        assert!(
+            dist_dir
+                .file_name()
+                .expect("dist name")
+                .to_string_lossy()
+                .starts_with("dist-")
+        );
+        assert!(dist_dir.join("link-kit/kit.json").is_file());
+        assert!(dist_dir.join("host/bin/lld").is_file());
+
+        // Seed an unrelated `dist-other/` directory in DATA_DIR to verify cleanup leaves it alone.
+        let unrelated = default_data.join("dist-other");
+        fs::create_dir_all(&unrelated).expect("create unrelated dist dir");
+        fs::write(unrelated.join("keep.txt"), "keep").expect("write keep.txt");
+
+        // 2. Switching to the static archive atomically replaces the symlink and prunes the old dist-*.
+        assert_eq!(release.installed(true), MUSL);
+        assert_eq!(release.bin_entries(), vec!["thinpack"]);
+        assert!(
+            unrelated.join("keep.txt").is_file(),
+            "unrelated dist-other/ must be preserved"
+        );
+        let data_entries: Vec<_> = fs::read_dir(&default_data)
+            .expect("read data dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            data_entries.len(),
+            2,
+            "expected new dist-* plus preserved dist-other: {data_entries:?}"
+        );
+        assert!(!dist_dir.exists(), "previous dist dir should be removed");
+
+        // 3. Respects `XDG_DATA_HOME` and `THINPACK_DATA_DIR` precedence.
+        let xdg_home = release.root.path().join("custom-xdg");
+        let out = release.install_with_env(false, &[("XDG_DATA_HOME", &xdg_home)]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let xdg_target = fs::read_link(release.install.join("thinpack")).expect("read symlink");
+        assert!(xdg_target.starts_with(xdg_home.canonicalize().unwrap().join("thinpack")));
+
+        let custom_data = release.root.path().join("explicit-data");
+        let out = release.install_with_env(
+            false,
+            &[
+                ("XDG_DATA_HOME", &xdg_home),
+                ("THINPACK_DATA_DIR", &custom_data),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let custom_target = fs::read_link(release.install.join("thinpack")).expect("read symlink");
+        assert!(custom_target.starts_with(custom_data.canonicalize().unwrap()));
+        assert_eq!(release.bin_entries(), vec!["thinpack"]);
+
+        // 4. Symlink-to-directory at `INSTALL_DIR/thinpack` fails cleanly instead of moving inside it.
+        let dir_target = release.root.path().join("some-dir");
+        fs::create_dir_all(&dir_target).expect("create dir target");
+        fs::remove_file(release.install.join("thinpack")).expect("remove thinpack symlink");
+        std::os::unix::fs::symlink(&dir_target, release.install.join("thinpack"))
+            .expect("symlink to dir");
+        let dir_link_err = release.install(false);
+        assert!(!dir_link_err.status.success());
+        assert!(
+            String::from_utf8_lossy(&dir_link_err.stderr).contains("is a directory"),
+            "{}",
+            String::from_utf8_lossy(&dir_link_err.stderr)
+        );
+        assert!(!dir_target.join("thinpack").exists());
     }
 }

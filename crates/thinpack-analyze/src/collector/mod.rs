@@ -80,6 +80,7 @@ static SOURCE_SCANNER: LazyLock<SourceScanner> = LazyLock::new(|| {
             "node-pre-gyp",
             "'bindings'",
             "\"bindings\"",
+            "prebuild-install",
         ],
         FLAG_DISCOVERY,
     );
@@ -87,7 +88,18 @@ static SOURCE_SCANNER: LazyLock<SourceScanner> = LazyLock::new(|| {
     for module in thinpack_caps::MODULES {
         register(module.globals, FLAG_CAPABILITY_GLOBAL);
     }
-    register(&["globalThis", "TextDecoder"], FLAG_CAPABILITY_GLOBAL);
+    register(
+        &[
+            "globalThis",
+            "TextDecoder",
+            "toLocaleString",
+            "toLocaleDateString",
+            "toLocaleTimeString",
+            "localeCompare",
+        ],
+        FLAG_CAPABILITY_GLOBAL,
+    );
+    register(&["dlopen"], FLAG_CAPABILITY_GLOBAL | FLAG_FULL_NODES);
     // BroadcastChannel, MessageChannel and MessagePort select worker_threads as globals.
     register(
         &[
@@ -536,6 +548,33 @@ fn global_name<'a>(expression: &'a Expression<'_>) -> Option<&'a str> {
     }
 }
 
+/// Whether `specifier` targets a dynamic Node-API native addon loader package.
+pub(crate) fn is_native_addon_loader_package(specifier: &str) -> bool {
+    matches!(
+        thinpack_resolve::package_name(specifier),
+        "node-gyp-build"
+            | "node-pre-gyp"
+            | "@mapbox/node-pre-gyp"
+            | "bindings"
+            | "require-addon"
+            | "prebuild-install"
+    )
+}
+
+fn is_intl_locale_method(callee: &Expression<'_>) -> bool {
+    let name = match callee.without_parentheses() {
+        Expression::StaticMemberExpression(member) => Some(member.property.name.as_str()),
+        Expression::ComputedMemberExpression(member) => {
+            ast_util::literal_string(&member.expression)
+        }
+        _ => None,
+    };
+    matches!(
+        name,
+        Some("toLocaleString" | "toLocaleDateString" | "toLocaleTimeString" | "localeCompare")
+    )
+}
+
 fn text_decoder_global_name(name: &str) -> Option<&'static str> {
     match name {
         "TextDecoder" => Some("TextDecoder"),
@@ -781,6 +820,9 @@ impl<'s> SpecifierCollector<'_, 's> {
         if matches!(specifier.as_str(), "worker_threads" | "node:worker_threads") {
             self.worker_threads = true;
         }
+        if is_native_addon_loader_package(&specifier) {
+            self.select_napi();
+        }
         let conditional = self.conditional_depth > 0;
         let deferred = self.function_depth > 0 || self.catch_depth > 0;
         self.specifiers
@@ -837,6 +879,45 @@ impl<'s> SpecifierCollector<'_, 's> {
         self.global_modules.insert("encoding".to_owned());
     }
 
+    fn select_intl(&mut self) {
+        self.global_modules.insert("intl".to_owned());
+    }
+
+    fn select_napi(&mut self) {
+        self.global_modules.insert("napi".to_owned());
+    }
+
+    fn is_process_object(&self, expression: &Expression<'_>) -> bool {
+        match expression.without_parentheses() {
+            Expression::Identifier(identifier) => {
+                (identifier.name == "process"
+                    && identifier.is_global_reference(self.semantic.scoping()))
+                    || (self.full_nodes
+                        && matches!(
+                            require::module_source(expression, self.semantic),
+                            Some("process" | "node:process")
+                        ))
+            }
+            Expression::StaticMemberExpression(member) => {
+                member.property.name == "process"
+                    && matches!(
+                        member.object.without_parentheses(),
+                        Expression::Identifier(object)
+                            if object.name == "globalThis"
+                                && object.is_global_reference(self.semantic.scoping())
+                    )
+            }
+            Expression::CallExpression(_) => {
+                self.full_nodes
+                    && matches!(
+                        require::module_source(expression, self.semantic),
+                        Some("process" | "node:process")
+                    )
+            }
+            _ => false,
+        }
+    }
+
     fn is_builtin_text_decoder_call(&self, expression: &NewExpression<'_>) -> bool {
         let Some(first) = expression.arguments.first() else {
             return true;
@@ -881,6 +962,20 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
             })
         }) {
             self.select_ts_strip();
+        }
+        if matches!(
+            declaration.source.value.as_str(),
+            Some("process" | "node:process")
+        ) && declaration.specifiers.as_ref().is_some_and(|specifiers| {
+            specifiers.iter().any(|specifier| {
+                matches!(
+                    specifier,
+                    oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(specifier)
+                        if specifier.imported.name() == "dlopen"
+                )
+            })
+        }) {
+            self.select_napi();
         }
         walk_js::walk_import_declaration(self, declaration);
     }
@@ -933,6 +1028,9 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if !call.arguments.is_empty() && is_intl_locale_method(&call.callee) {
+            self.select_intl();
+        }
         if self.call_triggers.assets {
             self.record_mutated_fs_path(call);
             self.static_asset(call);
@@ -980,6 +1078,9 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
         if member.property.name == "stripTypeScriptTypes" {
             self.select_ts_strip();
         }
+        if member.property.name == "dlopen" && self.is_process_object(&member.object) {
+            self.select_napi();
+        }
         if let Expression::Identifier(object) = &member.object
             && object.name == "globalThis"
             && object.is_global_reference(self.semantic.scoping())
@@ -1000,6 +1101,11 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
     }
 
     fn visit_computed_member_expression(&mut self, member: &ComputedMemberExpression<'a>) {
+        if ast_util::literal_string(&member.expression) == Some("dlopen")
+            && self.is_process_object(&member.object)
+        {
+            self.select_napi();
+        }
         if self.full_nodes
             && let Expression::StaticMemberExpression(bin) = member.object.without_parentheses()
             && bin.property.name == "bin"
@@ -1055,6 +1161,16 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
                     self.add_global(name);
                 }
             }
+        }
+        if let Some(init) = declarator.init.as_ref()
+            && self.is_process_object(init)
+            && let BindingPattern::ObjectPattern(pattern) = &declarator.id
+            && pattern
+                .properties
+                .iter()
+                .any(|property| ast_util::property_key(&property.key) == Some("dlopen"))
+        {
+            self.select_napi();
         }
         if self.full_nodes
             && let Some(symbol) = declarator

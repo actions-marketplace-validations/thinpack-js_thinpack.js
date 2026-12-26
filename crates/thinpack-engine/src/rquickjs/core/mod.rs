@@ -21,12 +21,21 @@ use super::convert::value_into_raw;
 use super::modules::{RegisteredModules, rewrite_link_error_value, with_nul_terminated_source};
 
 pub use self::bytecode_cache::set_bytecode_cache_dir;
-use self::bytecode_cache::{bytecode_cache_path, read_cached_bytecode, write_cached_bytecode};
+pub(super) use self::bytecode_cache::{
+    BytecodeKind, bytecode_cache_path, deserialize_bytecode_raw, open_cached_bytecode,
+    write_cached_bytecode,
+};
+use self::bytecode_cache::{deserialize_bytecode_function, read_cached_bytecode};
 use self::promise_hooks::set_promise_hooks_function;
 pub(crate) use self::promise_hooks::{
     PromiseHookController, PromiseHooksState, WeakPromiseHookController,
 };
 pub(crate) use self::realm::RealmTable;
+#[cfg(feature = "wasm")]
+pub(crate) use self::realm::{
+    RealmHook, RealmHooks, install_realm_hook_registrar, register_realm_hook,
+    remove_realm_hook_registrar,
+};
 use self::realm::{
     ScriptTable, ScriptTimeoutState, realm_compile_function, realm_compile_script_function,
     realm_create_function, realm_destroy_function, realm_destroy_script_function,
@@ -60,15 +69,19 @@ pub(crate) fn install_core_facade<'js>(
     promise_hooks: &Rc<RefCell<PromiseHooksState>>,
     promise_hooks_active: &Rc<Cell<bool>>,
     promise_hook: WeakPromiseHookController,
-    #[cfg(feature = "wasm")] wasm: &Rc<RefCell<super::wasm::WasmState>>,
-    napi: &Rc<RefCell<thinpack_napi::NativeAddonState>>,
+    #[cfg(feature = "wasm")] realm_hooks: &Rc<RefCell<RealmHooks>>,
+    #[cfg(feature = "napi")] napi: &Rc<RefCell<NativeAddonSlot>>,
     memory_counters: Arc<super::ab_tracker::MemoryCounters>,
 ) -> rquickjs::Result<()> {
     let helpers: Object<'js> = ctx.globals().get("__engineCore")?;
     helpers.set("coreEvalContext", eval_context_function(ctx)?)?;
     helpers.set(
         "coreLoadNativeAddon",
-        load_native_addon_function(ctx, Rc::clone(napi))?,
+        load_native_addon_function(
+            ctx,
+            #[cfg(feature = "napi")]
+            Rc::clone(napi),
+        )?,
     )?;
     helpers.set("coreRequireEsm", require_esm_function(ctx, registered)?)?;
     helpers.set("coreGetPromiseDetails", promise_details_function(ctx)?)?;
@@ -110,7 +123,7 @@ pub(crate) fn install_core_facade<'js>(
             Rc::clone(realms),
             runtime.clone(),
             #[cfg(feature = "wasm")]
-            Rc::clone(wasm),
+            Rc::clone(realm_hooks),
         )?,
     )?;
     helpers.set(
@@ -150,15 +163,158 @@ pub(crate) fn install_core_facade<'js>(
         realm_compile_function(ctx, realms.clone(), registered.clone())?,
     )?;
     super::structured_clone::install_helpers(ctx, &helpers)?;
-    #[cfg(feature = "wasm")]
-    super::wasm::install(ctx, wasm)?;
     eval_script_with_name(ctx, CORE_FACADE.specifier, core_facade_source())?;
     Ok(())
 }
 
+/// Per-runtime hook supplying Node-API (`.node`) native addon loading.
+///
+/// Installed only when the `napi` extension is registered so link-kit builds
+/// without `napi` hold zero strong references to `thinpack-napi` and can
+/// garbage-collect the entire bridge.
+#[cfg(feature = "napi")]
+pub(crate) trait NativeAddonLoader {
+    fn load(
+        &self,
+        ctx: &Ctx<'_>,
+        filename: &str,
+        bytes: &TypedArray<'_, u8>,
+    ) -> rquickjs::Result<qjs::JSValue>;
+    fn clear(&self);
+}
+
+#[cfg(feature = "napi")]
+#[derive(Default)]
+pub(crate) struct NativeAddonSlot {
+    loader: Option<Rc<dyn NativeAddonLoader>>,
+}
+
+#[cfg(feature = "napi")]
+impl NativeAddonSlot {
+    pub(crate) fn clear(&mut self) {
+        if let Some(loader) = self.loader.take() {
+            loader.clear();
+        }
+    }
+
+    fn get(&self) -> Option<Rc<dyn NativeAddonLoader>> {
+        self.loader.as_ref().map(Rc::clone)
+    }
+
+    fn set(&mut self, loader: Rc<dyn NativeAddonLoader>) {
+        self.loader = Some(loader);
+    }
+}
+
+#[cfg(feature = "napi")]
+struct NativeAddonRegistrar {
+    slot: Rc<RefCell<NativeAddonSlot>>,
+}
+
+// SAFETY: `NativeAddonRegistrar` carries no borrowed `'js` lifetime; its owned
+// `Rc<RefCell<NativeAddonSlot>>` is removed in `RQuickJsRuntime::drop` before
+// `Runtime` is freed.
+#[cfg(feature = "napi")]
+unsafe impl rquickjs::JsLifetime<'_> for NativeAddonRegistrar {
+    type Changed<'to> = Self;
+}
+
+#[cfg(feature = "napi")]
+pub(crate) fn install_native_addon_registrar(ctx: &Ctx<'_>, slot: Rc<RefCell<NativeAddonSlot>>) {
+    let _ = ctx.store_userdata(NativeAddonRegistrar { slot });
+}
+
+#[cfg(feature = "napi")]
+pub(crate) fn remove_native_addon_registrar(ctx: &Ctx<'_>) {
+    let _ = ctx.remove_userdata::<NativeAddonRegistrar>();
+}
+
+#[cfg(feature = "napi")]
+fn register_native_addon_loader(ctx: &Ctx<'_>, loader: Rc<dyn NativeAddonLoader>) {
+    if let Some(registrar) = ctx.userdata::<NativeAddonRegistrar>() {
+        registrar.slot.borrow_mut().set(loader);
+    }
+}
+
+#[cfg(feature = "napi")]
+struct ThinpackNapiLoader {
+    state: Rc<RefCell<thinpack_napi::NativeAddonState>>,
+}
+
+#[cfg(feature = "napi")]
+impl NativeAddonLoader for ThinpackNapiLoader {
+    fn load(
+        &self,
+        ctx: &Ctx<'_>,
+        filename: &str,
+        bytes: &TypedArray<'_, u8>,
+    ) -> rquickjs::Result<qjs::JSValue> {
+        let (env_ptr, register) = {
+            // SAFETY: `bytes` is only read while staging the addon file before
+            // `dlopen`; no JavaScript runs while the slice is live, and the borrow
+            // ends before `invoke_register` runs addon code.
+            let slice = unsafe { bytes.as_bytes() }.unwrap_or(&[]);
+            thinpack_napi::NativeAddonState::open_and_prepare(&self.state, ctx, filename, slice)?
+        };
+        // `RefCell<NativeAddonState>` and `bytes` are NOT borrowed during addon
+        // registration so the addon may re-entrantly load another addon or mutate
+        // the backing buffer.
+        // SAFETY: `env_ptr` was returned by `open_and_prepare` for `ctx` and
+        // stays owned by `self.state` until runtime teardown.
+        let value =
+            unsafe { thinpack_napi::NativeAddonState::invoke_register(ctx, env_ptr, register) }?;
+        Ok(value_into_raw(ctx, value))
+    }
+
+    fn clear(&self) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.clear();
+        }
+    }
+}
+
+#[cfg(feature = "napi")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "DirectSyncHandler requires returning Result<JSValue, JsError>"
+)]
+fn op_install_napi(
+    ctx: &Ctx<'_>,
+    _args: &[qjs::JSValue],
+) -> Result<qjs::JSValue, crate::error::JsError> {
+    let loader: Rc<dyn NativeAddonLoader> = Rc::new(ThinpackNapiLoader {
+        state: Rc::new(RefCell::new(thinpack_napi::NativeAddonState::default())),
+    });
+    register_native_addon_loader(ctx, loader);
+    Ok(qjs::JS_UNDEFINED)
+}
+
+/// Builds the Node-API (`napi`) engine extension.
+///
+/// Registering this extension installs the runtime's native addon loader so
+/// `require('./addon.node')` and `process.dlopen()` can load Node-API addons.
+#[cfg(feature = "napi")]
+#[must_use]
+pub fn napi_extension() -> crate::Extension {
+    const OPS: &[crate::OpDecl] = &[crate::OpDecl::direct_sync(
+        "op_thinpack_napi_install",
+        op_install_napi,
+    )];
+    const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new(
+        "<napi-init>",
+        "__thinpack.ops.op_thinpack_napi_install(); delete __thinpack.ops.op_thinpack_napi_install;",
+    )];
+    crate::Extension {
+        name: "thinpack_node_napi",
+        ops: Cow::Borrowed(OPS),
+        js_files: Cow::Borrowed(STARTUP),
+        ..crate::Extension::default()
+    }
+}
+
 fn load_native_addon_function<'js>(
     ctx: &Ctx<'js>,
-    state: Rc<RefCell<thinpack_napi::NativeAddonState>>,
+    #[cfg(feature = "napi")] slot: Rc<RefCell<NativeAddonSlot>>,
 ) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
@@ -173,23 +329,23 @@ fn load_native_addon_function<'js>(
                 ));
             };
             let filename = filename.to_string()?;
-            let (env_ptr, register) = {
-                // SAFETY: `bytes` is only read while staging the addon file before
-                // `dlopen`; no JavaScript runs while the slice is live, and the borrow
-                // ends before `invoke_register` runs addon code.
-                let slice = unsafe { bytes.as_bytes() }.unwrap_or(&[]);
-                thinpack_napi::NativeAddonState::open_and_prepare(
-                    &state, &call_ctx, &filename, slice,
-                )?
-            };
-            // `RefCell<NativeAddonState>` and `bytes` are NOT borrowed during addon
-            // registration so the addon may re-entrantly load another addon or mutate
-            // the backing buffer.
-            // SAFETY: `env_ptr` was returned by `open_and_prepare` for `call_ctx` and
-            // stays owned by `state` until runtime teardown.
-            unsafe {
-                thinpack_napi::NativeAddonState::invoke_register(&call_ctx, env_ptr, register)
+            #[cfg(feature = "napi")]
+            if let Some(loader) = slot.borrow().get() {
+                // `slot` is NOT borrowed while `loader.load` runs so an addon
+                // may re-entrantly load another addon.
+                let raw = loader.load(&call_ctx, &filename, &bytes)?;
+                // SAFETY: `loader.load` returns an owned non-exception `JSValue`
+                // belonging to `call_ctx`.
+                return Ok(unsafe { Value::from_raw(call_ctx.clone(), raw) });
             }
+            #[cfg(not(feature = "napi"))]
+            let _ = &bytes;
+            Err(Exception::throw_message(
+                &call_ctx,
+                &format!(
+                    "{filename}: native addons (.node) require the `napi` capability; re-pack with --with napi"
+                ),
+            ))
         },
     )
 }
@@ -319,7 +475,7 @@ pub(crate) fn compile_script(
     specifier: &str,
     source: &str,
 ) -> rquickjs::Result<qjs::JSValue> {
-    let cache_path = bytecode_cache_path(specifier, source);
+    let cache_path = bytecode_cache_path(ctx, BytecodeKind::Script, specifier, source);
     if let Some(cached) = cache_path
         .as_ref()
         .and_then(|path| read_cached_bytecode(ctx, path))
@@ -341,7 +497,7 @@ fn compile_script_owned(
     specifier: &str,
     source: String,
 ) -> rquickjs::Result<qjs::JSValue> {
-    let cache_path = bytecode_cache_path(specifier, &source);
+    let cache_path = bytecode_cache_path(ctx, BytecodeKind::Script, specifier, &source);
     if let Some(cached) = cache_path
         .as_ref()
         .and_then(|path| read_cached_bytecode(ctx, path))
@@ -353,6 +509,34 @@ fn compile_script_owned(
         write_cached_bytecode(ctx.as_raw().as_ptr(), path, compiled);
     }
     Ok(compiled)
+}
+
+/// Deserializes and evaluates precompiled classic script bytecode.
+///
+/// Returns `Ok(Some(value))` when `bytes` is valid script bytecode and evaluates
+/// without throwing, `Ok(None)` when `bytes` fails header/version/checksum/tag
+/// validation or deserialization (clearing any deserialization error so the
+/// caller can fall back to source), and `Err` when evaluating the deserialized
+/// script itself throws.
+///
+/// # Errors
+///
+/// Returns `Err(rquickjs::Error::Exception)` when evaluating the deserialized
+/// script throws a JavaScript exception.
+pub fn eval_bytecode_script(ctx: &Ctx<'_>, bytes: &[u8]) -> rquickjs::Result<Option<qjs::JSValue>> {
+    let Some(compiled) = deserialize_bytecode_function(ctx, bytes) else {
+        return Ok(None);
+    };
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `compiled` is an owned compiled script function in `ctx`;
+    // `JS_EvalFunction` consumes that ownership and returns an owned result
+    // or `JS_EXCEPTION`.
+    let result = unsafe { qjs::JS_EvalFunction(ctx_ptr, compiled) };
+    // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of `result`.
+    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(result) } == qjs::JS_TAG_EXCEPTION {
+        return Err(rquickjs::Error::Exception);
+    }
+    Ok(Some(result))
 }
 
 pub(crate) fn eval_compiled_script<'js>(

@@ -88,8 +88,6 @@ pub mod domain;
 pub mod encoding;
 #[cfg(feature = "events")]
 pub mod events;
-#[cfg(feature = "fetch")]
-pub mod fetch;
 #[cfg(feature = "http")]
 pub mod http;
 #[cfg(feature = "https")]
@@ -98,6 +96,8 @@ pub mod https;
 pub mod inspector;
 #[cfg(feature = "module")]
 pub mod module;
+#[cfg(feature = "napi")]
+pub mod napi;
 #[cfg(feature = "path")]
 pub mod path;
 #[cfg(feature = "punycode")]
@@ -126,3 +126,5 @@ pub mod util;
 pub mod v8;
 #[cfg(feature = "wasm")]
 pub mod wasm;
+#[cfg(feature = "websocket")]
+pub mod websocket;

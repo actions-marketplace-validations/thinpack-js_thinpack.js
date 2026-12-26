@@ -1,5 +1,6 @@
 use super::super::{
-    PROCESS_ARGV_TEST_NAME, PackedTest, SELF_EXEC_GUARD_TEST_NAME, SELF_SCRIPT_TEST_NAME,
+    NODE_OPTIONS_ISOLATION_TEST_NAME, PROCESS_ARGV_TEST_NAME, PackedTest,
+    SELF_EXEC_GUARD_TEST_NAME, SELF_SCRIPT_TEST_NAME,
 };
 
 pub(super) const TESTS: &[PackedTest] = &[
@@ -1627,7 +1628,7 @@ const expected = {
   node: '26.13.1',
   openssl: '3.5.9',
   sqlite: '3.54.1',
-  thinpack: '0.8.12',
+  thinpack: '0.8.13',
   undici: '8.12.4',
   uv: '1.52.1',
   v8: '14.6.202.34-node.40',
@@ -1738,7 +1739,7 @@ for (const name of [
 }
 assert.deepEqual({ ...process.versions }, {
   node: '26.13.1',
-  thinpack: '0.8.12',
+  thinpack: '0.8.13',
   modules: '147',
   napi: '10',
   uv: '1.52.1',
@@ -2116,13 +2117,19 @@ console.log('process report uncaught ok');
         name: "packed::self-exec-flags-and-env-file",
         directory: "self-exec-flags-and-env-file",
         entry: "/__thinpack__/main.cjs",
-        files: &[(
-            "/__thinpack__/main.cjs",
-            r#"
+        files: &[
+            (
+                "/__thinpack__/main.cjs",
+                r#"
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { fork, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+
+if (process.argv[2] === '--env-file=/nonexistent.env') {
+  console.log('BARE_APP_FLAG', JSON.stringify(process.argv.slice(2)));
+  process.exit(0);
+}
 
 const version = spawnSync(process.execPath, ['-v'], { encoding: 'utf8' });
 assert.equal(version.status, 0);
@@ -2134,20 +2141,662 @@ assert.equal(printed.stdout.trim(), '42');
 
 const envFile = path.join(process.cwd(), 'test.env');
 fs.writeFileSync(envFile, '# comment\nFROM_DOTENV=hello_sea\nexport QUOTED="line1\\nline2"\n');
-const evalRes = spawnSync(
+
+// Explicit CLI `--env-file=<path>` and `--env-file <path>` work on self-exec.
+const evalInline = spawnSync(
   process.execPath,
-  ['-e', 'console.log(process.env.FROM_DOTENV + "|" + JSON.stringify(process.env.QUOTED))'],
+  [`--env-file=${envFile}`, '-e', 'console.log(process.env.FROM_DOTENV + "|" + JSON.stringify(process.env.QUOTED))'],
+  { encoding: 'utf8' },
+);
+assert.equal(evalInline.status, 0, evalInline.stderr);
+assert.equal(evalInline.stdout.trim(), 'hello_sea|"line1\\nline2"');
+
+const evalSplit = spawnSync(
+  process.execPath,
+  ['--env-file', envFile, '--env-file-if-exists=/nonexistent.env', '-e', 'console.log(process.env.FROM_DOTENV)'],
+  { encoding: 'utf8' },
+);
+assert.equal(evalSplit.status, 0, evalSplit.stderr);
+assert.equal(evalSplit.stdout.trim(), 'hello_sea');
+
+const scriptRes = spawnSync(
+  process.execPath,
+  [`--env-file=${envFile}`, '/__thinpack__/sub.cjs', 'extra'],
+  { encoding: 'utf8' },
+);
+assert.equal(scriptRes.status, 0, scriptRes.stderr);
+assert.equal(scriptRes.stdout.trim(), 'SUB hello_sea extra');
+
+// A bare `--env-file=...` without an eval/script target stays an ordinary app argument.
+const bareFlag = spawnSync(process.execPath, ['--env-file=/nonexistent.env'], { encoding: 'utf8' });
+assert.equal(bareFlag.status, 0, bareFlag.stderr);
+assert.equal(bareFlag.stdout.trim(), 'BARE_APP_FLAG ["--env-file=/nonexistent.env"]');
+
+// Host NODE_OPTIONS is ignored even on self-exec children (neither crashes nor injects).
+const ignoredMissing = spawnSync(
+  process.execPath,
+  ['-e', 'console.log(String(process.env.FROM_DOTENV))'],
+  {
+    encoding: 'utf8',
+    env: { ...process.env, NODE_OPTIONS: '--env-file=/nonexistent.env' },
+  },
+);
+assert.equal(ignoredMissing.status, 0, ignoredMissing.stderr);
+assert.equal(ignoredMissing.stdout.trim(), 'undefined');
+
+const ignoredPresent = spawnSync(
+  process.execPath,
+  ['-e', 'console.log(String(process.env.FROM_DOTENV))'],
   {
     encoding: 'utf8',
     env: { ...process.env, NODE_OPTIONS: `--env-file=${envFile}` },
   },
 );
-assert.equal(evalRes.status, 0, evalRes.stderr);
-assert.equal(evalRes.stdout.trim(), 'hello_sea|"line1\\nline2"');
-console.log('self exec flags and env file ok');
+assert.equal(ignoredPresent.status, 0, ignoredPresent.stderr);
+assert.equal(ignoredPresent.stdout.trim(), 'undefined');
+
+// Explicit `fork` execArgv `--env-file` still loads the requested env file.
+(async () => {
+  const child = fork('/__thinpack__/worker.cjs', [], {
+    silent: true,
+    execArgv: [`--env-file=${envFile}`, '--env-file-if-exists=/nonexistent.env'],
+  });
+  let msg;
+  child.on('message', (value) => { msg = value; });
+  const code = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', resolve);
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(msg, { fromDotenv: 'hello_sea', quoted: 'line1\nline2' });
+  console.log('self exec flags and env file ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
 "#,
-        )],
+            ),
+            (
+                "/__thinpack__/sub.cjs",
+                "console.log('SUB', process.env.FROM_DOTENV, process.argv[2]);\n",
+            ),
+            (
+                "/__thinpack__/worker.cjs",
+                "process.send({ fromDotenv: process.env.FROM_DOTENV, quoted: process.env.QUOTED });\n",
+            ),
+        ],
         capabilities: &["assert", "child_process", "fs", "path"],
         error: None,
+    },
+    PackedTest {
+        name: NODE_OPTIONS_ISOLATION_TEST_NAME,
+        directory: "node-options-isolation",
+        entry: "/__thinpack__/main.cjs",
+        files: &[
+            (
+                "/__thinpack__/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const { fork, spawnSync } = require('node:child_process');
+
+assert.equal(process.env.THINPACK_INJECTED_SECRET, undefined);
+assert.equal(process.env.FROM_HOST_NODE_OPTIONS, undefined);
+
+const ver = spawnSync(process.execPath, ['-v'], { encoding: 'utf8' });
+assert.equal(ver.status, 0, ver.stderr);
+assert.equal(ver.stdout.trim(), process.version);
+
+const evalChild = spawnSync(
+  process.execPath,
+  ['-e', 'console.log(JSON.stringify([process.env.THINPACK_INJECTED_SECRET ?? null, process.env.FROM_HOST_NODE_OPTIONS ?? null]))'],
+  { encoding: 'utf8' },
+);
+assert.equal(evalChild.status, 0, evalChild.stderr);
+assert.equal(evalChild.stdout.trim(), '[null,null]');
+
+(async () => {
+  const child = fork('/__thinpack__/worker.cjs', [], { silent: true });
+  let msg;
+  child.on('message', (value) => { msg = value; });
+  const code = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', resolve);
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(msg, { secret: null, fromHost: null });
+  console.log('node options isolation ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            (
+                "/__thinpack__/worker.cjs",
+                "process.send({ secret: process.env.THINPACK_INJECTED_SECRET ?? null, fromHost: process.env.FROM_HOST_NODE_OPTIONS ?? null });\n",
+            ),
+        ],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-exec-path",
+        directory: "process-exec-path",
+        entry: "/__thinpack__/main.cjs",
+        files: &[(
+            "/__thinpack__/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const proc = require('node:process');
+
+const mode = process.argv[2];
+if (mode === 'probe') {
+  const chdirTarget = process.argv[3];
+  const initialExecPath = process.execPath;
+  process.chdir(chdirTarget);
+  assert.equal(process.execPath, initialExecPath);
+  assert.equal(proc.execPath, initialExecPath);
+  assert.equal(process.argv[0], initialExecPath);
+  assert.equal(path.isAbsolute(process.execPath), true);
+  assert.equal(fs.statSync(process.execPath).isFile(), true);
+  // Spawning process.execPath after chdir must succeed even when this process
+  // was started via relative path, $PATH, or symlink.
+  const nested = spawnSync(process.execPath, ['ping'], { encoding: 'utf8' });
+  assert.equal(nested.status, 0, nested.stderr);
+  assert.equal(nested.stdout.trim(), 'pong');
+  console.log(JSON.stringify({
+    execPath: process.execPath,
+    argv0: process.argv0,
+    argvZero: process.argv[0],
+  }));
+} else if (mode === 'ping') {
+  console.log('pong');
+} else {
+  const exe = process.execPath;
+  assert.equal(path.isAbsolute(exe), true);
+  assert.equal(fs.statSync(exe).isFile(), true);
+  assert.equal(process.argv[0], exe);
+  const exeReal = fs.realpathSync(exe);
+  const exeDir = path.dirname(exe);
+  const exeBase = path.basename(exe);
+  const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thinpack-execpath-'));
+  try {
+    // 1. Invoked via relative path `./<binary>`, then chdir to another directory.
+    const relCmd = process.platform === 'win32' ? `.\\${exeBase}` : `./${exeBase}`;
+    const rel = spawnSync(relCmd, ['probe', otherDir], {
+      cwd: exeDir,
+      encoding: 'utf8',
+    });
+    assert.equal(rel.status, 0, rel.stderr);
+    const relData = JSON.parse(rel.stdout.trim());
+    assert.equal(path.isAbsolute(relData.execPath), true);
+    assert.equal(fs.realpathSync(relData.execPath), exeReal);
+    assert.equal(relData.argvZero, relData.execPath);
+    assert.equal(relData.argv0, relCmd);
+
+    // 2. Invoked via bare binary name through $PATH, then chdir to another directory.
+    const pathSep = process.platform === 'win32' ? ';' : ':';
+    const existingPath = process.env.PATH ?? process.env.Path ?? '';
+    const pathEnv = {
+      ...process.env,
+      PATH: `${exeDir}${pathSep}${existingPath}`,
+    };
+    const viaPath = spawnSync(exeBase, ['probe', otherDir], {
+      cwd: otherDir,
+      env: pathEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(viaPath.status, 0, viaPath.stderr);
+    const pathData = JSON.parse(viaPath.stdout.trim());
+    assert.equal(path.isAbsolute(pathData.execPath), true);
+    assert.equal(fs.realpathSync(pathData.execPath), exeReal);
+    assert.equal(pathData.argvZero, pathData.execPath);
+    assert.equal(pathData.argv0, exeBase);
+
+    // 3. Invoked via a symlink on POSIX: execPath resolves to the real executable
+    //    while process.argv0 preserves the symlink invocation spelling.
+    if (process.platform !== 'win32') {
+      const linkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thinpack-execlink-'));
+      try {
+        const linkName = 'aliased-cli';
+        fs.symlinkSync(exe, path.join(linkDir, linkName));
+        const linkCmd = `./${linkName}`;
+        const viaLink = spawnSync(linkCmd, ['probe', otherDir], {
+          cwd: linkDir,
+          encoding: 'utf8',
+        });
+        assert.equal(viaLink.status, 0, viaLink.stderr);
+        const linkData = JSON.parse(viaLink.stdout.trim());
+        assert.equal(path.isAbsolute(linkData.execPath), true);
+        assert.equal(fs.realpathSync(linkData.execPath), exeReal);
+        assert.equal(linkData.argvZero, linkData.execPath);
+        assert.equal(linkData.argv0, linkCmd);
+      } finally {
+        fs.rmSync(linkDir, { recursive: true, force: true });
+      }
+    }
+    console.log('process execPath ok');
+  } finally {
+    fs.rmSync(otherDir, { recursive: true, force: true });
+  }
+}
+",
+        )],
+        capabilities: &["assert", "child_process", "fs", "os", "path", "process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::structured-clone-errors",
+        directory: "structured-clone-errors",
+        entry: "/__thinpack__/main.cjs",
+        files: &[(
+            "/__thinpack__/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const {
+  BroadcastChannel,
+  MessageChannel,
+  Worker,
+  markAsUncloneable,
+  receiveMessageOnPort,
+} = require('node:worker_threads');
+
+(async () => {
+  // 1. Ensure unrs-resolver is NOT hijacked in packed binaries.
+  assert.throws(
+    () => require('unrs-resolver'),
+    (error) => error.code === 'MODULE_NOT_FOUND',
+  );
+
+  // 2. globalThis.structuredClone for Error, native subclasses, AggregateError,
+  //    DOMException, custom Error subclasses, and cycles.
+  const domErr = new DOMException('operation aborted', 'AbortError');
+  const customDom = new DOMException('custom detail', 'CustomDOMError');
+  const rootCause = new RangeError('out of range');
+  const cyc = new TypeError('cyclic-type', { cause: rootCause });
+  cyc.cause = cyc;
+  const agg = new AggregateError([new SyntaxError('bad syntax'), domErr], 'aggregate', {
+    cause: rootCause,
+  });
+  agg.errors.push(agg);
+
+  class CustomError extends Error {
+    constructor(msg, opts) {
+      super(msg, opts);
+      this.name = 'CustomError';
+      this.extra = 123;
+    }
+  }
+  const customErr = new CustomError('from custom', { cause: domErr });
+
+  const payload = {
+    evalErr: new EvalError('e'),
+    refErr: new ReferenceError('r'),
+    uriErr: new URIError('u'),
+    cyc,
+    agg,
+    domErr,
+    customDom,
+    customErr,
+  };
+
+  const verifyClone = (out) => {
+    assert.ok(out.evalErr instanceof EvalError);
+    assert.equal(out.evalErr.message, 'e');
+    assert.ok(out.refErr instanceof ReferenceError);
+    assert.ok(out.uriErr instanceof URIError);
+
+    assert.ok(out.cyc instanceof TypeError);
+    assert.equal(out.cyc.message, 'cyclic-type');
+    assert.equal(out.cyc.cause, out.cyc);
+    assert.equal(typeof out.cyc.stack, 'string');
+
+    assert.ok(out.agg instanceof AggregateError);
+    assert.equal(out.agg.message, 'aggregate');
+    assert.equal(out.agg.errors.length, 3);
+    assert.ok(out.agg.errors[0] instanceof SyntaxError);
+    assert.equal(out.agg.errors[0].message, 'bad syntax');
+    assert.equal(out.agg.errors[1], out.domErr);
+    assert.equal(out.agg.errors[2], out.agg);
+    assert.ok(out.agg.cause instanceof RangeError);
+    assert.equal(out.agg.cause.message, 'out of range');
+
+    assert.ok(out.domErr instanceof DOMException);
+    assert.equal(out.domErr.name, 'AbortError');
+    assert.equal(out.domErr.message, 'operation aborted');
+    assert.equal(out.domErr.code, 20);
+    assert.equal(typeof out.domErr.stack, 'string');
+
+    assert.ok(out.customDom instanceof DOMException);
+    assert.equal(out.customDom.name, 'CustomDOMError');
+    assert.equal(out.customDom.message, 'custom detail');
+    assert.equal(out.customDom.code, 0);
+
+    assert.equal(Object.getPrototypeOf(out.customErr), Error.prototype);
+    assert.equal(out.customErr.name, 'Error');
+    assert.equal(out.customErr.message, 'from custom');
+    assert.equal(out.customErr.cause, out.domErr);
+    assert.equal(out.customErr.extra, undefined);
+  };
+
+  verifyClone(structuredClone(payload));
+
+  // markAsUncloneable rejects Error and DOMException.
+  const markedErr = new Error('no');
+  markAsUncloneable(markedErr);
+  assert.throws(() => structuredClone(markedErr), { name: 'DataCloneError', code: 25 });
+  const markedDom = new DOMException('no', 'NotFoundError');
+  markAsUncloneable(markedDom);
+  assert.throws(() => structuredClone(markedDom), { name: 'DataCloneError', code: 25 });
+
+  // 3. MessageChannel roundtrip.
+  const { port1, port2 } = new MessageChannel();
+  port1.postMessage(payload);
+  verifyClone(receiveMessageOnPort(port2).message);
+  port1.close();
+  port2.close();
+
+  // 4. BroadcastChannel roundtrip.
+  const bc1 = new BroadcastChannel('err-clone-bc');
+  const bc2 = new BroadcastChannel('err-clone-bc');
+  const bcReceived = new Promise((resolve) => {
+    bc2.onmessage = (event) => resolve(event.data);
+  });
+  bc1.postMessage(payload);
+  verifyClone(await bcReceived);
+  bc1.close();
+  bc2.close();
+
+  // 5. Worker thread (workerData + postMessage + parentPort.postMessage) roundtrip.
+  const worker = new Worker(`
+    const assert = require('node:assert/strict');
+    const { parentPort, workerData } = require('node:worker_threads');
+    assert.ok(workerData.agg instanceof AggregateError);
+    assert.equal(workerData.agg.errors[2], workerData.agg);
+    assert.ok(workerData.domErr instanceof DOMException);
+    assert.equal(workerData.domErr.code, 20);
+    assert.equal(workerData.cyc.cause, workerData.cyc);
+    parentPort.once('message', (msg) => {
+      assert.ok(msg.agg instanceof AggregateError);
+      assert.ok(msg.domErr instanceof DOMException);
+      assert.equal(msg.domErr.code, 20);
+      parentPort.postMessage(msg);
+    });
+  `, { eval: true, workerData: payload });
+
+  const workerReply = new Promise((resolve, reject) => {
+    worker.once('error', reject);
+    worker.once('message', resolve);
+  });
+  worker.postMessage(payload);
+  verifyClone(await workerReply);
+  await worker.terminate();
+
+  console.log('structured clone errors ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-next-tick-ordering",
+        directory: "process-next-tick-ordering",
+        entry: "/__thinpack__/main.cjs",
+        files: &[(
+            "/__thinpack__/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { AsyncLocalStorage, createHook } = require('node:async_hooks');
+
+// 1. CJS top-level ordering: nextTick before Promise.then and queueMicrotask,
+//    plus nested nextTick FIFO and extra arguments.
+const topOrder = [];
+Promise.resolve().then(() => topOrder.push('promise'));
+queueMicrotask(() => topOrder.push('microtask'));
+process.nextTick((a, b) => {
+  topOrder.push(`nextTick:${a}:${b}`);
+  process.nextTick(() => topOrder.push('nextTick-nested'));
+}, 'x', 42);
+
+// 2. Rejected promise handled inside process.nextTick must NOT emit unhandledRejection.
+let unexpectedUnhandled = false;
+process.on('unhandledRejection', () => {
+  unexpectedUnhandled = true;
+});
+const deferredHandled = Promise.reject(new Error('handled-in-tick'));
+process.nextTick(() => {
+  deferredHandled.catch(() => {});
+});
+
+// 3. Inside Promise.then and queueMicrotask: scheduled nextTick drains BEFORE
+//    subsequent Promise.then and queueMicrotask jobs.
+const promiseOrder = [];
+Promise.resolve().then(() => {
+  promiseOrder.push('p1');
+  Promise.resolve().then(() => promiseOrder.push('p1-then'));
+  queueMicrotask(() => promiseOrder.push('p1-qm'));
+  process.nextTick(() => {
+    promiseOrder.push('p1-nt');
+    process.nextTick(() => promiseOrder.push('p1-nt-nested'));
+  });
+});
+Promise.resolve().then(() => promiseOrder.push('p2'));
+queueMicrotask(() => {
+  promiseOrder.push('qm1');
+  process.nextTick(() => promiseOrder.push('qm1-nt'));
+});
+queueMicrotask(() => promiseOrder.push('qm2'));
+
+// 4. Inside setTimeout and setImmediate.
+const timeoutOrder = [];
+setTimeout(() => {
+  Promise.resolve().then(() => timeoutOrder.push('promise'));
+  queueMicrotask(() => timeoutOrder.push('microtask'));
+  process.nextTick(() => timeoutOrder.push('nextTick'));
+}, 1);
+
+const immediateOrder = [];
+setImmediate(() => {
+  Promise.resolve().then(() => immediateOrder.push('promise'));
+  queueMicrotask(() => immediateOrder.push('microtask'));
+  process.nextTick(() => immediateOrder.push('nextTick'));
+});
+
+// 5. AsyncLocalStorage propagation across nextTick, nested nextTick,
+//    Promise.then -> nextTick, enterWith isolation, and async_hooks TickObject lifecycle.
+const als = new AsyncLocalStorage();
+const alsResults = [];
+const hookEvents = [];
+const hook = createHook({
+  init(asyncId, type) {
+    if (type === 'TickObject') hookEvents.push(`init:${asyncId}`);
+  },
+  before(asyncId) {
+    if (hookEvents.includes(`init:${asyncId}`)) hookEvents.push(`before:${asyncId}`);
+  },
+  after(asyncId) {
+    if (hookEvents.includes(`init:${asyncId}`)) hookEvents.push(`after:${asyncId}`);
+  },
+});
+hook.enable();
+
+als.run('outer-store', () => {
+  process.nextTick(() => {
+    alsResults.push(`tick:${als.getStore()}`);
+    process.nextTick(() => {
+      alsResults.push(`nested:${als.getStore()}`);
+    });
+  });
+  Promise.resolve().then(() => {
+    alsResults.push(`promise:${als.getStore()}`);
+    process.nextTick(() => {
+      alsResults.push(`promise-tick:${als.getStore()}`);
+    });
+  });
+});
+process.nextTick(() => {
+  alsResults.push(`outside:${als.getStore()}`);
+});
+
+// 6. Throwing in nextTick still drains remaining queued ticks BEFORE promises
+//    when uncaughtException handles the error.
+const throwOrder = [];
+setTimeout(() => {
+  const onUncaught = (error) => {
+    throwOrder.push(`uncaught:${error.message}`);
+    process.nextTick(() => throwOrder.push('tick-from-uncaught'));
+  };
+  process.once('uncaughtException', onUncaught);
+  Promise.resolve().then(() => throwOrder.push('promise-after-throw'));
+  queueMicrotask(() => throwOrder.push('microtask-after-throw'));
+  process.nextTick(() => {
+    throwOrder.push('tick-1');
+    throw new Error('tick-boom');
+  });
+  process.nextTick(() => throwOrder.push('tick-2'));
+}, 20);
+
+// 7. enterWith inside a tick does not leak into sibling ticks,
+//    and long nextTick chains compact cleanly.
+const enterWithOrder = [];
+let chainCount = 0;
+setTimeout(() => {
+  hook.disable();
+  const isolatedAls = new AsyncLocalStorage();
+  process.nextTick(() => {
+    isolatedAls.enterWith('leaked');
+    enterWithOrder.push(`first:${isolatedAls.getStore()}`);
+    process.nextTick(() => {
+      enterWithOrder.push(`child:${isolatedAls.getStore()}`);
+    });
+  });
+  process.nextTick(() => {
+    enterWithOrder.push(`sibling:${isolatedAls.getStore()}`);
+  });
+
+  const step = () => {
+    chainCount += 1;
+    if (chainCount < 5000) process.nextTick(step);
+  };
+  process.nextTick(step);
+}, 40);
+
+setTimeout(() => {
+  assert.equal(unexpectedUnhandled, false);
+  assert.deepEqual(topOrder, ['nextTick:x:42', 'nextTick-nested', 'promise', 'microtask']);
+  assert.deepEqual(promiseOrder, [
+    'p1', 'p1-nt', 'p1-nt-nested', 'p2', 'qm1', 'qm1-nt', 'qm2', 'p1-then', 'p1-qm',
+  ]);
+  assert.deepEqual(timeoutOrder, ['nextTick', 'promise', 'microtask']);
+  assert.deepEqual(immediateOrder, ['nextTick', 'promise', 'microtask']);
+  assert.deepEqual(alsResults, [
+    'tick:outer-store',
+    'outside:undefined',
+    'nested:outer-store',
+    'promise:outer-store',
+    'promise-tick:outer-store',
+  ]);
+  assert.ok(hookEvents.some((e) => e.startsWith('init:')));
+  assert.ok(hookEvents.some((e) => e.startsWith('before:')));
+  assert.ok(hookEvents.some((e) => e.startsWith('after:')));
+  assert.deepEqual(throwOrder, [
+    'tick-1',
+    'uncaught:tick-boom',
+    'tick-2',
+    'tick-from-uncaught',
+    'promise-after-throw',
+    'microtask-after-throw',
+  ]);
+  assert.deepEqual(enterWithOrder, ['first:leaked', 'sibling:undefined', 'child:leaked']);
+  assert.equal(chainCount, 5000);
+  console.log('process nextTick ordering ok');
+}, 80);
+",
+        )],
+        capabilities: &["assert", "async_hooks", "timers"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-next-tick-esm",
+        directory: "process-next-tick-esm",
+        entry: "/__thinpack__/main.mjs",
+        files: &[(
+            "/__thinpack__/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// 1. ESM top-level ordering before top-level await.
+const topOrder = [];
+Promise.resolve().then(() => {
+  topOrder.push('promise');
+  process.nextTick(() => topOrder.push('nextTick-from-promise'));
+});
+queueMicrotask(() => topOrder.push('microtask'));
+process.nextTick(() => topOrder.push('nextTick'));
+
+// 2. AsyncLocalStorage across nextTick in ESM.
+const als = new AsyncLocalStorage();
+let alsSeen;
+als.run('esm-ctx', () => {
+  process.nextTick(() => {
+    alsSeen = als.getStore();
+  });
+});
+
+// 3. Ordering after top-level await.
+await Promise.resolve();
+const afterAwaitOrder = [];
+Promise.resolve().then(() => afterAwaitOrder.push('promise'));
+queueMicrotask(() => afterAwaitOrder.push('microtask'));
+process.nextTick(() => afterAwaitOrder.push('nextTick'));
+
+// 4. Ordering inside setTimeout in ESM.
+const timerOrder = [];
+setTimeout(() => {
+  Promise.resolve().then(() => timerOrder.push('promise'));
+  queueMicrotask(() => timerOrder.push('microtask'));
+  process.nextTick(() => timerOrder.push('nextTick'));
+}, 1);
+
+setTimeout(() => {
+  assert.deepEqual(topOrder, ['nextTick', 'promise', 'nextTick-from-promise', 'microtask']);
+  assert.equal(alsSeen, 'esm-ctx');
+  assert.deepEqual(afterAwaitOrder, ['nextTick', 'promise', 'microtask']);
+  assert.deepEqual(timerOrder, ['nextTick', 'promise', 'microtask']);
+  console.log('process nextTick esm ok');
+}, 30);
+",
+        )],
+        capabilities: &["assert", "async_hooks", "timers"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-next-tick-uncaught-fatal",
+        directory: "process-next-tick-uncaught-fatal",
+        entry: "/__thinpack__/main.cjs",
+        files: &[(
+            "/__thinpack__/main.cjs",
+            r"
+process.nextTick(() => {
+  throw new Error('fatal-tick-boom');
+});
+process.nextTick(() => {
+  // Must never run after an unhandled fatal tick exception; exiting 0 here
+  // makes the test fail if the second tick executes.
+  process.exit(0);
+});
+",
+        )],
+        capabilities: &[],
+        error: Some(&["fatal-tick-boom"]),
     },
 ];

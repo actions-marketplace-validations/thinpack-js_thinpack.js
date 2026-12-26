@@ -8,8 +8,8 @@
   const pid = Number(pidText);
   let processIds;
   const readProcessIds = () => processIds ??= ops.op_process_ids();
-  const argv = fields(ops.op_process_argv());
-  const executable = argv[0];
+  const [rawArgv0 = "", ...argv] = fields(ops.op_process_argv());
+  const executable = argv[0] ?? rawArgv0;
   const invocation = ops.op_thinpack_invocation?.();
   if (typeof invocation === "string" && invocation.length > 0) {
     argv.splice(1, 0, invocation);
@@ -17,7 +17,7 @@
   const argv0Override = ops.op_thinpack_argv0?.();
   const argv0 = typeof argv0Override === "string" && argv0Override.length > 0
     ? argv0Override
-    : executable;
+    : rawArgv0;
   const execArgvRaw = ops.op_thinpack_exec_argv?.();
   const execArgv = typeof execArgvRaw === "string" ? fields(execArgvRaw) : [];
   globalThis.__thinpack_async_hooks_active ??= 0;
@@ -85,6 +85,7 @@
       "node:thinpack/internal/async_hooks",
     );
 
+  const scheduleNextTick = core.scheduleNextTick;
   const nextTickQueue = [];
   let nextTickHead = 0;
   let nextTickScheduled = false;
@@ -98,9 +99,23 @@
         nextTickQueue[nextTickHead + 1] = undefined;
         nextTickQueue[nextTickHead + 2] = undefined;
         nextTickHead += 3;
+        if (nextTickHead === nextTickQueue.length) {
+          nextTickQueue.length = 0;
+          nextTickHead = 0;
+        } else if (nextTickHead >= 3072 && nextTickHead * 2 >= nextTickQueue.length) {
+          nextTickQueue.splice(0, nextTickHead);
+          nextTickHead = 0;
+        }
         if (scope === undefined) {
-          if (args === undefined) callback();
-          else Reflect.apply(callback, undefined, args);
+          const previousContext = core.getAsyncContext();
+          try {
+            if (args === undefined) callback();
+            else Reflect.apply(callback, undefined, args);
+          } finally {
+            if (core.getAsyncContext() !== previousContext) {
+              core.setAsyncContext(previousContext);
+            }
+          }
         } else {
           const hooks = internalAsyncHooks();
           try {
@@ -111,10 +126,10 @@
         }
       }
     } finally {
-      // A callback that throws stops this drain. Keep the rest of the queue
-      // draining instead of dropping those callbacks.
+      // A callback that throws stops this drain. Re-arm the dedicated nextTick
+      // drain so remaining ticks run before any microtask instead of dropping them.
       if (nextTickHead < nextTickQueue.length) {
-        queueMicrotask(drainNextTick);
+        scheduleNextTick();
       } else {
         nextTickQueue.length = 0;
         nextTickHead = 0;
@@ -122,6 +137,7 @@
       }
     }
   };
+  core.setNextTickCallback(drainNextTick);
   function nextTick(callback) {
     if (typeof callback !== "function") {
       throw invalidArgument("callback", "function");
@@ -143,7 +159,7 @@
     nextTickQueue.push(callback, args, scope);
     if (!nextTickScheduled) {
       nextTickScheduled = true;
-      queueMicrotask(drainNextTick);
+      scheduleNextTick();
     }
   }
 
@@ -591,7 +607,7 @@
     }
     const versions = {
       node: "26.13.1",
-      thinpack: "0.8.12",
+      thinpack: "0.8.13",
       modules: "147",
       napi: "10",
       uv: "1.52.1",
@@ -1119,6 +1135,62 @@
       }
     },
     nextTick,
+    dlopen: (module, filename, _flags) => {
+      if (
+        module === null ||
+        (typeof module !== "object" && typeof module !== "function")
+      ) {
+        throw invalidArgument("module", "object");
+      }
+      let resolvedPath;
+      let fileUrl;
+      if (typeof filename === "string") {
+        resolvedPath = filename;
+      } else if (typeof Buffer === "function" && Buffer.isBuffer(filename)) {
+        resolvedPath = filename.toString("utf8");
+      } else if (
+        filename !== null &&
+        typeof filename === "object" &&
+        filename.protocol === "file:" &&
+        typeof filename.href === "string"
+      ) {
+        fileUrl = filename.href;
+        resolvedPath = globalThis
+          .__thinpack_require__("node:thinpack/internal/url")
+          .fileURLToPath(filename);
+      } else {
+        throw invalidArgument("filename", "string");
+      }
+      if (fileUrl === undefined) {
+        let pathname = resolvedPath;
+        const isWindowsAbs =
+          platform === "win32" &&
+          (/^[A-Za-z]:[\\/]/.test(pathname) || pathname.startsWith("\\\\"));
+        if (!pathname.startsWith("/") && !isWindowsAbs) {
+          const cwd = ops.op_process_cwd();
+          pathname = cwd.endsWith("/") || cwd.endsWith("\\")
+            ? cwd + pathname
+            : cwd + "/" + pathname;
+        }
+        pathname = pathname.replace(/\\/g, "/");
+        if (!pathname.startsWith("/")) pathname = "/" + pathname;
+        const prefix = platform === "win32" && pathname.startsWith("//")
+          ? "file:"
+          : "file://";
+        fileUrl =
+          prefix +
+          encodeURI(pathname)
+            .replace(/\?/g, "%3F")
+            .replace(/#/g, "%23");
+      }
+      if (typeof ops.op_require_source_bytes !== "function") {
+        throw new Error(
+          `${resolvedPath}: native addon loader is unavailable in this runtime`,
+        );
+      }
+      const bytes = ops.op_require_source_bytes(fileUrl);
+      module.exports = core.loadNativeAddon(resolvedPath, bytes);
+    },
     emitWarning,
     get sourceMapsEnabled() {
       return sourceMapsEnabled;
