@@ -17,10 +17,11 @@
   }
 
   const { ops } = globalThis.__thinpack.core;
+  const internal = globalThis[Symbol.for("thinpack.internal.module")];
   const path = require("node:path");
   const { fileURLToPath, toPathIfFileURL } = require("node:thinpack/internal/url");
   const { codes } = require("node:thinpack/internal/errors");
-  const { validateObject, validateOneOf, validateString } = require(
+  const { validateBoolean, validateObject, validateOneOf, validateString } = require(
     "node:thinpack/internal/validators",
   );
 
@@ -38,9 +39,9 @@
     return paths;
   };
 
-  Module.globalPaths = globalThis.__thinpack_module_global_paths__().slice();
+  Module.globalPaths = internal.moduleGlobalPaths().slice();
   Module._initPaths = function _initPaths() {
-    Module.globalPaths = globalThis.__thinpack_module_init_paths__().slice();
+    Module.globalPaths = internal.initPaths().slice();
   };
 
   const isBuiltin = (name) => {
@@ -61,7 +62,7 @@
   // Node compiles the source under this instance's exports and the given filename
   // without adding the instance to the require cache. require-from-string relies on this.
   Module.prototype._compile = function _compile(content, filename) {
-    return globalThis.__thinpack_module_compile__(this, content, filename);
+    return internal.compile(this, content, filename);
   };
   Module._resolveFilename = function _resolveFilename(specifier, parent) {
     const filename = parent && (parent.filename || parent.id);
@@ -71,7 +72,7 @@
   Module.runMain = function _runMain() {
     const script = globalThis.process.argv[1];
     if (!script) throw new codes.ERR_MISSING_ARGS("script");
-    globalThis.__thinpack_run_main_file(String(script));
+    internal.runMainFile(String(script));
   };
   Module._preloadModules = function _preloadModules(requests) {
     if (!Array.isArray(requests)) return;
@@ -83,9 +84,9 @@
       preload(request);
     }
   };
-  Module._cache = globalThis.__thinpack_require_cache ?? Object.create(null);
+  Module._cache = internal.cache ?? Object.create(null);
   Module._pathCache = Object.create(null);
-  Module._extensions = globalThis.__thinpack_module_extensions ?? Object.create(null);
+  Module._extensions = internal.extensions ?? Object.create(null);
 
   const isRelativeRequest = (request) =>
     request === "." ||
@@ -131,13 +132,13 @@
       if (!parent || (!parent.filename && !parent.id)) {
         return Module.globalPaths.length > 0 ? Module.globalPaths.slice() : null;
       }
-      return globalThis.__thinpack_module_lookup_paths__(
+      return internal.lookupPaths(
         specifier,
         String(parent.filename || parent.id),
       );
     }
     if (!parent || !parent.id || !parent.filename) return ["."];
-    return globalThis.__thinpack_module_lookup_paths__(specifier, String(parent.filename));
+    return internal.lookupPaths(specifier, String(parent.filename));
   };
 
   Module._load = function _load() {
@@ -193,42 +194,28 @@
   Module.flushCompileCache = () => {};
   Module.getCompileCacheDir = () => undefined;
 
-  class SourceMap {
-    constructor(payload = {}) {
-      this.payload = payload;
+  Module.SourceMap = internal.SourceMap;
+  Module.findSourceMap = (sourcePath) => {
+    if (typeof sourcePath !== "string") {
+      return undefined;
     }
-
-    findEntry() {
-      return {};
-    }
-
-    findOrigin() {
-      return {};
-    }
-  }
-
-  let sourceMapsSupport = {
-    enabled: false,
-    nodeModules: false,
-    generatedCode: false,
+    return internal.findSourceMap(sourcePath);
   };
-  Module.SourceMap = SourceMap;
-  Module.findSourceMap = () => undefined;
   Module.findPackageJSON = () => undefined;
-  Module.getSourceMapsSupport = () =>
-    Object.assign(Object.create(null), sourceMapsSupport);
-  Module.setSourceMapsSupport = (enabled, options) => {
-    if (typeof enabled !== "boolean") {
-      throw new codes.ERR_INVALID_ARG_TYPE("enabled", "boolean", enabled);
-    }
-    sourceMapsSupport.enabled = enabled;
-    if (options !== null && typeof options === "object") {
-      if (options.nodeModules !== undefined) {
-        sourceMapsSupport.nodeModules = Boolean(options.nodeModules);
-      }
-      if (options.generatedCode !== undefined) {
-        sourceMapsSupport.generatedCode = Boolean(options.generatedCode);
-      }
+  Module.getSourceMapsSupport = () => internal.getSourceMapsSupport();
+  Module.setSourceMapsSupport = (enabled, options = {}) => {
+    validateBoolean(enabled, "enabled");
+    validateObject(options, "options");
+    const {
+      nodeModules = false,
+      generatedCode = false,
+    } = options;
+    validateBoolean(nodeModules, "options.nodeModules");
+    validateBoolean(generatedCode, "options.generatedCode");
+    internal.setSourceMapsSupport(enabled, { nodeModules, generatedCode });
+    if (globalThis.process !== undefined &&
+        typeof globalThis.process.setSourceMapsEnabled === "function") {
+      globalThis.process.setSourceMapsEnabled(enabled);
     }
   };
 })();
