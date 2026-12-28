@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::{Arc, Weak};
 #[cfg(windows)]
@@ -400,13 +401,22 @@ fn open(path: &str, flags: i32, mode: u32) -> io::Result<File> {
     }
     #[cfg(windows)]
     {
-        let _ = mode;
+        if flags & O_CREAT != 0 && (mode & 0o200) == 0 {
+            use std::os::windows::fs::OpenOptionsExt;
+            // `FILE_ATTRIBUTE_READONLY` (0x1) applies only when creating a new file;
+            // `CreateFileW` ignores it for existing files, matching libuv's `uv__fs_open`.
+            options.attributes(0x1);
+        }
     }
     options.open(path)
 }
 
 const fn opens_readonly(flags: i32) -> bool {
     flags & O_ACCMODE == 0 && flags & (O_CREAT | O_TRUNC | O_APPEND | O_EXCL) == 0
+}
+
+const fn is_traceable_read_open(flags: i32) -> bool {
+    flags & O_ACCMODE != 1 && flags & (O_CREAT | O_TRUNC | O_APPEND | O_EXCL) == 0
 }
 
 fn open_virtual(state: &OpState, path: &str, flags: i32) -> Option<Result<i32, JsErrorBox>> {
@@ -569,13 +579,23 @@ fn read_fd(mut file: &File, buffer: &mut [u8], position: f64) -> Result<u32, JsE
     read.map(byte_count).map_err(fs_error)
 }
 
+fn write_fd_error(error: io::Error) -> JsErrorBox {
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(5) {
+        // Win32 `WriteFile` returns `ERROR_ACCESS_DENIED` (5) when writing to a handle
+        // opened read-only; Node/libuv reports `EBADF` across all platforms.
+        return errno_error(UV_EBADF);
+    }
+    fs_error(error)
+}
+
 fn write_fd(mut file: &File, buffer: &[u8], position: f64) -> Result<u32, JsErrorBox> {
     let written = if position < 0.0 {
         file.write(buffer)
     } else {
         write_at(file, buffer, file_offset(position))
     };
-    written.map(byte_count).map_err(fs_error)
+    written.map(byte_count).map_err(write_fd_error)
 }
 
 fn close_raw_fd(fd: i32) -> Result<(), JsErrorBox> {
@@ -988,7 +1008,14 @@ pub(super) fn op_fs_open(
     if let Some(fd) = open_virtual(state, path, flags) {
         return fd;
     }
-    into_fd(state, open(path, flags, mode).map_err(fs_error)?)
+    let file = open(path, flags, mode).map_err(fs_error)?;
+    if thinpack_core::trace::is_enabled()
+        && is_traceable_read_open(flags)
+        && file.metadata().is_ok_and(|meta| meta.is_file())
+    {
+        thinpack_core::trace::record_asset(Path::new(path));
+    }
+    into_fd(state, file)
 }
 
 pub(super) const fn op_fs_open_async() -> OpDecl {
@@ -1003,10 +1030,19 @@ pub(super) const fn op_fs_open_async() -> OpDecl {
                 let fd = if let Some(result) = virtual_fd {
                     result
                 } else {
-                    let file = spawn_blocking(move || open(&path, flags, mode).map_err(fs_error))
-                        .await
-                        .map_err(IntoOpError::into_op_error)?
-                        .map_err(IntoOpError::into_op_error)?;
+                    let file = spawn_blocking(move || {
+                        let file = open(&path, flags, mode).map_err(fs_error)?;
+                        if thinpack_core::trace::is_enabled()
+                            && is_traceable_read_open(flags)
+                            && file.metadata().is_ok_and(|meta| meta.is_file())
+                        {
+                            thinpack_core::trace::record_asset(Path::new(&path));
+                        }
+                        Ok::<File, JsErrorBox>(file)
+                    })
+                    .await
+                    .map_err(IntoOpError::into_op_error)?
+                    .map_err(IntoOpError::into_op_error)?;
                     into_fd(&state.borrow(), file)
                 }
                 .map_err(IntoOpError::into_op_error)?;
@@ -1167,7 +1203,14 @@ pub(super) fn op_fs_read_file_utf8(
         return read_virtual_utf8(mount, &virtual_path, flags);
     }
     let file = open(path, flags, 0o666).map_err(fs_error)?;
-    read_all_utf8(&file).map_err(fs_read_error)
+    let content = read_all_utf8(&file).map_err(fs_read_error)?;
+    if thinpack_core::trace::is_enabled()
+        && is_traceable_read_open(flags)
+        && file.metadata().is_ok_and(|meta| meta.is_file())
+    {
+        thinpack_core::trace::record_asset(Path::new(path));
+    }
+    Ok(content)
 }
 
 pub(super) const fn op_fs_read_file_async() -> OpDecl {
@@ -1189,10 +1232,17 @@ pub(super) const fn op_fs_read_file_async() -> OpDecl {
                 }
                 Ok(FsStep::blocking_bytes(move || {
                     let file = open(&path, flags, 0o666).map_err(fs_error)?;
-                    let length = file.metadata().map_err(fs_error)?.len();
+                    let meta = file.metadata().map_err(fs_error)?;
+                    let length = meta.len();
                     let capacity = usize::try_from(length).map_err(|_| errno_error(UV_EFBIG))?;
                     let mut bytes = Vec::with_capacity(capacity.saturating_add(1));
                     (&file).read_to_end(&mut bytes).map_err(fs_error)?;
+                    if thinpack_core::trace::is_enabled()
+                        && is_traceable_read_open(flags)
+                        && meta.is_file()
+                    {
+                        thinpack_core::trace::record_asset(Path::new(&path));
+                    }
                     Ok(bytes)
                 }))
             }))
@@ -1245,7 +1295,7 @@ pub(super) const fn op_fs_write_file_async() -> OpDecl {
             let data = Vec::<u8>::from_qjs(ctx, qjs_arg(args, 3))?;
             Ok(host_path_unit(state, path, move |path| {
                 let file = open(&path, flags, mode).map_err(fs_error)?;
-                (&file).write_all(&data).map_err(fs_error)
+                (&file).write_all(&data).map_err(write_fd_error)
             }))
         },
         true,
@@ -1291,7 +1341,7 @@ pub(super) fn op_fs_write_all_utf8(
         return Err(errno_error(UV_EROFS));
     }
     let file = borrowed_checked(state, fd)?;
-    (&*file).write_all(data.as_bytes()).map_err(fs_error)
+    (&*file).write_all(data.as_bytes()).map_err(write_fd_error)
 }
 
 #[op2]

@@ -107,10 +107,10 @@ Missing standalone link kits download and SHA-256 verify into your local cache a
 **Release all platforms on every tag with GitHub Actions** (native runners or single-runner cross-packing via `target:`):
 
 ```yaml
-- uses: thinpack-js/thinpack.js@b4550f37198109054d3f0793286d357d86deea29 # v0.8.15
+- uses: thinpack-js/thinpack.js@29ae3750e29dee00f0815921504c045cb44ec27d # v0.8.16
   id: pack
   with:
-    version: v0.8.15
+    version: v0.8.16
     entry: src/cli.js
     name: my-cli
 ```
@@ -126,7 +126,7 @@ See the full native and cross-pack release workflows in [docs/github-actions.md]
   - **WebAssembly (WAMR 2.4.6):** Statically linked from `libiwasm.a` only when your app uses `WebAssembly` (or `--with wasm`) — dead-code eliminated to 0 bytes otherwise, with no runtime shared-library extraction (works on static musl and `noexec` mounts).
   - **Native Rust `fetch` & standalone `WebSocket`:** `fetch` (`thinpack-node-fetch`: native Rust HTTP/1.1 + rustls TLS + streaming gzip/deflate/br), standalone RFC 6455 `WebSocket` (`[modules.websocket]`), optional ECMA-402 `Intl` (`[modules.intl]`), Node-API (`[modules.napi]` — zero dynamic `napi_*` symbols exported unless native addons or `process.dlopen` are used), and legacy `encoding` (`encoding_rs`) are all capability-gated and included only when referenced.
 - **Real Node.js module semantics & zero-disk-write startup:** Preserves per-file ESM/CJS boundaries, `import.meta`, and pnpm/monorepo symlink canonicalization (with VFS symlinks) inside a read-only `/__thinpack__` virtual filesystem, precompiles QuickJS-NG bytecode at pack time (`fast`/`balanced` default) for zero-disk-write warm startup, isolates packed executables from host `NODE_OPTIONS`, and bridges Node-API (`.node`) addons (Linux runtime verified).
-- **Inspect, configure, and customize:** Configure defaults in `thinpack.json` or `package.json#thinpack`, use `--list-capabilities` to inspect module provenance, `--full` or `--with` / `--without` to control capabilities, and `--include <path|glob>` for runtime-computed assets.
+- **Inspect, trace, and verify parity:** Configure defaults in `thinpack.json` or `package.json#thinpack` (including dependency-declared runtime assets/capabilities), inspect provenance with `--list-capabilities`, `--list-files`, and `--explain <query>`, capture dynamic modules/assets/capabilities deterministically with `thinpack trace` + `--trace-file`, verify dev/pack parity with `thinpack run --check-pack`, or use `--full`, `--with`/`--without`, and `--include <path|glob>`.
 
 ## Trade-offs & when to choose another tool
 
