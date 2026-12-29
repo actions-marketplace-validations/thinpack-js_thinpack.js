@@ -41,7 +41,7 @@ jobs:
     timeout-minutes: 60
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'size')
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
