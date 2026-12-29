@@ -190,7 +190,7 @@ if (keys.join(",") !== expected.join(",")) {
 }
 if (
   process.versions.node !== "26.13.1" ||
-  process.versions.thinpack !== "0.8.16" ||
+  process.versions.thinpack !== "0.8.17" ||
   process.versions.modules !== "147"
 ) {
   throw new Error(`unexpected baseline values: ${JSON.stringify(process.versions)}`);
@@ -237,7 +237,7 @@ const expected = {
   napi: "10",
   nghttp2: "1.70.0",
   node: "26.13.1",
-  thinpack: "0.8.16",
+  thinpack: "0.8.17",
   zlib: "1.3.2.1-motley-456ae73",
   zstd: "1.5.7",
 };
@@ -285,7 +285,7 @@ const expected = {
   node: "26.13.1",
   openssl: "3.5.9",
   sqlite: "3.54.1",
-  thinpack: "0.8.16",
+  thinpack: "0.8.17",
   undici: "8.12.4",
   v8: "14.6.202.34-node.40",
 };
@@ -351,12 +351,16 @@ if (!Object.keys(globalThis).includes("process")) {
         }
     }
 
+    fn expected_exec_path() -> String {
+        let path = std::env::current_exe().expect("current_exe");
+        #[cfg(target_os = "macos")]
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        path.to_string_lossy().into_owned()
+    }
+
     #[test]
     fn exec_path_uses_current_exe_while_argv0_preserves_raw_argv0() {
-        let expected_exec = std::env::current_exe()
-            .expect("current_exe")
-            .to_string_lossy()
-            .into_owned();
+        let expected_exec = expected_exec_path();
         let expected_argv0 = std::env::args_os()
             .next()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -395,10 +399,7 @@ if (process.argv0 !== expectedArgv0) {{
 
     #[test]
     fn argv0_override_preserves_resolved_exec_path() {
-        let expected_exec = std::env::current_exe()
-            .expect("current_exe")
-            .to_string_lossy()
-            .into_owned();
+        let expected_exec = expected_exec_path();
         let mut extensions = vec![
             loader_stub(),
             argv0_override_extension(),
