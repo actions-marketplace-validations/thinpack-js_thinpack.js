@@ -1185,11 +1185,11 @@ impl RQuickJsRuntime {
 /// `QuickJS-NG` defaults to 1 MiB (`JS_DEFAULT_STACK_SIZE`), which limits
 /// non-tail JS recursion to ~1,767 frames on Linux/macOS (vs ~12.5k in Node)
 /// and overflows in Windows MSVC debug builds on deep builtin `require()` chains.
-/// Raising the cap to 6 MiB safely within the actual OS thread stack reservation
+/// Raising the cap to 7 MiB safely within the actual OS thread stack reservation
 /// (8 MiB default on Linux/macOS/Windows `thinpack-rt` main threads) reaches
-/// ~10k+ JS frames while preserving ample headroom for Rust unwinding, exception
-/// formatting, and stack guard pages.
-const MAX_JS_STACK_SIZE: usize = 6 * 1024 * 1024;
+/// ~10k+ JS frames while preserving ~1 MiB of headroom for Rust unwinding,
+/// exception formatting, and stack guard pages.
+const MAX_JS_STACK_SIZE: usize = 7 * 1024 * 1024;
 /// Minimum OS stack headroom kept below `QuickJS`'s software stack guard for
 /// Rust unwinding, exception formatting, and OS stack guard pages.
 const JS_STACK_SAFETY_MARGIN: usize = 512 * 1024;
@@ -1652,10 +1652,10 @@ mod next_tick_tests {
         const KIB: usize = 1024;
         let low = 0x0010_0000_usize;
 
-        // 8 MiB main thread caps at 6 MiB, leaving ~1.9 MiB reserve.
+        // 8 MiB main thread caps at 7 MiB, leaving ~960 KiB reserve.
         assert_eq!(
             super::compute_max_stack_size(low + 8 * MIB - 64 * KIB, low, low + 8 * MIB),
-            Some(6 * MIB)
+            Some(7 * MIB)
         );
         // 2 MiB worker / cargo-test thread keeps 512 KiB reserve (~1.44 MiB JS stack).
         assert_eq!(
@@ -1718,9 +1718,17 @@ mod next_tick_tests {
         .expect("schedule ordering repro");
 
         assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
-        assert_eq!(
-            eval_text(&mut core, "order.join(',')"),
-            "nextTick1,nextTick2,promise1,microtask,promise2,nextTick-in-promise,immediate,timeout0"
+        let order = eval_text(&mut core, "order.join(',')");
+        // Top-level `setTimeout(..., 0)` (1 ms clamp) vs `setImmediate` depends on
+        // whether >= 1 ms elapsed before the loop enters the timer phase, matching
+        // Node.js; the microtask/nextTick checkpoint prefix is strictly ordered.
+        assert!(
+            matches!(
+                order.as_str(),
+                "nextTick1,nextTick2,promise1,microtask,promise2,nextTick-in-promise,immediate,timeout0"
+                    | "nextTick1,nextTick2,promise1,microtask,promise2,nextTick-in-promise,timeout0,immediate"
+            ),
+            "unexpected ordering: {order}"
         );
     }
 
@@ -1800,10 +1808,11 @@ mod next_tick_tests {
             depth_2m > 0 && depth_8m >= depth_2m * 2,
             "expected safe bounded recursion on 2 MiB stack, got {depth_2m} (vs {depth_8m} on 8 MiB)"
         );
-        // Unoptimized MSVC debug builds give `JS_CallInternal` ~15 KiB stack
-        // frames (~418 frames in 6 MiB vs ~70 in QuickJS's 1 MiB default),
-        // whereas GCC/Clang and all release builds reach ~9k-10.6k+ frames.
-        #[cfg(not(all(target_env = "msvc", debug_assertions)))]
+        // Unoptimized debug builds (MSVC `/Od` ~15 KiB frames, Apple Clang `-O0`
+        // ~9 KiB frames) inflate `JS_CallInternal` stack frames far beyond
+        // optimized builds; the relative assertions above verify the 6 MiB limit
+        // across every compiler, while release builds assert the absolute floor.
+        #[cfg(not(debug_assertions))]
         {
             assert!(
                 depth_8m >= 8_000,
